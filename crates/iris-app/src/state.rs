@@ -51,6 +51,36 @@ impl HostOs {
     }
 }
 
+/// What the user last chose in sessions with one host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostSessionPrefs {
+    /// `None` for the host's primary display.
+    pub display_id: Option<String>,
+    pub follow_mode: FollowMode,
+    pub clipboard_enabled: bool,
+    pub capture_hotkeys: bool,
+    pub auto_game_mode: bool,
+    /// Silences the host's sound on this device.
+    pub audio_muted: bool,
+    /// Silences the host's own speakers.
+    pub host_audio_muted: bool,
+}
+
+impl Default for HostSessionPrefs {
+    fn default() -> Self {
+        Self {
+            display_id: None,
+            follow_mode: FollowMode::Off,
+            clipboard_enabled: true,
+            capture_hotkeys: false,
+            auto_game_mode: true,
+            audio_muted: false,
+            host_audio_muted: false,
+        }
+    }
+}
+
 /// A host this device has been accepted by.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedDevice {
@@ -61,17 +91,35 @@ pub struct SavedDevice {
     pub address: String,
     /// SHA-256 of the TLS certificate trusted on first use.
     pub cert_sha256: [u8; 32],
+    #[serde(default)]
+    pub prefs: HostSessionPrefs,
+    /// Whether the user chose `name`; otherwise it follows the host's own.
+    #[serde(default)]
+    pub custom_name: bool,
 }
 
-/// Adds `device`, replacing the entry with the same address.
+/// Adds `device`, or updates the entry with the same address and keeps what the user chose there.
 pub fn upsert_device(devices: &mut Vec<SavedDevice>, device: SavedDevice) {
     match devices.iter_mut().find(|d| d.address == device.address) {
         Some(existing) => {
-            let os = device.os.or(existing.os);
-            *existing = SavedDevice { os, ..device };
+            existing.os = device.os.or(existing.os);
+            existing.cert_sha256 = device.cert_sha256;
+            if !existing.custom_name {
+                existing.name = device.name;
+            }
         }
         None => devices.push(device),
     }
+}
+
+fn find_device<'a>(
+    devices: &'a mut [SavedDevice],
+    address: &str,
+) -> io::Result<&'a mut SavedDevice> {
+    let mut devices = devices.iter_mut();
+    devices
+        .find(|device| device.address == address)
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{address} is not saved")))
 }
 
 /// Files in the OS configuration directory.
@@ -109,6 +157,50 @@ impl Store {
 
     pub fn save_devices(&self, devices: &[SavedDevice]) -> io::Result<()> {
         self.save("saved_devices.json", devices)
+    }
+
+    /// Changes the list on disk, so that views holding an older copy undo nothing, and returns it.
+    pub fn update_devices(
+        &self,
+        change: impl FnOnce(&mut Vec<SavedDevice>) -> io::Result<()>,
+    ) -> io::Result<Vec<SavedDevice>> {
+        let mut devices = self.load_devices()?;
+        change(&mut devices)?;
+        self.save_devices(&devices)?;
+        Ok(devices)
+    }
+
+    /// `address` identifies a saved device. Returns the new list.
+    pub fn rename_device(&self, address: &str, new_name: &str) -> io::Result<Vec<SavedDevice>> {
+        let name = new_name.trim();
+        if name.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "the name cannot be empty",
+            ));
+        }
+        self.update_devices(|devices| {
+            let device = find_device(devices, address)?;
+            device.name = name.into();
+            device.custom_name = true;
+            Ok(())
+        })
+    }
+
+    /// The defaults for a host that is not saved.
+    pub fn load_host_prefs(&self, address: &str) -> HostSessionPrefs {
+        let devices = self.load_devices().unwrap_or_default();
+        let device = devices.into_iter().find(|d| d.address == address);
+        device.map(|device| device.prefs).unwrap_or_default()
+    }
+
+    /// Fails for a host that is not saved.
+    pub fn save_host_prefs(&self, address: &str, prefs: &HostSessionPrefs) -> io::Result<()> {
+        self.update_devices(|devices| {
+            find_device(devices, address)?.prefs = prefs.clone();
+            Ok(())
+        })
+        .map(drop)
     }
 
     /// Never replaces a damaged file: a new identity would lose every pairing.
@@ -522,6 +614,8 @@ mod tests {
             os,
             address: address.into(),
             cert_sha256: [7; 32],
+            prefs: HostSessionPrefs::default(),
+            custom_name: false,
         }
     }
 
@@ -598,6 +692,63 @@ mod tests {
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].name, "Renamed");
         assert_eq!(devices[0].os, Some(HostOs::MacOs));
+    }
+
+    #[test]
+    fn devices_from_before_prefs_and_renaming_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = serde_json::to_string(&[7; 32]).unwrap();
+        let old =
+            format!(r#"[{{"name":"Desk","os":"macos","address":"a:1","cert_sha256":{cert}}}]"#);
+        fs::write(dir.path().join("saved_devices.json"), old).unwrap();
+        let devices = Store::at(dir.path().into()).load_devices().unwrap();
+        assert_eq!(devices, [device("a:1", Some(HostOs::MacOs))]);
+    }
+
+    #[test]
+    fn prefs_are_kept_for_each_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        let devices = [device("a:1", None), device("b:2", None)];
+        store.save_devices(&devices).unwrap();
+        let prefs = HostSessionPrefs {
+            display_id: Some("left".into()),
+            follow_mode: FollowMode::Both,
+            clipboard_enabled: false,
+            capture_hotkeys: true,
+            auto_game_mode: false,
+            audio_muted: true,
+            host_audio_muted: true,
+        };
+        store.save_host_prefs("a:1", &prefs).unwrap();
+        assert_eq!(store.load_host_prefs("a:1"), prefs);
+        assert_eq!(store.load_host_prefs("b:2"), HostSessionPrefs::default());
+
+        let unsaved = store.save_host_prefs("c:3", &prefs).unwrap_err();
+        assert_eq!(unsaved.kind(), ErrorKind::NotFound);
+        assert_eq!(store.load_host_prefs("c:3"), HostSessionPrefs::default());
+    }
+
+    #[test]
+    fn renaming_needs_a_name_and_a_saved_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        store.save_devices(&[device("a:1", None)]).unwrap();
+        for (address, name, error) in [
+            ("a:1", "  ", ErrorKind::InvalidInput),
+            ("b:2", "Studio", ErrorKind::NotFound),
+        ] {
+            assert_eq!(
+                store.rename_device(address, name).unwrap_err().kind(),
+                error
+            );
+        }
+        assert_eq!(store.load_devices().unwrap(), [device("a:1", None)]);
+
+        store.rename_device("a:1", " Studio ").unwrap();
+        let devices = store.load_devices().unwrap();
+        assert_eq!(devices[0].name, "Studio");
+        assert!(devices[0].custom_name);
     }
 
     #[test]

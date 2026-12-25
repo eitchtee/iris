@@ -12,6 +12,7 @@ use crate::integration::HostBackendBridge;
 use crate::state::{AppConfig, HostPanelState, HostStatus, PeerInfo, Store};
 use crate::text_input::TextInput;
 use crate::ui::{self, button, card, dot, notice, row, theme, title_and_detail, ButtonKind};
+use crate::views::devices::Rename;
 
 const PERMISSION_CHECK: Duration = Duration::from_secs(5);
 
@@ -24,6 +25,8 @@ pub struct HostView {
     device_id: DeviceId,
     device_name: String,
     port: Entity<TextInput>,
+    /// By public key.
+    rename: Option<Rename<[u8; 32]>>,
     _events: Task<()>,
     _permissions: Task<()>,
 }
@@ -76,6 +79,7 @@ impl HostView {
             backend,
             state,
             config,
+            rename: None,
             device_id,
             device_name,
         }
@@ -118,6 +122,25 @@ impl HostView {
                 backend.decide_pairing(public_key, accepted);
             }
         }
+        cx.notify();
+    }
+
+    fn save_name(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = &self.rename else {
+            return;
+        };
+        let name = rename.name(cx);
+        if name.is_empty() {
+            return;
+        }
+        if let Some(backend) = &self.backend {
+            backend.rename(rename.key, name);
+        }
+        self.cancel_rename(cx);
+    }
+
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename = None;
         cx.notify();
     }
 
@@ -206,15 +229,35 @@ impl HostView {
         }
         card().children(self.state.trusted.iter().enumerate().map(|(index, peer)| {
             let key = peer.public_key;
-            row(index == 0).child(peer_name(peer)).child(
-                button(("revoke", index), "Revoke", ButtonKind::Danger, true)
-                    .aria_description(peer.name.clone())
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        if let Some(backend) = &this.backend {
-                            backend.revoke(key);
-                        }
-                    })),
-            )
+            if let Some(rename) = self.rename.iter().find(|rename| rename.key == key) {
+                return row(index == 0).child(rename.editor(
+                    Self::save_name,
+                    Self::cancel_rename,
+                    cx,
+                ));
+            }
+            let name = peer.name.clone();
+            row(index == 0)
+                .child(peer_name(peer))
+                .child(
+                    button(("rename", index), "Rename", ButtonKind::Secondary, true)
+                        .debug_selector(|| format!("rename-{index}"))
+                        .aria_description(peer.name.clone())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let rename = Rename::start(key, &name, Self::save_name, window, cx);
+                            this.rename = Some(rename);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    button(("revoke", index), "Revoke", ButtonKind::Danger, true)
+                        .aria_description(peer.name.clone())
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            if let Some(backend) = &this.backend {
+                                backend.revoke(key);
+                            }
+                        })),
+                )
         }))
     }
 
@@ -344,15 +387,18 @@ impl Render for HostView {
 mod tests {
     use std::cell::RefCell;
 
-    use gpui::TestAppContext;
+    use gpui::{Modifiers, TestAppContext};
     use iris_proto::auth::DeviceIdentity;
 
     use super::*;
     use crate::state::HostEvent;
+    use crate::text_input::bind_keys;
 
-    /// The port of each start, and `None` for each stop.
+    type Renames = Rc<RefCell<Vec<([u8; 32], String)>>>;
+
+    /// The port of each start, with `None` for each stop, and the renames.
     #[derive(Clone, Default)]
-    struct Calls(Rc<RefCell<Vec<Option<u16>>>>);
+    struct Calls(Rc<RefCell<Vec<Option<u16>>>>, Renames);
 
     impl HostBackendBridge for Calls {
         fn file_access(&self) -> &FileAccess {
@@ -367,6 +413,56 @@ mod tests {
         }
         fn decide_pairing(&self, _: [u8; 32], _: bool) {}
         fn revoke(&self, _: [u8; 32]) {}
+        fn rename(&self, public_key: [u8; 32], label: String) {
+            self.1.borrow_mut().push((public_key, label));
+        }
+    }
+
+    #[gpui::test]
+    fn trusted_clients_are_renamed_in_place(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let calls = Calls::default();
+        let backend = Box::new(calls.clone());
+        let id = DeviceIdentity::generate().device_id();
+        let (view, cx) =
+            cx.add_window_view(|_, cx| HostView::new(store, Some(backend), id, "desk".into(), cx));
+        view.update(cx, |view, cx| {
+            let peers = [1, 2].map(|key| PeerInfo {
+                name: "laptop".into(),
+                public_key: [key; 32],
+            });
+            view.state.apply(HostEvent::TrustedClients(peers.into()));
+            cx.notify();
+        });
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        click(cx, "rename-1");
+        cx.simulate_input(" x");
+        cx.simulate_keystrokes("escape");
+        assert!(view.read_with(cx, |view, _| view.rename.is_none()));
+
+        click(cx, "rename-1");
+        for _ in 0.."laptop".len() {
+            cx.simulate_keystrokes("backspace");
+        }
+        cx.simulate_keystrokes("enter");
+        assert!(calls.1.borrow().is_empty());
+        cx.simulate_input(" work ");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*calls.1.borrow(), [([2; 32], "work".to_owned())]);
+
+        click(cx, "rename-0");
+        cx.simulate_input(" 1");
+        click(cx, "rename-save");
+        assert_eq!(calls.1.borrow()[1], ([1; 32], "laptop 1".to_owned()));
+        assert!(view.read_with(cx, |view, _| view.rename.is_none()));
     }
 
     #[gpui::test]
