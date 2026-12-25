@@ -11,6 +11,7 @@ mod files;
 pub mod server;
 mod session;
 mod storage;
+pub mod tailscale;
 pub mod tls;
 pub mod trust;
 #[cfg(windows)]
