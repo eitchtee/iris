@@ -1,0 +1,181 @@
+//! The app's client, host and file backends talking to each other on this machine.
+
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use iris_app::backends::files::HttpFiles;
+use iris_app::backends::host::{HostBridge, HostSettings};
+use iris_app::client::{ClientCommand, ClientEvent, ConnectOptions, IrisClient};
+use iris_app::integration::{FileSession, FileTransferBridge, HostBackendBridge};
+use iris_app::state::{HostEvent, PeerInfo};
+use iris_app::views::files_drawer::{FileEntry, FileTransferEvent, FileTransferRequest};
+use iris_app::Store;
+use iris_proto::auth::DeviceIdentity;
+use iris_proto::protocol::Capabilities;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+/// Skips to the first event that `pick` takes.
+async fn until<E: std::fmt::Debug, T>(
+    mut next: impl AsyncFnMut() -> Option<E>,
+    pick: impl Fn(E) -> Option<T>,
+) -> T {
+    let wait = async {
+        loop {
+            if let Some(found) = pick(next().await.expect("the events ended")) {
+                return found;
+            }
+        }
+    };
+    timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("the event never came")
+}
+
+macro_rules! until {
+    ($events:expr, $pattern:pat $(if $guard:expr)? => $value:expr) => {
+        until(async || $events.recv().await, |event| match event {
+            $pattern $(if $guard)? => Some($value),
+            _ => None,
+        })
+        .await
+    };
+}
+
+fn connect(port: u16, identity: &DeviceIdentity) -> (IrisClient, mpsc::Receiver<ClientEvent>) {
+    let (sender, events) = mpsc::channel(64);
+    let options = ConnectOptions {
+        address: format!("127.0.0.1:{port}"),
+        identity: identity.clone(),
+        device_name: "laptop".into(),
+        pinned_cert: None,
+    };
+    (
+        IrisClient::connect(&Handle::current(), options, sender),
+        events,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_transfer_files_and_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("app"));
+    let shown_id = store.load_or_create_identity().unwrap().device_id();
+    let files_root = dir.path().join("shared");
+    let bridge = HostBridge::new(
+        &Handle::current(),
+        HostSettings {
+            data_dir: store.dir().into(),
+            files_root: files_root.clone(),
+            ip: Ipv4Addr::LOCALHOST.into(),
+        },
+    );
+    let (sender, mut host) = mpsc::unbounded_channel();
+    bridge.subscribe(sender);
+    until!(host, HostEvent::TrustedClients(trusted) if trusted.is_empty() => ());
+    bridge.start(0);
+    let port = until!(host, HostEvent::Listening { port } => port);
+
+    // A client that gives up takes its request with it.
+    let laptop = DeviceIdentity::generate();
+    let peer = PeerInfo {
+        name: "laptop".into(),
+        public_key: laptop.public_key(),
+    };
+    let (client, _events) = connect(port, &laptop);
+    until!(host, HostEvent::PairingRequested(asked) if asked == peer => ());
+    drop(client);
+    until!(host, HostEvent::PairingCancelled { public_key } if public_key == peer.public_key => ());
+
+    let (client, mut events) = connect(port, &laptop);
+    let host_id = until!(events, ClientEvent::AwaitingApproval { host_id, .. } => host_id);
+    assert_eq!(host_id, shown_id, "the host has the identity the UI shows");
+    until!(host, HostEvent::PairingRequested(asked) if asked == peer => ());
+    bridge.decide_pairing(peer.public_key, true);
+    let connected = until!(events, ClientEvent::Connected(host) => host);
+    assert!(connected.capabilities.contains(Capabilities::FILE_TRANSFER));
+    until!(host, HostEvent::Viewers(1) => ());
+    until!(host, HostEvent::TrustedClients(trusted) if trusted == [peer.clone()] => ());
+
+    // Keeps the session's channel moving.
+    let ended = tokio::spawn(async move { while events.recv().await.is_some() {} });
+
+    let session = FileSession {
+        address: format!("127.0.0.1:{port}"),
+        cert_sha256: connected.cert_sha256,
+        token: connected.session_token.expect("a token"),
+    };
+    let http = HttpFiles::new(Handle::current());
+    let (sender, mut files) = mpsc::unbounded_channel();
+    let request = http.open(session.clone(), sender);
+
+    // Large enough that a refusal arrives in the middle of the upload.
+    let content: Vec<u8> = (0..8_000_000u32).map(|i| (i % 251) as u8).collect();
+    let local = dir.path().join("a & b+ç.bin");
+    std::fs::write(&local, &content).unwrap();
+    std::fs::create_dir(files_root.join("sub folder")).unwrap();
+    let folder = vec!["sub folder".to_owned()];
+    let upload = || FileTransferRequest::Upload {
+        from: local.clone(),
+        to_folder: folder.clone(),
+    };
+    request(upload());
+    let total = until!(files, FileTransferEvent::Started { total_bytes, .. } => total_bytes);
+    assert_eq!(total, content.len() as u64);
+    until!(files, FileTransferEvent::Ended { result, .. } => result).unwrap();
+    request(upload());
+    let refused = until!(files, FileTransferEvent::Ended { result, .. } => result);
+    assert_eq!(refused, Err("The host refused: already exists".into()));
+
+    request(FileTransferRequest::List(folder.clone()));
+    let entry = FileEntry {
+        name: "a & b+ç.bin".into(),
+        is_dir: false,
+        size: total,
+    };
+    let listed = until!(files, FileTransferEvent::Listed { path, entries } => (path, entries));
+    assert_eq!(listed, (folder.clone(), Ok(vec![entry.clone()])));
+
+    let copy = dir.path().join("copy.bin");
+    std::fs::write(&copy, "replaced").unwrap();
+    let download = |name: &str| FileTransferRequest::Download {
+        from: vec![folder[0].clone(), name.into()],
+        to: copy.clone(),
+    };
+    request(download(&entry.name));
+    until!(files, FileTransferEvent::Ended { result, .. } => result).unwrap();
+    assert!(std::fs::read(&copy).unwrap() == content);
+    request(download("missing"));
+    let missing = until!(files, FileTransferEvent::Ended { result, .. } => result);
+    assert_eq!(missing, Err("The host refused: not found".into()));
+    assert!(std::fs::read(&copy).unwrap() == content, "still there");
+
+    // Another certificate must never see the token.
+    let (sender, mut wrong) = mpsc::unbounded_channel();
+    let request_wrong = http.open(
+        FileSession {
+            cert_sha256: [0; 32],
+            ..session
+        },
+        sender,
+    );
+    request_wrong(FileTransferRequest::List(Vec::new()));
+    let listed = until!(wrong, FileTransferEvent::Listed { entries, .. } => entries);
+    assert!(listed.is_err());
+
+    bridge.revoke(peer.public_key);
+    until!(host, HostEvent::TrustedClients(trusted) if trusted.is_empty() => ());
+    timeout(Duration::from_secs(10), ended)
+        .await
+        .expect("the revoked client stays connected")
+        .unwrap();
+    until!(host, HostEvent::Viewers(0) => ());
+    request(FileTransferRequest::List(Vec::new()));
+    let listed = until!(files, FileTransferEvent::Listed { entries, .. } => entries);
+    assert_eq!(listed, Err("The host refused: no such session".into()));
+
+    client.send(ClientCommand::Disconnect);
+    bridge.stop();
+    until!(host, HostEvent::Stopped => ());
+}

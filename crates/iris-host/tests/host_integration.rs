@@ -421,6 +421,7 @@ async fn declined_and_unproven_clients_get_nothing() {
         .await;
     let rejected = ControlMessage::AuthResult {
         status: AuthStatus::Rejected,
+        session_token: None,
     };
     assert_eq!(client.control().await, rejected);
     assert!(client.is_closed().await);
@@ -446,7 +447,10 @@ async fn input_and_commands_reach_the_backend() {
             display_gen,
         },
     };
-    client.send_frame(key(true)).await; // not in desktop mode
+    client.send_frame(key(true)).await;
+    client
+        .send_frame(BinaryFrame::MouseRelative { dx: 1, dy: 1 })
+        .await; // not in desktop mode
     client.send(click(7.0, display_gen)).await;
     client.send(click(0.1, display_gen + 1)).await; // another picture
     let mode = InputMode::Game;
@@ -484,6 +488,7 @@ async fn input_and_commands_reach_the_backend() {
     assert_eq!(
         *f.backend.done.lock(),
         [
+            format!("one: {raw_key:?}"),
             format!("one: MouseMoveAbs {{ x: 1.0, y: 0.5, display_gen: {display_gen} }}"),
             "one: ReleaseAllKeys".into(),
             "one: MouseMoveRel { dx: 3, dy: -4 }".into(),
@@ -533,6 +538,10 @@ async fn stream_moves_between_displays() {
     assert_eq!(client.control().await, list);
     assert_eq!(client.control().await, changed("one", 64));
     assert_eq!(client.video().await, (true, first + 4));
+
+    client.send(ControlMessage::RequestKeyframe).await;
+    assert_eq!(client.control().await, changed("one", 64));
+    while client.video().await != (true, first + 5) {}
 }
 
 #[tokio::test]

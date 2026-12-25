@@ -82,6 +82,9 @@ pub enum ControlMessage {
     },
     AuthResult {
         status: AuthStatus,
+        /// Sent with `accepted`: authorizes HTTP file requests while this session lasts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
     },
 
     DisplayList {
@@ -96,6 +99,8 @@ pub enum ControlMessage {
     SetFollowMode {
         mode: FollowMode,
     },
+    /// The client's decoder lost the stream and can only resume at a keyframe.
+    RequestKeyframe,
 
     SetInputMode {
         mode: InputMode,
@@ -328,8 +333,20 @@ mod tests {
             (
                 ControlMessage::AuthResult {
                     status: AuthStatus::PairingRequired,
+                    session_token: None,
                 },
                 json!({"type": "auth_result", "status": "pairing_required"}),
+            ),
+            (
+                ControlMessage::AuthResult {
+                    status: AuthStatus::Accepted,
+                    session_token: Some("t0k".into()),
+                },
+                json!({"type": "auth_result", "status": "accepted", "session_token": "t0k"}),
+            ),
+            (
+                ControlMessage::RequestKeyframe,
+                json!({"type": "request_keyframe"}),
             ),
             (
                 ControlMessage::DisplayList {

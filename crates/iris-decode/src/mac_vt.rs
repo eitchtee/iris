@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut, NonNull};
 
+use bytes::Bytes;
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, Type};
 use objc2_core_media::{
     kCMBlockBufferAssureMemoryNowFlag, kCMTimeInvalid, CMBlockBuffer, CMFormatDescription,
@@ -12,7 +13,9 @@ use objc2_core_media::{
 use objc2_core_video::{
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
     kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA, CVImageBuffer, CVPixelBuffer,
-    CVPixelBufferGetHeight, CVPixelBufferGetWidth,
+    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress,
 };
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord,
@@ -44,6 +47,26 @@ impl RetainedCvPixelBuffer {
 
     pub fn height(&self) -> usize {
         CVPixelBufferGetHeight(&self.0)
+    }
+
+    /// The BGRA rows and the bytes from one to the next.
+    pub(crate) fn copy_bgra(&self) -> Result<(Bytes, usize), DecodeError> {
+        let flags = CVPixelBufferLockFlags::ReadOnly;
+        // SAFETY: the buffer is valid, and is unlocked below with the same flags.
+        let locked = unsafe { CVPixelBufferLockBaseAddress(&self.0, flags) };
+        check("CVPixelBufferLockBaseAddress", locked)?;
+        let stride = CVPixelBufferGetBytesPerRow(&self.0);
+        let base = CVPixelBufferGetBaseAddress(&self.0).cast::<u8>();
+        let data = if base.is_null() {
+            Err(DecodeError::InvalidData("a picture without pixels"))
+        } else {
+            // SAFETY: while locked, `base` points at `height` rows of `stride` bytes.
+            let rows = unsafe { std::slice::from_raw_parts(base, stride * self.height()) };
+            Ok(Bytes::copy_from_slice(rows))
+        };
+        // SAFETY: locked above.
+        unsafe { CVPixelBufferUnlockBaseAddress(&self.0, flags) };
+        Ok((data?, stride))
     }
 }
 

@@ -32,7 +32,6 @@ tokio = { workspace = true, features = [
 	"io-util",
 ] }
 axum = { version = "0.8", features = ["ws"] }
-libc = "0.2"
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -68,6 +67,7 @@ hyper-util = { version = "0.1", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 nix = { version = "0.31", features = ["fs", "poll", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

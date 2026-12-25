@@ -9,7 +9,7 @@ use gpui::{
 };
 use tokio::sync::mpsc;
 
-use crate::integration::{FileRequests, FileTransferBridge};
+use crate::integration::{FileRequests, FileSession, FileTransferBridge};
 use crate::ui::{self, button, notice, row, theme, ButtonKind};
 
 pub const WIDTH: f32 = 380.;
@@ -150,14 +150,13 @@ pub struct FilesDrawer {
 
 impl FilesDrawer {
     pub fn new(
-        bridge: Option<&dyn FileTransferBridge>,
-        address: &str,
+        bridge: Option<(&dyn FileTransferBridge, FileSession)>,
         cx: &mut Context<Self>,
     ) -> Self {
         let (sender, mut events) = mpsc::unbounded_channel();
         let drawer = Self {
             state: DrawerState::default(),
-            requests: bridge.map(|bridge| bridge.open(address, sender)),
+            requests: bridge.map(|(bridge, session)| bridge.open(session, sender)),
             error: None,
             _events: cx.spawn(async move |this, cx| {
                 while let Some(event) = events.recv().await {

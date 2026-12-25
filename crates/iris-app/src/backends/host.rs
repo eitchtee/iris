@@ -1,0 +1,246 @@
+//! Shares this device through `iris-host`.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use iris_host::trust::TrustStore;
+use iris_host::{HostConfig, HostError, HostHandle, HostServer, PairingPrompt};
+use iris_proto::auth::DeviceId;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
+use tokio::time::interval;
+
+use crate::integration::HostBackendBridge;
+use crate::state::{HostEvent, PeerInfo, WindowsReadiness};
+
+/// How often viewers, pairings and withdrawn requests are checked.
+const TICK: Duration = Duration::from_millis(500);
+
+pub struct HostSettings {
+    /// The app's own directory, so that the host has the identity the UI shows.
+    pub data_dir: PathBuf,
+    pub files_root: PathBuf,
+    /// Hosts on a loopback address are not announced on the network.
+    pub ip: IpAddr,
+}
+
+enum Command {
+    Subscribe(UnboundedSender<HostEvent>),
+    Start(u16),
+    Stop,
+    Decide([u8; 32], bool),
+    Revoke([u8; 32]),
+}
+
+/// Hands every call to a task that owns the host.
+pub struct HostBridge(UnboundedSender<Command>);
+
+impl HostBridge {
+    pub fn new(runtime: &Handle, settings: HostSettings) -> Self {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        runtime.spawn(run(settings, receiver));
+        Self(commands)
+    }
+
+    fn send(&self, command: Command) {
+        let _ = self.0.send(command);
+    }
+}
+
+impl HostBackendBridge for HostBridge {
+    fn subscribe(&self, events: UnboundedSender<HostEvent>) {
+        self.send(Command::Subscribe(events));
+    }
+
+    fn start(&self, port: u16) {
+        self.send(Command::Start(port));
+    }
+
+    fn stop(&self) {
+        self.send(Command::Stop);
+    }
+
+    fn decide_pairing(&self, public_key: [u8; 32], accepted: bool) {
+        self.send(Command::Decide(public_key, accepted));
+    }
+
+    fn revoke(&self, public_key: [u8; 32]) {
+        self.send(Command::Revoke(public_key));
+    }
+}
+
+struct Sharing {
+    settings: HostSettings,
+    pairing: mpsc::Sender<PairingPrompt>,
+    events: Option<UnboundedSender<HostEvent>>,
+    host: Option<HostHandle>,
+    /// Requests the user has not answered. Dropping one declines it.
+    waiting: HashMap<[u8; 32], oneshot::Sender<bool>>,
+    viewers: usize,
+    /// As last reported.
+    trusted: Option<Vec<PeerInfo>>,
+}
+
+async fn run(settings: HostSettings, mut commands: UnboundedReceiver<Command>) {
+    let (pairing, mut prompts) = mpsc::channel(8);
+    let mut sharing = Sharing {
+        settings,
+        pairing,
+        events: None,
+        host: None,
+        waiting: HashMap::new(),
+        viewers: 0,
+        trusted: None,
+    };
+    let mut tick = interval(TICK);
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(command) => sharing.command(command).await,
+                None => return,
+            },
+            Some(prompt) = prompts.recv() => sharing.ask(prompt),
+            _ = tick.tick(), if sharing.host.is_some() => sharing.refresh(),
+        }
+    }
+}
+
+impl Sharing {
+    fn emit(&self, event: HostEvent) {
+        if let Some(events) = &self.events {
+            let _ = events.send(event);
+        }
+    }
+
+    async fn command(&mut self, command: Command) {
+        match command {
+            Command::Subscribe(events) => {
+                self.events = Some(events);
+                self.trusted = None;
+                self.report_trusted();
+                if cfg!(windows) {
+                    // This host runs inside the app, which can do neither.
+                    self.emit(HostEvent::WindowsReadiness(WindowsReadiness {
+                        service_running: false,
+                        remote_unlock: false,
+                    }));
+                }
+            }
+            Command::Start(port) => {
+                self.stop().await;
+                self.start(port).await;
+            }
+            Command::Stop => {
+                self.stop().await;
+                self.emit(HostEvent::Stopped);
+            }
+            Command::Decide(key, accepted) => {
+                if let Some(responder) = self.waiting.remove(&key) {
+                    let _ = responder.send(accepted);
+                }
+            }
+            Command::Revoke(key) => {
+                let id = DeviceId::from_public_key(&key).to_string();
+                // A running host ends the sessions of a client that is no longer trusted.
+                if let Err(error) = self.with_trust(|trust| trust.remove_trusted(&id)) {
+                    self.emit(HostEvent::Error(format!(
+                        "Could not revoke this device: {error}"
+                    )));
+                }
+                self.report_trusted();
+            }
+        }
+    }
+
+    async fn start(&mut self, port: u16) {
+        let settings = &self.settings;
+        let mut config = HostConfig::new(settings.data_dir.clone(), self.pairing.clone());
+        config.files_root = settings.files_root.clone();
+        config.bind_addr = (settings.ip, port).into();
+        match HostServer::start(config).await {
+            Ok(host) => {
+                let port = host.status().bind_addr.port();
+                self.host = Some(host);
+                self.emit(HostEvent::Listening { port });
+            }
+            Err(error) => self.emit(HostEvent::Failed(format!("Could not share: {error}"))),
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.waiting.clear();
+        self.viewers = 0;
+        if let Some(host) = self.host.take() {
+            host.shutdown().await;
+        }
+    }
+
+    fn ask(&mut self, prompt: PairingPrompt) {
+        // Its host has stopped or its client has left meanwhile.
+        if prompt.responder.is_closed() {
+            return;
+        }
+        self.waiting.insert(prompt.public_key, prompt.responder);
+        self.emit(HostEvent::PairingRequested(PeerInfo {
+            name: prompt.device_name,
+            public_key: prompt.public_key,
+        }));
+    }
+
+    /// The host does not announce changes, so this looks for them.
+    fn refresh(&mut self) {
+        let withdrawn: Vec<_> = self
+            .waiting
+            .extract_if(|_, responder| responder.is_closed())
+            .collect();
+        for (public_key, _) in withdrawn {
+            self.emit(HostEvent::PairingCancelled { public_key });
+        }
+        let viewers = self
+            .host
+            .as_ref()
+            .map_or(0, |host| host.status().connected_clients);
+        if viewers != self.viewers {
+            self.viewers = viewers;
+            self.emit(HostEvent::Viewers(viewers));
+        }
+        self.report_trusted();
+    }
+
+    fn with_trust<T>(
+        &self,
+        action: impl FnOnce(&TrustStore) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        match &self.host {
+            Some(host) => action(host.trust()),
+            None => action(&TrustStore::load(&self.settings.data_dir)?),
+        }
+    }
+
+    fn report_trusted(&mut self) {
+        let trusted = match self.with_trust(|trust| Ok(trust.list_trusted())) {
+            Ok(trusted) => trusted,
+            Err(error) => {
+                return self.emit(HostEvent::Error(format!(
+                    "Could not load trusted devices: {error}"
+                )))
+            }
+        };
+        let trusted: Vec<_> = trusted
+            .into_iter()
+            .filter_map(|client| {
+                Some(PeerInfo {
+                    public_key: client.public_key()?,
+                    name: client.label,
+                })
+            })
+            .collect();
+        if self.trusted.as_ref() != Some(&trusted) {
+            self.trusted = Some(trusted.clone());
+            self.emit(HostEvent::TrustedClients(trusted));
+        }
+    }
+}

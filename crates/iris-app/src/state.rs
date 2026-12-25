@@ -87,6 +87,10 @@ impl Store {
         Self { dir }
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn load_config(&self) -> io::Result<AppConfig> {
         self.load("config.json")
     }
@@ -330,7 +334,10 @@ pub enum HostEvent {
         port: u16,
     },
     Stopped,
+    /// Sharing could not start.
     Failed(String),
+    /// Something else went wrong; sharing goes on.
+    Error(String),
     Viewers(usize),
     PairingRequested(PeerInfo),
     /// The client gave up before anyone answered.
@@ -365,6 +372,7 @@ impl HostPanelState {
                 self.stopped();
                 self.error = Some(error);
             }
+            HostEvent::Error(error) => self.error = Some(error),
             HostEvent::Viewers(viewers) => self.viewers = viewers,
             HostEvent::PairingRequested(peer) => {
                 self.take_pending(&peer.public_key);

@@ -24,7 +24,7 @@ from the two peers cannot be compared directly.
 | Group | Client → host | Host → client | Either way |
 | --- | --- | --- | --- |
 | Session | `client_hello`, `auth_response`, `pair_request` | `server_hello`, `auth_challenge`, `pair_decision`, `auth_result` | |
-| Displays | `select_display`, `set_follow_mode` | `display_list`, `display_changed` | |
+| Displays | `select_display`, `set_follow_mode`, `request_keyframe` | `display_list`, `display_changed` | |
 | Input | `set_input_mode`, `input_event` | | |
 | Clipboard | | | `clipboard_update` |
 | Secure desktop | `send_sas`, `wake_display` | `desktop_state_changed` | |
@@ -58,7 +58,8 @@ The client signs these bytes, concatenated:
 The host verifies the signature with the key from `client_hello` before anything else:
 
 - Invalid signature: `rejected`, then close.
-- Valid signature from a paired key: `accepted`.
+- Valid signature from a paired key: `accepted`. This message also carries `session_token`,
+  which authorizes [file transfer](#file-transfer). The other statuses leave the field out.
 - Valid signature from an unknown key: `pairing_required`. The client may then send
   `pair_request`. The host shows its user the client's name and device ID. If the user
   accepts, the host stores the client's full public key.
@@ -89,7 +90,7 @@ Unknown bits are ignored.
 | 1 | `MULTI_MONITOR` |
 | 2 | `AUTO_FOLLOW` |
 | 3 | `CLIPBOARD` |
-| 4 | `FILE_TRANSFER` (reserved: version 1 has no file messages) |
+| 4 | `FILE_TRANSFER` (over HTTP, see [File transfer](#file-transfer)) |
 | 5 | `REMOTE_UNLOCK_SAS` |
 | 6 | `FULL_HOTKEY_CAPTURE` |
 | 7 | `HW_ENCODE` |
@@ -120,7 +121,7 @@ Each `input_event` wraps an `event` object with its own `kind`.
 | | `desktop` | `game` |
 | --- | --- | --- |
 | Pointer | `mouse_move_abs` | `mouse_move_rel` or frame `0x04` |
-| Keyboard | `key_sym`, `text_input` | `raw_key` or frame `0x05` |
+| Keyboard | `key_sym`, `text_input`, `raw_key` or frame `0x05` | `raw_key` or frame `0x05` |
 | Both modes | `mouse_button`, `mouse_scroll`, `release_all_keys` | same |
 
 - `mouse_move_abs` has `x` and `y` from 0.0 to 1.0 across the streamed display, so it does
@@ -128,7 +129,8 @@ Each `input_event` wraps an `event` object with its own `kind`.
 - `mouse_scroll` counts wheel notches and may be fractional. Positive is right and up.
 - `key_sym` is an X11 keysym: the symbol the client's layout produced.
 - `raw_key` is a USB HID page 0x07 usage: the physical key. The host's layout decides what
-  it types.
+  it types. In `desktop` mode, clients send it while they capture all hotkeys, so that
+  shortcuts such as Alt+Tab reach the host.
 - Clients should use the binary frames for high-rate game input; the JSON forms mean the same.
 
 Clients send `release_all_keys` when they lose focus or change mode. The host also releases
@@ -157,6 +159,9 @@ Whenever the streamed display or its geometry changes, for any reason, the host:
 2. sends `display_changed` with the new display;
 3. starts the new generation with a keyframe.
 
+A client whose decoder cannot continue sends `request_keyframe`, and the host starts a new
+generation in the same way. Clients should wait at least a second before they ask again.
+
 `mouse_move_abs` repeats the `display_gen` of the frame the user was looking at. The host
 drops moves from older generations, so they cannot land on the wrong display.
 
@@ -168,6 +173,21 @@ update from that sender, and `content_hash`: the SHA-256 of the UTF-8 text or PN
 To prevent loops, a peer remembers the hash of the last content it applied or sent, and does not
 send content with that same hash. It ignores updates whose sequence is not newer than the last
 one from the peer.
+
+## File transfer
+
+Files move over HTTPS on the same port as the session, below the host's shared folder. Each request
+needs `Authorization: Bearer <session_token>`, with the token from `accepted`. The token stops
+working when its session ends. `path` is relative to the shared folder, separated by `/` and
+URL-encoded.
+
+| Request | Answer |
+| --- | --- |
+| `GET /files/list?path=` | `{"entries": [{"name", "is_dir", "size", "modified_unix"}]}` |
+| `GET /files/download?path=` | The file |
+| `PUT /files/upload?path=` | `201`. The body becomes a new file; an existing one gives `409`. |
+
+Errors are `{"error": "<reason>"}` with a matching status code.
 
 ## Secure desktop
 

@@ -1,9 +1,10 @@
 //! Iris desktop app: connects to other devices and shares this one.
 //!
-//! The binary runs with the default [`Integrations`]. A build that has a decoder, a host backend,
-//! discovery or file transfer passes them to [`run`].
+//! The UI reaches decoding, hosting, discovery and file transfer through [`Integrations`]; the
+//! real ones are in [`backends`].
 
 mod app;
+pub mod backends;
 pub mod client;
 pub mod integration;
 mod keys;

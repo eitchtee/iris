@@ -143,6 +143,7 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
     .await?;
     let rejected = ControlMessage::AuthResult {
         status: AuthStatus::Rejected,
+        session_token: None,
     };
     if let Err(e) = verify_challenge(&client.public_key, &host_key, &nonce, &signature) {
         send(socket, &rejected).await?;
@@ -154,6 +155,7 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
 
     let required = ControlMessage::AuthResult {
         status: AuthStatus::PairingRequired,
+        session_token: None,
     };
     send(socket, &required).await?;
     expect(socket, PERSON_TIMEOUT, |m| {
@@ -337,25 +339,17 @@ impl Session {
         }
     }
 
-    fn send_text(&self, text: String) -> Result<(), Ended> {
+    fn send(&self, message: &ControlMessage) -> Result<(), Ended> {
         self.out
-            .try_send(text)
+            .try_send(json(message)?)
             .map_err(|_| "the client stopped reading".into())
     }
 
-    fn send(&self, message: &ControlMessage) -> Result<(), Ended> {
-        self.send_text(json(message)?)
-    }
-
     fn start(&mut self) -> Result<(), Ended> {
-        // The token for file transfers rides along as an extra field, which clients that
-        // don't know it ignore. It works for as long as this session lasts.
-        let accepted = ControlMessage::AuthResult {
+        self.send(&ControlMessage::AuthResult {
             status: AuthStatus::Accepted,
-        };
-        let mut accepted = serde_json::to_value(accepted).map_err(|e| e.to_string())?;
-        accepted["session_token"] = self.token.as_str().into();
-        self.send_text(accepted.to_string())?;
+            session_token: Some(self.token.clone()),
+        })?;
 
         self.displays = self.host.backend.displays().unwrap_or_else(|e| {
             log::warn!("cannot list the displays: {e}");
@@ -502,6 +496,8 @@ impl Session {
                 self.follow = mode;
                 self.followed = None;
             }
+            // Every stream starts with a keyframe, even if the picture never changes again.
+            ControlMessage::RequestKeyframe => self.restart_stream()?,
             ControlMessage::SetInputMode { mode } => {
                 if mode != self.mode {
                     self.release_all();
@@ -548,10 +544,10 @@ impl Session {
             InputEvent::KeySym { .. } | InputEvent::TextInput { .. } => {
                 self.mode == InputMode::Desktop
             }
-            InputEvent::MouseMoveRel { .. } | InputEvent::RawKey { .. } => {
-                self.mode == InputMode::Game
-            }
-            InputEvent::MouseButton { .. }
+            InputEvent::MouseMoveRel { .. } => self.mode == InputMode::Game,
+            // In desktop mode they come from clients that capture all hotkeys.
+            InputEvent::RawKey { .. }
+            | InputEvent::MouseButton { .. }
             | InputEvent::MouseScroll { .. }
             | InputEvent::ReleaseAllKeys => true,
         };

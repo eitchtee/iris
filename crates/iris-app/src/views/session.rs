@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, prelude::*, px, rgb, rgba, Bounds, ClipboardEntry, ClipboardItem, Context,
@@ -22,7 +23,9 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 
 use crate::client::{ClientCommand, ClientEvent, ConnectOptions, ConnectedHost, IrisClient};
-use crate::integration::{DecodedFrame, DecoderFactory, FileTransferBridge};
+use crate::integration::{
+    DecodedFrame, DecoderFactory, FileSession, FileTransferBridge, FrameReceiver, VideoError,
+};
 use crate::keys::KeyForwarder;
 use crate::state::{follow_mode_label, Rect, SessionHudState};
 use crate::ui::{button, dot, muted, notice, theme, ButtonKind};
@@ -32,6 +35,9 @@ use crate::views::files_drawer::{self, FilesDrawer};
 const ESCAPE_CHORD: &str = "Ctrl+Alt+Shift+G";
 /// Encoded frames waiting for the decoder before the host is slowed down.
 const EVENT_BUFFER: usize = 64;
+/// Between keyframe requests. The wait doubles until a picture arrives.
+const KEYFRAME_WAIT: Duration = Duration::from_secs(1);
+const MAX_KEYFRAME_WAIT: Duration = Duration::from_secs(30);
 const LINES_PER_NOTCH: f32 = 3.0;
 const PIXELS_PER_NOTCH: f32 = 40.0;
 
@@ -113,6 +119,7 @@ pub struct SessionView {
     screen_area: Rect,
     picture: Option<Picture>,
     files: Option<Entity<FilesDrawer>>,
+    file_session: Option<FileSession>,
     notice: Option<String>,
     /// Content both sides already have, so it is not echoed back.
     synced_clipboard: Option<ClipboardContent>,
@@ -180,6 +187,7 @@ impl SessionView {
             },
             picture: None,
             files: None,
+            file_session: None,
             notice: None,
             synced_clipboard: None,
             _updates: connection.updates,
@@ -246,6 +254,15 @@ impl SessionView {
         self.target.name = host.name.clone();
         // A later reconnect must reach this same host.
         self.target.pinned_cert = Some(host.cert_sha256);
+        self.file_session = host
+            .session_token
+            .clone()
+            .filter(|_| host.capabilities.contains(Capabilities::FILE_TRANSFER))
+            .map(|token| FileSession {
+                address: self.target.address.clone(),
+                cert_sha256: host.cert_sha256,
+                token,
+            });
         self.send_clipboard(cx);
         cx.emit(SessionEvent::Connected(host));
     }
@@ -806,8 +823,8 @@ impl SessionView {
         // Kept while hidden, so transfers go on.
         if self.files.is_none() {
             let env = self.env.clone();
-            let address = self.target.address.clone();
-            self.files = Some(cx.new(|cx| FilesDrawer::new(env.files.as_deref(), &address, cx)));
+            let bridge = env.files.as_deref().zip(self.file_session.clone());
+            self.files = Some(cx.new(|cx| FilesDrawer::new(bridge, cx)));
         }
         cx.notify();
     }
@@ -1004,9 +1021,12 @@ fn connect(
         pinned_cert: target.pinned_cert,
     };
     let decoder = env.decoder.clone();
-    std::thread::spawn(move || pump(received, decoder, updates, pictures));
+    let client = IrisClient::connect(&env.runtime, options, events);
+    // Weak, because a sender would keep the session open.
+    let commands = client.sender().downgrade();
+    std::thread::spawn(move || pump(received, decoder, commands, updates, pictures));
     Connection {
-        client: IrisClient::connect(&env.runtime, options, events),
+        client,
         updates: cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = pending_updates.recv().await {
                 let handled = this.update_in(cx, |this, window, cx| {
@@ -1037,11 +1057,14 @@ fn connect(
 fn pump(
     mut events: mpsc::Receiver<ClientEvent>,
     factory: Option<DecoderFactory>,
+    commands: mpsc::WeakUnboundedSender<ClientCommand>,
     updates: mpsc::UnboundedSender<Update>,
     pictures: watch::Sender<Option<Picture>>,
 ) {
     let mut decoder = None;
     let mut last_error = None;
+    let mut keyframe_wait = KEYFRAME_WAIT;
+    let mut next_request = Instant::now();
     while let Some(event) = events.blocking_recv() {
         let ClientEvent::VideoFrame(frame) = event else {
             if updates.send(Update::Client(event)).is_err() {
@@ -1054,12 +1077,23 @@ fn pump(
         match decoded {
             Ok(Some(picture)) => {
                 last_error = None;
+                keyframe_wait = KEYFRAME_WAIT;
                 pictures.send_replace(Some(picture));
             }
             Ok(None) => {}
+            Err(VideoError::NeedsKeyframe) => {
+                if Instant::now() < next_request {
+                    continue;
+                }
+                if let Some(commands) = commands.upgrade() {
+                    let _ = commands.send(ClientCommand::RequestKeyframe);
+                }
+                next_request = Instant::now() + keyframe_wait;
+                keyframe_wait = (keyframe_wait * 2).min(MAX_KEYFRAME_WAIT);
+            }
             // A broken stream fails on every frame; say it once.
-            Err(error) if last_error.as_ref() == Some(&error) => {}
-            Err(error) => {
+            Err(VideoError::Failed(error)) if last_error.as_ref() == Some(&error) => {}
+            Err(VideoError::Failed(error)) => {
                 let _ = updates.send(Update::VideoError(error.clone()));
                 last_error = Some(error);
             }
@@ -1068,15 +1102,16 @@ fn pump(
 }
 
 fn decode(
-    decoder: &mut Option<Box<dyn crate::integration::FrameReceiver>>,
+    decoder: &mut Option<Box<dyn FrameReceiver>>,
     factory: &DecoderFactory,
     frame: BinaryFrame,
-) -> Result<Option<Picture>, String> {
+) -> Result<Option<Picture>, VideoError> {
     let decoder = match decoder {
         Some(decoder) => decoder,
-        None => decoder.insert(factory()?),
+        None => decoder.insert(factory().map_err(VideoError::Failed)?),
     };
-    decoder.receive(frame)?.map(Picture::new).transpose()
+    let picture = decoder.receive(frame)?.map(Picture::new).transpose();
+    picture.map_err(VideoError::Failed)
 }
 
 fn captured_command(event: CapturedEvent) -> Option<ClientCommand> {
@@ -1191,12 +1226,11 @@ mod tests {
     use iris_proto::protocol::DesktopState;
 
     use super::*;
-    use crate::integration::FrameReceiver;
 
     struct FakeDecoder;
 
     impl FrameReceiver for FakeDecoder {
-        fn receive(&mut self, frame: BinaryFrame) -> Result<Option<DecodedFrame>, String> {
+        fn receive(&mut self, frame: BinaryFrame) -> Result<Option<DecodedFrame>, VideoError> {
             let BinaryFrame::Video {
                 keyframe,
                 display_gen,
@@ -1207,7 +1241,7 @@ mod tests {
                 panic!("not video")
             };
             if !keyframe {
-                return Err("needs a keyframe".into());
+                return Err(VideoError::NeedsKeyframe);
             }
             Ok(Some(DecodedFrame {
                 width: 1,
@@ -1228,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn pump_keeps_the_newest_picture_and_reports_an_error_once() {
+    fn pump_keeps_the_newest_picture_and_reports_problems_once() {
         let (events, received) = mpsc::channel(8);
         let (updates, mut seen) = mpsc::unbounded_channel();
         let (pictures, latest) = watch::channel(None);
@@ -1238,14 +1272,17 @@ mod tests {
             video(false, 2, &[]),
             video(false, 2, &[]),
             video(true, 3, &[0]),
+            video(true, 3, &[0]),
             ClientEvent::DesktopStateChanged(DesktopState::LockScreen),
         ] {
             events.try_send(event).unwrap();
         }
         drop(events);
+        let (client, mut commands) = IrisClient::for_test();
         pump(
             received,
             Some(Arc::new(|| Ok(Box::new(FakeDecoder)))),
+            client.sender().downgrade(),
             updates,
             pictures,
         );
@@ -1262,8 +1299,10 @@ mod tests {
                 _ => panic!("unexpected update"),
             }
         }
-        // The missing keyframe, then the picture of the wrong size.
-        assert_eq!((errors, states), (2, 1));
+        // The picture of the wrong size.
+        assert_eq!((errors, states), (1, 1));
+        assert_eq!(commands.try_recv(), Ok(ClientCommand::RequestKeyframe));
+        assert!(commands.try_recv().is_err());
     }
 
     fn sent(commands: &mut mpsc::UnboundedReceiver<ClientCommand>) -> Vec<InputEvent> {

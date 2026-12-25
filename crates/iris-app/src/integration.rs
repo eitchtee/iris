@@ -1,5 +1,6 @@
-//! Seams for the crates that are built separately: video decoding, hosting, LAN discovery and
-//! file transfer. Everything left out of [`Integrations`] shows as unavailable in the UI.
+//! The seam between the UI and video decoding, hosting, LAN discovery and file transfer, which
+//! [`backends`](crate::backends) implements. Everything left out of [`Integrations`] shows as
+//! unavailable in the UI.
 
 use std::sync::Arc;
 
@@ -18,10 +19,18 @@ pub struct DecodedFrame {
     pub bgra: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoError {
+    /// Decoding resumes once the host sends a keyframe.
+    NeedsKeyframe,
+    /// Worth telling the user.
+    Failed(String),
+}
+
 /// Decodes one session's video. It lives on a thread of its own and may block.
 pub trait FrameReceiver {
     /// Takes every [`BinaryFrame::Video`] in order. Returns the newest picture that is ready.
-    fn receive(&mut self, frame: BinaryFrame) -> Result<Option<DecodedFrame>, String>;
+    fn receive(&mut self, frame: BinaryFrame) -> Result<Option<DecodedFrame>, VideoError>;
 }
 
 /// Runs on the decoding thread, so the decoder itself need not be `Send`.
@@ -50,11 +59,24 @@ pub struct DiscoveredHostInfo {
     pub address: String,
 }
 
+/// What file requests of one session need.
+#[derive(Clone)]
+pub struct FileSession {
+    /// `host:port`.
+    pub address: String,
+    pub cert_sha256: [u8; 32],
+    pub token: String,
+}
+
 /// Sends requests for one session; dropping it ends that session's transfers.
 pub type FileRequests = Box<dyn Fn(FileTransferRequest)>;
 
 pub trait FileTransferBridge {
-    fn open(&self, address: &str, events: UnboundedSender<FileTransferEvent>) -> FileRequests;
+    fn open(
+        &self,
+        session: FileSession,
+        events: UnboundedSender<FileTransferEvent>,
+    ) -> FileRequests;
 }
 
 #[derive(Default)]

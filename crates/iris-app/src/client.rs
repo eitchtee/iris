@@ -26,7 +26,7 @@ use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 
 use crate::state::{StreamStats, DEFAULT_PORT};
 
-const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// The host answers every ping, so this much silence means the link is gone.
 const SILENCE_LIMIT: Duration = Duration::from_secs(15);
@@ -36,6 +36,7 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::MULTI_MONITOR.0
         | Capabilities::AUTO_FOLLOW.0
         | Capabilities::CLIPBOARD.0
+        | Capabilities::FILE_TRANSFER.0
         | Capabilities::REMOTE_UNLOCK_SAS.0
         | Capabilities::FULL_HOTKEY_CAPTURE.0,
 );
@@ -57,6 +58,8 @@ pub struct ConnectedHost {
     /// Features both peers support.
     pub capabilities: Capabilities,
     pub cert_sha256: [u8; 32],
+    /// Authorizes file requests until the session ends.
+    pub session_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +87,7 @@ pub enum ClientEvent {
 pub enum ClientCommand {
     SelectDisplay(String),
     SetFollowMode(FollowMode),
+    RequestKeyframe,
     SetInputMode(InputMode),
     SendInput(InputEvent),
     SendRawMouse { dx: i32, dy: i32 },
@@ -221,12 +225,7 @@ async fn handshake(
     ClientError,
 > {
     let verifier = Arc::new(PinnedCert::new(options.pinned_cert));
-    let tls = rustls::ClientConfig::builder_with_provider(verifier.provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| tungstenite::Error::Tls(e.into()))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier.clone())
-        .with_no_client_auth();
+    let tls = tls_config(verifier.clone()).map_err(|e| tungstenite::Error::Tls(e.into()))?;
     let connect = connect_async_tls_with_config(
         format!("wss://{}/ws", options.address),
         None,
@@ -268,7 +267,7 @@ async fn handshake(
         .await?;
 
     let device_id = DeviceId::from_public_key(&host.public_key);
-    let mut status = auth_result(next_step(&mut stream).await?)?;
+    let (mut status, mut session_token) = auth_result(next_step(&mut stream).await?)?;
     if status == AuthStatus::PairingRequired {
         sink.send(text(&ControlMessage::PairRequest)?).await?;
         let _ = events
@@ -285,7 +284,7 @@ async fn handshake(
             }
             _ => return Err(ClientError::UnexpectedMessage),
         }
-        status = auth_result(next_step(&mut stream).await?)?;
+        (status, session_token) = auth_result(next_step(&mut stream).await?)?;
     }
     if status != AuthStatus::Accepted {
         return Err(ClientError::Rejected);
@@ -296,14 +295,18 @@ async fn handshake(
             device_id,
             capabilities: host.capabilities & CAPABILITIES,
             cert_sha256,
+            session_token,
         }))
         .await;
     Ok((sink, stream))
 }
 
-fn auth_result(message: ControlMessage) -> Result<AuthStatus, ClientError> {
+fn auth_result(message: ControlMessage) -> Result<(AuthStatus, Option<String>), ClientError> {
     match message {
-        ControlMessage::AuthResult { status } => Ok(status),
+        ControlMessage::AuthResult {
+            status,
+            session_token,
+        } => Ok((status, session_token)),
         _ => Err(ClientError::UnexpectedMessage),
     }
 }
@@ -440,6 +443,7 @@ fn encode(command: ClientCommand, clipboard_sequence: &mut u64) -> Result<Messag
         }
         ClientCommand::SelectDisplay(display_id) => ControlMessage::SelectDisplay { display_id },
         ClientCommand::SetFollowMode(mode) => ControlMessage::SetFollowMode { mode },
+        ClientCommand::RequestKeyframe => ControlMessage::RequestKeyframe,
         ClientCommand::SetInputMode(mode) => ControlMessage::SetInputMode { mode },
         ClientCommand::SendInput(event) => ControlMessage::InputEvent { event },
         ClientCommand::SendSas => ControlMessage::SendSas,
@@ -471,17 +475,27 @@ fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+pub(crate) fn tls_config(verifier: Arc<PinnedCert>) -> Result<rustls::ClientConfig, rustls::Error> {
+    Ok(
+        rustls::ClientConfig::builder_with_provider(verifier.provider.clone())
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth(),
+    )
+}
+
 /// Trusts one certificate, or on first use any, and records what the host presented. Names and
 /// expiry are not checked: hosts use self-signed certificates and are reached by IP address.
 #[derive(Debug)]
-struct PinnedCert {
+pub(crate) struct PinnedCert {
     pinned: Option<[u8; 32]>,
     seen: Mutex<Option<[u8; 32]>>,
     provider: Arc<CryptoProvider>,
 }
 
 impl PinnedCert {
-    fn new(pinned: Option<[u8; 32]>) -> Self {
+    pub fn new(pinned: Option<[u8; 32]>) -> Self {
         Self {
             pinned,
             seen: Mutex::default(),
@@ -644,6 +658,7 @@ mod tests {
     fn accepted() -> ControlMessage {
         ControlMessage::AuthResult {
             status: AuthStatus::Accepted,
+            session_token: Some("t0k".into()),
         }
     }
 
@@ -656,6 +671,7 @@ mod tests {
             &mut socket,
             ControlMessage::AuthResult {
                 status: AuthStatus::PairingRequired,
+                session_token: None,
             },
         )
         .await;
@@ -677,6 +693,7 @@ mod tests {
                 device_id: host.identity.device_id(),
                 capabilities: Capabilities::CLIPBOARD,
                 cert_sha256: host.cert_sha256,
+                session_token: Some("t0k".into()),
             }))
         );
 
@@ -772,8 +789,11 @@ mod tests {
         let host = TestHost::start().await;
         let (_client, mut events) = host.connect(None);
         let mut socket = host.authenticate(PROTOCOL_VERSION).await;
-        let status = AuthStatus::Rejected;
-        say(&mut socket, ControlMessage::AuthResult { status }).await;
+        let rejected = ControlMessage::AuthResult {
+            status: AuthStatus::Rejected,
+            session_token: None,
+        };
+        say(&mut socket, rejected).await;
         let reason = ClientError::Rejected.to_string();
         assert_eq!(events.recv().await, Some(ClientEvent::Disconnected(reason)));
 

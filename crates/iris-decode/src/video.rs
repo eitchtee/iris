@@ -21,6 +21,26 @@ pub enum FrameBuffer {
     CvPixelBuffer(crate::RetainedCvPixelBuffer),
 }
 
+impl FrameBuffer {
+    /// The pixels of a picture `width` wide without row padding, copied to the CPU if needed.
+    pub fn into_packed_bgra(self, width: u32) -> Result<Vec<u8>, DecodeError> {
+        let (data, stride) = match self {
+            Self::BgraCpu { data, stride } => (data, stride as usize),
+            #[cfg(target_os = "macos")]
+            Self::CvPixelBuffer(buffer) => buffer.copy_bgra()?,
+        };
+        let row = width as usize * 4;
+        if stride == row {
+            return Ok(data.into());
+        }
+        Ok(data
+            .chunks_exact(stride)
+            .flat_map(|padded| &padded[..row])
+            .copied()
+            .collect())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum DecodeError {
     /// Nothing can be decoded until a keyframe arrives, so request one from the host.

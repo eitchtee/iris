@@ -20,12 +20,7 @@ use crate::views::session::{SessionEnv, SessionEvent, SessionView};
 /// Opens the window and runs until it is closed.
 ///
 /// A host backend must use the identity from the same `store`: the UI shows its device ID.
-pub fn run(store: Store, integrations: Integrations) -> std::io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let handle = runtime.handle().clone();
+pub fn run(store: Store, runtime: Handle, integrations: Integrations) {
     gpui_platform::application().run(move |cx| {
         text_input::bind_keys(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -40,12 +35,11 @@ pub fn run(store: Store, integrations: Integrations) -> std::io::Result<()> {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
-            cx.new(|cx| Root::new(store, integrations, handle, window, cx))
+            cx.new(|cx| Root::new(store, integrations, runtime, window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);
     });
-    Ok(())
 }
 
 enum Root {

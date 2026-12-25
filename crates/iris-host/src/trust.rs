@@ -48,7 +48,7 @@ pub struct TrustedClient {
 }
 
 impl TrustedClient {
-    fn public_key(&self) -> Option<[u8; 32]> {
+    pub fn public_key(&self) -> Option<[u8; 32]> {
         let key = BASE64_STANDARD.decode(&self.public_key_b64).ok()?;
         key.try_into().ok()
     }
