@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Runs as the logged-in user, also while their screen is locked. Belongs in
+     /Library/LaunchAgents. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.iris.host.agent</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/iris-host</string>
+		<string>--data-dir</string>
+		<string>/Library/Application Support/Iris</string>
+	</array>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>/Library/Application Support/Iris/session.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Library/Application Support/Iris/session.log</string>
+</dict>
+</plist>

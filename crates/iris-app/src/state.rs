@@ -245,6 +245,15 @@ impl SessionHudState {
         }
     }
 
+    /// What keeps the user's desktop out of reach, if the host says so.
+    pub fn secure_desktop(&self) -> Option<&'static str> {
+        match self.desktop_state {
+            DesktopState::LockScreen => Some("Locked"),
+            DesktopState::SecureUac => Some("UAC Prompt"),
+            DesktopState::UserDesktop | DesktopState::Unknown => None,
+        }
+    }
+
     pub fn cycle_follow_mode(&mut self) -> FollowMode {
         self.follow_mode = match self.follow_mode {
             FollowMode::Off => FollowMode::Cursor,
@@ -328,11 +337,12 @@ pub enum HostStatus {
     },
 }
 
-/// Reported by the host backend on Windows.
+/// The Windows service that can show and control the lock screen and UAC prompts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowsReadiness {
-    pub service_running: bool,
-    pub remote_unlock: bool,
+pub enum ServiceState {
+    Running,
+    Stopped,
+    NotInstalled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,7 +362,7 @@ pub enum HostEvent {
         public_key: [u8; 32],
     },
     TrustedClients(Vec<PeerInfo>),
-    WindowsReadiness(WindowsReadiness),
+    WindowsService(ServiceState),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -361,7 +371,8 @@ pub struct HostPanelState {
     pub viewers: usize,
     pub pending: Vec<PeerInfo>,
     pub trusted: Vec<PeerInfo>,
-    pub windows_readiness: Option<WindowsReadiness>,
+    /// `None` until Windows has told.
+    pub windows_service: Option<ServiceState>,
     pub error: Option<String>,
 }
 
@@ -389,7 +400,7 @@ impl HostPanelState {
                 self.take_pending(&public_key);
             }
             HostEvent::TrustedClients(trusted) => self.trusted = trusted,
-            HostEvent::WindowsReadiness(readiness) => self.windows_readiness = Some(readiness),
+            HostEvent::WindowsService(service) => self.windows_service = Some(service),
         }
     }
 
@@ -545,6 +556,21 @@ mod tests {
         // Unplugged: the host has not said yet what it streams instead.
         hud.apply(&ClientEvent::DisplayList(vec![display("main", true)]));
         assert!(hud.streamed_display().is_none());
+    }
+
+    #[test]
+    fn hud_marks_the_lock_screen_and_uac_prompts() {
+        let mut hud = SessionHudState::default();
+        assert_eq!(hud.secure_desktop(), None);
+        for (state, mark) in [
+            (DesktopState::UserDesktop, None),
+            (DesktopState::LockScreen, Some("Locked")),
+            (DesktopState::SecureUac, Some("UAC Prompt")),
+            (DesktopState::UserDesktop, None),
+        ] {
+            hud.apply(&ClientEvent::DesktopStateChanged(state));
+            assert_eq!(hud.secure_desktop(), mark);
+        }
     }
 
     #[test]

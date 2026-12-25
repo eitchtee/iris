@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Runs as root at the login window. Belongs in /Library/LaunchAgents: launchd ignores
+     LimitLoadToSessionType in /Library/LaunchDaemons, where jobs cannot reach the screen. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.iris.host.daemon</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/iris-host</string>
+		<string>--data-dir</string>
+		<string>/Library/Application Support/Iris</string>
+	</array>
+	<key>LimitLoadToSessionType</key>
+	<string>LoginWindow</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>/Library/Application Support/Iris/login-window.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Library/Application Support/Iris/login-window.log</string>
+</dict>
+</plist>
