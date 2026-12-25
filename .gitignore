@@ -1,0 +1,8 @@
+/target
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.pem
+*.key

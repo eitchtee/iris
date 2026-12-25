@@ -1,0 +1,494 @@
+//! JSON control messages, sent as WebSocket text messages.
+
+use std::ops::{BitAnd, BitOr};
+
+use serde::{Deserialize, Serialize};
+
+use crate::hid::HidUsage;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Feature bits. Unknown bits are kept, so newer peers can still connect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Capabilities(pub u32);
+
+impl Capabilities {
+    pub const GAME_MODE: Self = Self(1 << 0);
+    pub const MULTI_MONITOR: Self = Self(1 << 1);
+    pub const AUTO_FOLLOW: Self = Self(1 << 2);
+    pub const CLIPBOARD: Self = Self(1 << 3);
+    pub const FILE_TRANSFER: Self = Self(1 << 4);
+    pub const REMOTE_UNLOCK_SAS: Self = Self(1 << 5);
+    pub const FULL_HOTKEY_CAPTURE: Self = Self(1 << 6);
+    pub const HW_ENCODE: Self = Self(1 << 7);
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for Capabilities {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// Intersection: what both peers support.
+impl BitAnd for Capabilities {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub protocol_version: u32,
+    #[serde(with = "base64_bytes")]
+    pub public_key: [u8; 32],
+    pub device_name: String,
+    pub capabilities: Capabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerHello {
+    pub protocol_version: u32,
+    #[serde(with = "base64_bytes")]
+    pub public_key: [u8; 32],
+    pub device_name: String,
+    pub capabilities: Capabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlMessage {
+    ClientHello(ClientHello),
+    ServerHello(ServerHello),
+    AuthChallenge {
+        #[serde(with = "base64_bytes")]
+        nonce: [u8; 32],
+    },
+    AuthResponse {
+        #[serde(with = "base64_bytes")]
+        signature: [u8; 64],
+    },
+    PairRequest,
+    PairDecision {
+        accepted: bool,
+    },
+    AuthResult {
+        status: AuthStatus,
+    },
+
+    DisplayList {
+        displays: Vec<DisplayInfo>,
+    },
+    SelectDisplay {
+        display_id: String,
+    },
+    DisplayChanged {
+        display: DisplayInfo,
+    },
+    SetFollowMode {
+        mode: FollowMode,
+    },
+
+    SetInputMode {
+        mode: InputMode,
+    },
+    InputEvent {
+        event: InputEvent,
+    },
+
+    ClipboardUpdate {
+        sequence: u64,
+        /// [`content_sha256`](crate::auth::content_sha256) of the text or PNG bytes.
+        #[serde(with = "base64_bytes")]
+        content_hash: [u8; 32],
+        content: ClipboardContent,
+    },
+
+    DesktopStateChanged {
+        state: DesktopState,
+    },
+    /// Ask the host to raise the Secure Attention Sequence (Ctrl+Alt+Del).
+    SendSas,
+    WakeDisplay,
+
+    Ping {
+        client_ts_us: u64,
+    },
+    Pong {
+        client_ts_us: u64,
+        server_ts_us: u64,
+    },
+    StreamStats {
+        fps: f32,
+        bitrate_kbps: u32,
+        encode_ms: f32,
+        codec: VideoCodec,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthStatus {
+    Accepted,
+    /// The signature is valid but the host does not know this key yet.
+    PairingRequired,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowMode {
+    Off,
+    Cursor,
+    ActiveWindow,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    Desktop,
+    Game,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputEvent {
+    /// Position on the streamed display, from 0.0 to 1.0 on each axis.
+    MouseMoveAbs {
+        x: f32,
+        y: f32,
+        /// Generation of the video frame pointed at; the host drops stale ones.
+        display_gen: u32,
+    },
+    MouseButton {
+        button: MouseButton,
+        down: bool,
+    },
+    /// Wheel notches; positive is right and up.
+    MouseScroll {
+        dx: f32,
+        dy: f32,
+    },
+    /// Layout-aware key, as an X11 keysym.
+    KeySym {
+        keysym: u32,
+        down: bool,
+    },
+    TextInput {
+        text: String,
+    },
+    MouseMoveRel {
+        dx: i32,
+        dy: i32,
+    },
+    /// Physical key, independent of layout.
+    RawKey {
+        hid_usage: HidUsage,
+        down: bool,
+    },
+    ReleaseAllKeys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum ClipboardContent {
+    Text(String),
+    ImagePng(#[serde(with = "base64_bytes")] Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopState {
+    UserDesktop,
+    LockScreen,
+    SecureUac,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+/// Bytes as standard padded base64, checking the length of fixed-size arrays.
+mod base64_bytes {
+    use base64::{prelude::BASE64_STANDARD, Engine};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: impl AsRef<[u8]>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&BASE64_STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D, T>(d: D) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: TryFrom<Vec<u8>>,
+    {
+        BASE64_STANDARD
+            .decode(String::deserialize(d)?)
+            .map_err(D::Error::custom)?
+            .try_into()
+            .map_err(|_| D::Error::custom("wrong byte length"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    #[test]
+    fn json_shape_is_stable_both_ways() {
+        let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let display = DisplayInfo {
+            id: "d1".into(),
+            name: "Left".into(),
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.5,
+            is_primary: false,
+        };
+        let display_json = json!({
+            "id": "d1", "name": "Left", "x": -1920, "y": 0,
+            "width": 1920, "height": 1080, "scale_factor": 1.5, "is_primary": false
+        });
+        let input = |event| ControlMessage::InputEvent { event };
+
+        let cases: Vec<(ControlMessage, Value)> = vec![
+            (
+                ControlMessage::ClientHello(ClientHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    public_key: [1; 32],
+                    device_name: "laptop".into(),
+                    capabilities: Capabilities::GAME_MODE | Capabilities::CLIPBOARD,
+                }),
+                json!({"type": "client_hello", "protocol_version": 1, "public_key": key,
+                       "device_name": "laptop", "capabilities": 9}),
+            ),
+            (
+                ControlMessage::ServerHello(ServerHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    public_key: [1; 32],
+                    device_name: "desk".into(),
+                    capabilities: Capabilities::HW_ENCODE,
+                }),
+                json!({"type": "server_hello", "protocol_version": 1, "public_key": key,
+                       "device_name": "desk", "capabilities": 128}),
+            ),
+            (
+                ControlMessage::AuthChallenge { nonce: [1; 32] },
+                json!({"type": "auth_challenge", "nonce": key}),
+            ),
+            (
+                ControlMessage::AuthResponse { signature: [0; 64] },
+                json!({"type": "auth_response", "signature": format!("{}==", "A".repeat(86))}),
+            ),
+            (ControlMessage::PairRequest, json!({"type": "pair_request"})),
+            (
+                ControlMessage::PairDecision { accepted: true },
+                json!({"type": "pair_decision", "accepted": true}),
+            ),
+            (
+                ControlMessage::AuthResult {
+                    status: AuthStatus::PairingRequired,
+                },
+                json!({"type": "auth_result", "status": "pairing_required"}),
+            ),
+            (
+                ControlMessage::DisplayList {
+                    displays: vec![display.clone()],
+                },
+                json!({"type": "display_list", "displays": [display_json]}),
+            ),
+            (
+                ControlMessage::SelectDisplay {
+                    display_id: "d1".into(),
+                },
+                json!({"type": "select_display", "display_id": "d1"}),
+            ),
+            (
+                ControlMessage::DisplayChanged { display },
+                json!({"type": "display_changed", "display": display_json}),
+            ),
+            (
+                ControlMessage::SetFollowMode {
+                    mode: FollowMode::ActiveWindow,
+                },
+                json!({"type": "set_follow_mode", "mode": "active_window"}),
+            ),
+            (
+                ControlMessage::SetInputMode {
+                    mode: InputMode::Game,
+                },
+                json!({"type": "set_input_mode", "mode": "game"}),
+            ),
+            (
+                input(InputEvent::MouseMoveAbs {
+                    x: 0.5,
+                    y: 0.25,
+                    display_gen: 3,
+                }),
+                json!({"type": "input_event", "event":
+                       {"kind": "mouse_move_abs", "x": 0.5, "y": 0.25, "display_gen": 3}}),
+            ),
+            (
+                input(InputEvent::MouseButton {
+                    button: MouseButton::Back,
+                    down: true,
+                }),
+                json!({"type": "input_event", "event":
+                       {"kind": "mouse_button", "button": "back", "down": true}}),
+            ),
+            (
+                input(InputEvent::MouseScroll { dx: 0.0, dy: -1.5 }),
+                json!({"type": "input_event", "event":
+                       {"kind": "mouse_scroll", "dx": 0.0, "dy": -1.5}}),
+            ),
+            (
+                input(InputEvent::KeySym {
+                    keysym: 0xE7,
+                    down: true,
+                }),
+                json!({"type": "input_event", "event":
+                       {"kind": "key_sym", "keysym": 231, "down": true}}),
+            ),
+            (
+                input(InputEvent::TextInput {
+                    text: "olá".into()
+                }),
+                json!({"type": "input_event", "event": {"kind": "text_input", "text": "olá"}}),
+            ),
+            (
+                input(InputEvent::MouseMoveRel { dx: -4, dy: 2 }),
+                json!({"type": "input_event", "event":
+                       {"kind": "mouse_move_rel", "dx": -4, "dy": 2}}),
+            ),
+            (
+                input(InputEvent::RawKey {
+                    hid_usage: HidUsage::A,
+                    down: false,
+                }),
+                json!({"type": "input_event", "event":
+                       {"kind": "raw_key", "hid_usage": 4, "down": false}}),
+            ),
+            (
+                input(InputEvent::ReleaseAllKeys),
+                json!({"type": "input_event", "event": {"kind": "release_all_keys"}}),
+            ),
+            (
+                ControlMessage::ClipboardUpdate {
+                    sequence: u64::MAX,
+                    content_hash: [1; 32],
+                    content: ClipboardContent::Text("hi".into()),
+                },
+                json!({"type": "clipboard_update", "sequence": u64::MAX, "content_hash": key,
+                       "content": {"kind": "text", "data": "hi"}}),
+            ),
+            (
+                ControlMessage::ClipboardUpdate {
+                    sequence: 1,
+                    content_hash: [1; 32],
+                    content: ClipboardContent::ImagePng(vec![0x89, b'P', b'N', b'G']),
+                },
+                json!({"type": "clipboard_update", "sequence": 1, "content_hash": key,
+                       "content": {"kind": "image_png", "data": "iVBORw=="}}),
+            ),
+            (
+                ControlMessage::DesktopStateChanged {
+                    state: DesktopState::SecureUac,
+                },
+                json!({"type": "desktop_state_changed", "state": "secure_uac"}),
+            ),
+            (ControlMessage::SendSas, json!({"type": "send_sas"})),
+            (ControlMessage::WakeDisplay, json!({"type": "wake_display"})),
+            (
+                ControlMessage::Ping { client_ts_us: 5 },
+                json!({"type": "ping", "client_ts_us": 5}),
+            ),
+            (
+                ControlMessage::Pong {
+                    client_ts_us: 5,
+                    server_ts_us: 6,
+                },
+                json!({"type": "pong", "client_ts_us": 5, "server_ts_us": 6}),
+            ),
+            (
+                ControlMessage::StreamStats {
+                    fps: 60.0,
+                    bitrate_kbps: 20_000,
+                    encode_ms: 2.5,
+                    codec: VideoCodec::H264,
+                },
+                json!({"type": "stream_stats", "fps": 60.0, "bitrate_kbps": 20000,
+                       "encode_ms": 2.5, "codec": "h264"}),
+            ),
+        ];
+
+        for (message, wire) in cases {
+            assert_eq!(serde_json::to_value(&message).unwrap(), wire);
+            let parsed: ControlMessage = serde_json::from_str(&wire.to_string()).unwrap();
+            assert_eq!(parsed, message);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_messages() {
+        for wire in [
+            r#"{"type":"no_such_message"}"#,
+            r#"{"type":"auth_challenge","nonce":"AQE="}"#,
+            r#"{"type":"auth_challenge","nonce":"not base64!"}"#,
+            r#"{"type":"select_display"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ControlMessage>(wire).is_err(),
+                "{wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_negotiation_keeps_only_shared_bits() {
+        let host = Capabilities::GAME_MODE | Capabilities::CLIPBOARD | Capabilities(1 << 31);
+        let client = Capabilities::CLIPBOARD | Capabilities::AUTO_FOLLOW;
+        assert_eq!(host & client, Capabilities::CLIPBOARD);
+        assert!(host.contains(Capabilities::GAME_MODE | Capabilities::CLIPBOARD));
+        assert!(!host.contains(client));
+    }
+}

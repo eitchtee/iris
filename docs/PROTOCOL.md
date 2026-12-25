@@ -1,0 +1,182 @@
+# Iris protocol, version 1
+
+One WebSocket connection carries a session between a **host** (the machine being
+controlled) and a **client**.
+
+- **Text messages** are JSON control messages (`iris_proto::protocol::ControlMessage`).
+- **Binary messages** are media and high-rate input (`iris_proto::frame::BinaryFrame`).
+
+Each WebSocket message holds exactly one control message or frame.
+
+## Control messages
+
+Every message is an object with a snake_case `type`:
+
+```json
+{"type": "select_display", "display_id": "d1"}
+```
+
+Byte fields (keys, nonces, signatures, hashes, PNG data) are standard padded base64.
+Unknown fields are ignored. An unknown `type` or a missing field is an error.
+`*_ts_us` and `timestamp_us` are microseconds on the sender's own clock, so values
+from the two peers cannot be compared directly.
+
+| Group | Client → host | Host → client | Either way |
+| --- | --- | --- | --- |
+| Session | `client_hello`, `auth_response`, `pair_request` | `server_hello`, `auth_challenge`, `pair_decision`, `auth_result` | |
+| Displays | `select_display`, `set_follow_mode` | `display_list`, `display_changed` | |
+| Input | `set_input_mode`, `input_event` | | |
+| Clipboard | | | `clipboard_update` |
+| Secure desktop | `send_sas`, `wake_display` | `desktop_state_changed` | |
+| Telemetry | `ping` | `pong`, `stream_stats` | |
+
+## Handshake and pairing
+
+```text
+client                                  host
+  | client_hello  ----------------------> |
+  | <----------------------  server_hello |
+  | <--------------------  auth_challenge |  fresh random 32-byte nonce
+  | auth_response  ---------------------> |  Ed25519 signature
+  | <-----------------------  auth_result |  accepted | pairing_required | rejected
+  |                                       |
+  |        only after pairing_required    |
+  | pair_request  ----------------------> |  host asks its user
+  | <----------------------  pair_decision|
+  | <-----------------------  auth_result |  accepted | rejected
+```
+
+Both hellos carry `protocol_version`, `public_key`, `device_name` and `capabilities`.
+A peer that receives a different `protocol_version` closes the connection.
+
+The client signs these bytes, concatenated:
+
+```text
+"iris-auth-v1" (12 bytes) || host public key (32) || nonce (32)
+```
+
+The host verifies the signature with the key from `client_hello` before anything else:
+
+- Invalid signature: `rejected`, then close.
+- Valid signature from a paired key: `accepted`.
+- Valid signature from an unknown key: `pairing_required`. The client may then send
+  `pair_request`. The host shows its user the client's name and device ID. If the user
+  accepts, the host stores the client's full public key.
+
+The host uses a new nonce for every connection. Until it has sent `accepted`, it must
+ignore everything except the handshake messages above, including binary frames.
+
+### Device ID
+
+The ID people compare is the first 80 bits of `SHA-256(public key)` in base32, grouped
+as `XXXX-XXXX-XXXX-XXXX`. It is for display only: stored trust uses the full key.
+`device_name` is chosen by the peer and proves nothing.
+
+### What this does not cover
+
+The handshake proves the client's identity to the host. It does not prove the host's
+identity to the client, and it does not encrypt. The transport must provide both, for
+example TLS with the host's certificate pinned by the client.
+
+### Capabilities
+
+`capabilities` is an integer bit set. A feature is usable when both peers set its bit.
+Unknown bits are ignored.
+
+| Bit | Name |
+| --- | --- |
+| 0 | `GAME_MODE` |
+| 1 | `MULTI_MONITOR` |
+| 2 | `AUTO_FOLLOW` |
+| 3 | `CLIPBOARD` |
+| 4 | `FILE_TRANSFER` (reserved: version 1 has no file messages) |
+| 5 | `REMOTE_UNLOCK_SAS` |
+| 6 | `FULL_HOTKEY_CAPTURE` |
+| 7 | `HW_ENCODE` |
+
+## Binary frames
+
+Integers are big-endian. The first byte is the frame type. "Rest" runs to the end of the
+WebSocket message.
+
+| Type | Frame | Layout after the type byte |
+| --- | --- | --- |
+| `0x01` | Video, H.264 NAL unit | `flags: u8`, `timestamp_us: u64`, `display_gen: u32`, data: rest |
+| `0x02` | Audio, Opus, host → client | `timestamp_us: u64`, data: rest |
+| `0x03` | Microphone, Opus, client → host | data: rest |
+| `0x04` | Relative mouse move | `dx: i32`, `dy: i32` |
+| `0x05` | Raw key | `hid_usage: u16`, `down: u8` (0 or 1) |
+
+Video flag bit 0 marks a keyframe. The other bits must be zero.
+
+Decoders reject unknown types, short headers, reserved flag bits, other `down` values, and
+extra bytes after the fixed-size frames `0x04` and `0x05`.
+
+## Input modes
+
+The client picks a mode with `set_input_mode`. Sessions start in `desktop`.
+Each `input_event` wraps an `event` object with its own `kind`.
+
+| | `desktop` | `game` |
+| --- | --- | --- |
+| Pointer | `mouse_move_abs` | `mouse_move_rel` or frame `0x04` |
+| Keyboard | `key_sym`, `text_input` | `raw_key` or frame `0x05` |
+| Both modes | `mouse_button`, `mouse_scroll`, `release_all_keys` | same |
+
+- `mouse_move_abs` has `x` and `y` from 0.0 to 1.0 across the streamed display, so it does
+  not depend on video scaling. The host clamps out-of-range values.
+- `mouse_scroll` counts wheel notches and may be fractional. Positive is right and up.
+- `key_sym` is an X11 keysym: the symbol the client's layout produced.
+- `raw_key` is a USB HID page 0x07 usage: the physical key. The host's layout decides what
+  it types.
+- Clients should use the binary frames for high-rate game input; the JSON forms mean the same.
+
+Clients send `release_all_keys` when they lose focus or change mode. The host also releases
+all held keys and buttons when the mode changes or the connection ends.
+
+## Displays and follow mode
+
+After `accepted`, the host sends `display_list`, and sends it again when displays are added,
+removed or rearranged. `x` and `y` place a display on the host's virtual desktop and may be
+negative.
+
+`select_display` picks the display to stream. `set_follow_mode` lets the host switch by itself:
+
+| Mode | The stream follows |
+| --- | --- |
+| `off` | Nothing; only `select_display` switches. This is the default. |
+| `cursor` | The display with the mouse cursor |
+| `active_window` | The display with the focused window |
+| `both` | Whichever of the two changed last |
+
+A `select_display` sent while following takes effect at once, and following continues from there.
+
+Whenever the streamed display or its geometry changes, for any reason, the host:
+
+1. increments `display_gen`;
+2. sends `display_changed` with the new display;
+3. starts the new generation with a keyframe.
+
+`mouse_move_abs` repeats the `display_gen` of the frame the user was looking at. The host
+drops moves from older generations, so they cannot land on the wrong display.
+
+## Clipboard
+
+`clipboard_update` carries `text` or `image_png` content, a `sequence` that increases with each
+update from that sender, and `content_hash`: the SHA-256 of the UTF-8 text or PNG bytes.
+
+To prevent loops, a peer remembers the hash of the last content it applied or sent, and does not
+send content with that same hash. It ignores updates whose sequence is not newer than the last
+one from the peer.
+
+## Secure desktop
+
+`desktop_state_changed` reports `user_desktop`, `lock_screen`, `secure_uac` or `unknown`.
+`send_sas` asks the host to raise Ctrl+Alt+Del and needs `REMOTE_UNLOCK_SAS`. `wake_display`
+turns on a sleeping display.
+
+## Keepalive and statistics
+
+The host answers each `ping` with a `pong` that copies `client_ts_us`, so the client can measure
+round-trip time on its own clock. `stream_stats` reports frame rate, bitrate, encode time and codec
+(`h264`, `hevc` or `av1`). Version 1 video frames carry H.264 only.

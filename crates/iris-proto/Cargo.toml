@@ -1,0 +1,18 @@
+[package]
+name = "iris-proto"
+description = "Wire protocol and shared domain types for Iris"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
