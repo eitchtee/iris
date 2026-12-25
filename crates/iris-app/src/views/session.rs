@@ -1,5 +1,6 @@
 //! The remote screen, input forwarding and the floating toolbar.
 
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -30,7 +31,9 @@ use crate::integration::{
     DecoderFactory, FileSession, FileTransferBridge, FrameReceiver, VideoError, VideoPicture,
 };
 use crate::keys::KeyForwarder;
-use crate::state::{display_label, follow_mode_label, Rect, SessionHudState};
+use crate::state::{
+    display_label, follow_mode_label, HostSessionPrefs, Rect, SessionHudState, Store,
+};
 use crate::toolbar_prefs::{
     fraction, snap_to_border, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore,
 };
@@ -77,6 +80,8 @@ pub struct SessionEnv {
     pub decoder: Option<DecoderFactory>,
     pub files: Option<Box<dyn FileTransferBridge>>,
     pub toolbar: Entity<ToolbarPrefsStore>,
+    /// Keeps the preferences of each host.
+    pub store: Store,
 }
 
 pub enum SessionEvent {
@@ -130,6 +135,11 @@ pub struct SessionView {
     phase: Phase,
     client: IrisClient,
     hud: SessionHudState,
+    /// What the user chose for this host, loaded by the first `Connected`. The toolbar can differ:
+    /// the escape chord and features that the host lacks change nothing here.
+    prefs: Option<HostSessionPrefs>,
+    /// The saved display, until the host lists its displays.
+    wanted_display: Option<String>,
     toolbar_drag: Option<ToolbarDrag>,
     /// As of the last frame.
     toolbar_bounds: Bounds<Pixels>,
@@ -218,6 +228,8 @@ impl SessionView {
             phase: Phase::Connecting,
             client: connection.client,
             hud: SessionHudState::default(),
+            prefs: None,
+            wanted_display: None,
             toolbar_drag: None,
             toolbar_bounds: Bounds::default(),
             capture: connection.capture,
@@ -267,6 +279,8 @@ impl SessionView {
         self._pictures = connection.pictures;
         self.phase = Phase::Connecting;
         self.hud = SessionHudState::default();
+        self.prefs = None;
+        self.wanted_display = None;
         self.notice = None;
         cx.notify();
     }
@@ -297,6 +311,7 @@ impl SessionView {
                     ClientEvent::Reconnecting { attempt, reason } => {
                         self.link_lost(attempt, reason, window, cx);
                     }
+                    ClientEvent::DisplayList(_) => self.restore_display(),
                     ClientEvent::MouseGrabChanged(_) => self.follow_mouse_grab(window, cx),
                     ClientEvent::ClipboardUpdate(update) => {
                         if let Some(clipboard) = &self.clipboard {
@@ -329,6 +344,11 @@ impl SessionView {
                 cert_sha256: host.cert_sha256,
                 token,
             });
+        // After a lost link the session goes on as it was.
+        let first = self.prefs.is_none();
+        if first {
+            self.restore_prefs();
+        }
         // Another connection, so nothing is in sync yet.
         self.clipboard_guard = new_guard(self.clipboard_enabled());
         self.clipboard = host
@@ -341,7 +361,60 @@ impl SessionView {
             self.toggle_files(cx);
         }
         self.back_to_screen(window, cx);
+        if first && self.hud.capture_hotkeys {
+            self.sync_capture(window, cx);
+        }
         cx.emit(SessionEvent::Connected(host));
+    }
+
+    /// Starts with what the user last chose for this host, as far as it can do that.
+    fn restore_prefs(&mut self) {
+        let prefs = self.env.store.load_host_prefs(&self.target.address);
+        let capabilities = self.hud.capabilities;
+        let has = |capability| capabilities.contains(capability);
+        if has(Capabilities::AUTO_FOLLOW) {
+            self.hud.follow_mode = prefs.follow_mode;
+            self.client
+                .send(ClientCommand::SetFollowMode(prefs.follow_mode));
+        }
+        self.hud.capture_hotkeys = prefs.capture_hotkeys && has(Capabilities::FULL_HOTKEY_CAPTURE);
+        self.hud.auto_game_mode = prefs.auto_game_mode;
+        // Only to mute: other clients share the host's speakers and may have muted them.
+        if prefs.host_audio_muted && has(Capabilities::HOST_AUDIO_MUTE) {
+            self.hud.host_audio_muted = true;
+            self.client.send(ClientCommand::SetHostAudioMute(true));
+        }
+        clipboard::lock(&self.clipboard_guard).enabled = prefs.clipboard_enabled;
+        self.muted.store(prefs.audio_muted, Relaxed);
+        self.wanted_display = prefs.display_id.clone();
+        self.prefs = Some(prefs);
+    }
+
+    fn restore_display(&mut self) {
+        let Some(id) = self.wanted_display.take() else {
+            return;
+        };
+        let streamed = self.hud.streamed_display().is_some_and(|d| d.id == id);
+        if !streamed && self.hud.displays.iter().any(|d| d.id == id) {
+            self.client.send(ClientCommand::SelectDisplay(id));
+        }
+    }
+
+    fn change_prefs(&mut self, change: impl FnOnce(&mut HostSessionPrefs)) {
+        let Some(prefs) = &mut self.prefs else {
+            return;
+        };
+        change(prefs);
+        match self.env.store.save_host_prefs(&self.target.address, prefs) {
+            // The user removed this host meanwhile.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                self.notice = Some(format!(
+                    "Could not save the settings for this host: {error}"
+                ));
+            }
+            Ok(()) => {}
+        }
     }
 
     /// Gives the pointer and keyboard back until the client has reconnected.
@@ -493,7 +566,9 @@ impl SessionView {
     }
 
     fn toggle_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hud.capture_hotkeys = !self.hud.capture_hotkeys;
+        let on = !self.hud.capture_hotkeys;
+        self.hud.capture_hotkeys = on;
+        self.change_prefs(|prefs| prefs.capture_hotkeys = on);
         self.back_to_screen(window, cx);
         self.sync_capture(window, cx);
     }
@@ -525,7 +600,9 @@ impl SessionView {
     }
 
     fn toggle_auto_game_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hud.auto_game_mode = !self.hud.auto_game_mode;
+        let on = !self.hud.auto_game_mode;
+        self.hud.auto_game_mode = on;
+        self.change_prefs(|prefs| prefs.auto_game_mode = on);
         self.back_to_screen(window, cx);
         cx.notify();
     }
@@ -669,13 +746,30 @@ impl SessionView {
     }
 
     fn toggle_clipboard(&mut self, cx: &mut Context<Self>) {
-        let mut guard = clipboard::lock(&self.clipboard_guard);
-        guard.enabled = !guard.enabled;
+        let on = !self.clipboard_enabled();
+        clipboard::lock(&self.clipboard_guard).enabled = on;
+        self.change_prefs(|prefs| prefs.clipboard_enabled = on);
         cx.notify();
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        self.muted.fetch_not(Relaxed);
+        let muted = !self.muted.fetch_not(Relaxed);
+        self.change_prefs(|prefs| prefs.audio_muted = muted);
+        cx.notify();
+    }
+
+    fn toggle_host_mute(&mut self, cx: &mut Context<Self>) {
+        let muted = !self.hud.host_audio_muted;
+        self.hud.host_audio_muted = muted;
+        self.client.send(ClientCommand::SetHostAudioMute(muted));
+        self.change_prefs(|prefs| prefs.host_audio_muted = muted);
+        cx.notify();
+    }
+
+    fn cycle_follow_mode(&mut self, cx: &mut Context<Self>) {
+        let mode = self.hud.cycle_follow_mode();
+        self.client.send(ClientCommand::SetFollowMode(mode));
+        self.change_prefs(|prefs| prefs.follow_mode = mode);
         cx.notify();
     }
 
@@ -1174,7 +1268,7 @@ impl SessionView {
                 if vertical {
                     divider.w(px(18.)).h(px(1.)).my_1().self_center()
                 } else {
-                    divider.w(px(1.)).h(px(18.)).mx_1()
+                    divider.w(px(1.)).h(px(18.))
                 }
                 .debug_selector(move || format!("divider-{index}"))
                 .into_any_element()
@@ -1295,11 +1389,7 @@ impl SessionView {
                 .when(!vertical, |button| {
                     button.child(div().w(px(46.)).child(label))
                 })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let mode = this.hud.cycle_follow_mode();
-                    this.client.send(ClientCommand::SetFollowMode(mode));
-                    cx.notify();
-                }))
+                .on_click(cx.listener(|this, _, _, cx| this.cycle_follow_mode(cx)))
                 .into_any_element(),
             );
         }
@@ -1365,6 +1455,14 @@ impl SessionView {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
                 .into_any_element(),
         );
+        if has(Capabilities::HOST_AUDIO_MUTE) {
+            let name = "Mute host speakers (stream audio to client only)";
+            group.push(
+                icon_toggle("host-mute", icons::SPEAKER, name, self.hud.host_audio_muted)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_host_mute(cx)))
+                    .into_any_element(),
+            );
+        }
         group.push(
             icon_toggle("files", icons::FOLDER, "Files", self.hud.files_open)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx)))
@@ -1423,6 +1521,7 @@ impl SessionView {
     }
 
     fn select_display(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_prefs(|prefs| prefs.display_id = Some(id.clone()));
         self.client.send(ClientCommand::SelectDisplay(id));
         self.hud.monitor_menu_open = false;
         self.back_to_screen(window, cx);
@@ -1932,6 +2031,7 @@ mod tests {
     use super::*;
     use crate::capture_bridge::Capture;
     use crate::integration::{DecodedFrame, FileRequests};
+    use crate::state::SavedDevice;
     use crate::toolbar_prefs::CollapsedItems;
     use crate::video_surface::VideoFrameSurface;
     use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest};
@@ -2112,10 +2212,26 @@ mod tests {
         mpsc::UnboundedReceiver<ClientCommand>,
         &'a mut VisualTestContext,
     ) {
+        // There is no such folder, so the preferences are the defaults.
+        let folder = Path::new("no-such-folder");
+        let toolbar = cx.new(|_| ToolbarPrefsStore::load(folder));
+        live_view_at(folder, files, capture, toolbar, cx)
+    }
+
+    /// As [`live_view_with`], with the saved hosts in `folder`.
+    fn live_view_at<'a>(
+        folder: &Path,
+        files: Option<Box<dyn FileTransferBridge>>,
+        capture: &FakeCapture,
+        toolbar: Entity<ToolbarPrefsStore>,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<SessionView>,
+        mpsc::UnboundedReceiver<ClientCommand>,
+        &'a mut VisualTestContext,
+    ) {
         // Nothing runs on it, because the view gets a connection.
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        // There is no such folder, so the preferences are the defaults.
-        let toolbar = cx.new(|_| ToolbarPrefsStore::load(Path::new("no-such-folder")));
         let env = Rc::new(SessionEnv {
             runtime: runtime.handle().clone(),
             identity: DeviceIdentity::generate(),
@@ -2123,6 +2239,7 @@ mod tests {
             decoder: None,
             files,
             toolbar,
+            store: Store::at(folder.into()),
         });
         let (client, commands) = IrisClient::for_test();
         let (view, cx) = cx.add_window_view(|window, cx| {
@@ -2469,6 +2586,129 @@ mod tests {
         assert!(cx.debug_bounds("expand").is_some());
         assert_eq!(capture.take(), [CaptureCall::Focused(true)]);
         assert!(view.read_with(cx, |view, _| view.is_live() && view.input_active));
+    }
+
+    /// Connects to a host with displays "id1", the primary one, and "id2".
+    fn connect_with(
+        view: &Entity<SessionView>,
+        capabilities: Capabilities,
+        cx: &mut VisualTestContext,
+    ) {
+        let ClientEvent::Connected(mut host) = connected_again() else {
+            unreachable!()
+        };
+        host.capabilities = capabilities;
+        client_event(view, ClientEvent::Connected(host), cx);
+        client_event(view, ClientEvent::DisplayList(displays(2)), cx);
+    }
+
+    /// Without the clipboard, which would be this machine's.
+    const NO_CLIPBOARD: Capabilities = Capabilities(!Capabilities::CLIPBOARD.0);
+
+    #[gpui::test]
+    fn choices_are_kept_for_the_next_session_with_the_host(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        let device = SavedDevice {
+            name: "desk".into(),
+            os: None,
+            address: "desk:7890".into(),
+            cert_sha256: [0; 32],
+            prefs: HostSessionPrefs::default(),
+            custom_name: false,
+        };
+        store.save_devices(&[device]).unwrap();
+        let toolbar = cx.new(|_| ToolbarPrefsStore::load(dir.path()));
+        let open = |cx: &mut TestAppContext| {
+            let (view, receiver, cx) = live_view_at(
+                dir.path(),
+                None,
+                &FakeCapture::default(),
+                toolbar.clone(),
+                cx,
+            );
+            (view, receiver, cx.clone())
+        };
+
+        let (view, mut receiver, mut window) = open(cx);
+        connect_with(&view, NO_CLIPBOARD, &mut window);
+        // Nothing but the default follow mode was saved.
+        let restored = commands(&mut receiver);
+        let sends_input = |c: &ClientCommand| matches!(c, ClientCommand::SendInput(_));
+        assert!(
+            restored
+                .iter()
+                .all(|c| sends_input(c) || *c == ClientCommand::SetFollowMode(FollowMode::Off)),
+            "{restored:?}"
+        );
+        view.update_in(&mut window, |view, window, cx| {
+            view.select_display("id2".into(), window, cx);
+            view.cycle_follow_mode(cx);
+            view.toggle_clipboard(cx);
+            view.toggle_hotkeys(window, cx);
+            view.toggle_auto_game_mode(window, cx);
+            view.toggle_mute(cx);
+            view.hud.collapsed = false;
+        });
+        click("host-mute", &mut window);
+        let mute = ClientCommand::SetHostAudioMute(true);
+        assert!(commands(&mut receiver).contains(&mute));
+        let chosen = HostSessionPrefs {
+            display_id: Some("id2".into()),
+            follow_mode: FollowMode::Cursor,
+            clipboard_enabled: false,
+            capture_hotkeys: true,
+            auto_game_mode: false,
+            audio_muted: true,
+            host_audio_muted: true,
+        };
+        assert_eq!(store.load_host_prefs("desk:7890"), chosen);
+        // The escape chord is not a choice for the next session.
+        captured(&view, CapturedEvent::EscapeChordTriggered, &mut window);
+        assert_eq!(store.load_host_prefs("desk:7890"), chosen);
+
+        let (view, mut receiver, mut window) = open(cx);
+        connect_with(&view, NO_CLIPBOARD, &mut window);
+        let sent = commands(&mut receiver);
+        let second = ClientCommand::SelectDisplay("id2".into());
+        for command in [
+            ClientCommand::SetFollowMode(FollowMode::Cursor),
+            mute,
+            second,
+        ] {
+            assert!(sent.contains(&command), "{command:?} is not in {sent:?}");
+        }
+        view.read_with(&window, |view, _| {
+            assert_eq!(view.hud.follow_mode, FollowMode::Cursor);
+            assert_eq!(view.hud.capture_mode(), CaptureMode::HotkeysOnly);
+            assert!(!view.hud.auto_game_mode && view.hud.host_audio_muted);
+            assert!(!view.clipboard_enabled() && view.muted.load(Relaxed));
+        });
+
+        // After a lost link the session goes on as it was, whatever is saved. The client restores
+        // the host's side.
+        store
+            .save_host_prefs("desk:7890", &HostSessionPrefs::default())
+            .unwrap();
+        connect_with(&view, NO_CLIPBOARD, &mut window);
+        let sent = commands(&mut receiver);
+        assert!(sent.iter().all(sends_input), "{sent:?}");
+        view.read_with(&window, |view, _| {
+            assert!(view.hud.capture_hotkeys && view.muted.load(Relaxed));
+        });
+
+        // A host without these features, and without that display, is not asked for them.
+        let mut gone = chosen.clone();
+        gone.display_id = Some("id3".into());
+        store.save_host_prefs("desk:7890", &gone).unwrap();
+        let (view, mut receiver, mut window) = open(cx);
+        connect_with(&view, Capabilities::default(), &mut window);
+        let sent = commands(&mut receiver);
+        assert!(sent.iter().all(sends_input), "{sent:?}");
+        // What it cannot do stays chosen.
+        view.update(&mut window, |view, cx| view.toggle_mute(cx));
+        gone.audio_muted = false;
+        assert_eq!(store.load_host_prefs("desk:7890"), gone);
     }
 
     #[gpui::test]

@@ -14,9 +14,10 @@ account or a relay server.
 | **Follow mode** | The stream moves to the display with the cursor, the active window, or whichever changed last |
 | **Game mode** | Pointer lock, raw mouse movement and physical keys (HID scancodes). Starts and ends by itself when a game on the host takes or releases the mouse |
 | **Hotkey capture** | Alt+Tab, Cmd+Space and other OS shortcuts go to the host; Ctrl+Alt+Shift+G gives them back |
+| **Sound** | Plays the host's sound, and can mute its speakers meanwhile |
 | **Clipboard** | Text and images, in both directions |
 | **File transfer** | Browse all drives and folders of the host, and upload and download anywhere on it |
-| **Remote unlock** | Connecting wakes the display; unlock [Windows](docs/WINDOWS_UNLOCK.md) and [macOS](docs/MACOS_UNLOCK.md) hosts, with an optional service |
+| **Remote unlock** | Connecting wakes the display; unlock [Windows](docs/WINDOWS_UNLOCK.md) and [macOS](docs/MACOS_UNLOCK.md) hosts. One click on **Enable Remote Unlock** sets it up |
 | **Discovery and pairing** | Finds hosts on the LAN over mDNS; each device proves an Ed25519 identity that the host approves once |
 | **Hardware video** | H.264 through Media Foundation on Windows and VideoToolbox on macOS |
 
@@ -49,6 +50,9 @@ cargo run --release -p iris-app
 3. Compare the device ID, then approve the request on the first computer.
 
 While sharing is on, opening Iris again resumes it. **Stop sharing** ends that.
+
+To also reach the lock screen, approve your devices and then click **Enable Remote Unlock** under
+**Readiness** on the same page. Iris asks for an administrator and installs the service itself.
 
 ## Crates
 

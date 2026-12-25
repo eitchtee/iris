@@ -76,6 +76,10 @@ pub trait HostBackendBridge {
     fn revoke(&self, public_key: [u8; 32]);
     /// Answered by `TrustedClients`.
     fn rename(&self, _public_key: [u8; 32], _label: String) {}
+    /// Installs or removes the service for remote unlock, once an administrator has agreed.
+    /// Installing first stops sharing, with `Stopped`, because the service needs the port.
+    /// Answered by `RemoteUnlockChanged`.
+    fn set_remote_unlock(&self, enabled: bool);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

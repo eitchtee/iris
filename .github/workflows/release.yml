@@ -44,16 +44,13 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
 
-      # The archive and Iris.app's Resources keep the repository's layout, which the install scripts
-      # and links rely on.
+      # The app is also the service for remote unlock, and installs it.
       - name: Package for Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory "$env:ARCHIVE/scripts/windows", "$env:ARCHIVE/docs" | Out-Null
-          Copy-Item target/release/iris-app.exe, target/release/iris-host.exe, README.md $env:ARCHIVE
-          Copy-Item scripts/windows/install-service.ps1, scripts/windows/uninstall-service.ps1 "$env:ARCHIVE/scripts/windows"
-          Copy-Item docs/WINDOWS_UNLOCK.md "$env:ARCHIVE/docs"
+          New-Item -ItemType Directory $env:ARCHIVE | Out-Null
+          Copy-Item target/release/iris-app.exe, README.md $env:ARCHIVE
           Compress-Archive $env:ARCHIVE "$env:ARCHIVE.zip"
 
       - name: Package for macOS
@@ -62,11 +59,10 @@ jobs:
         run: |
           app=Iris.app
           resources="$app/Contents/Resources"
-          mkdir -p "$app/Contents/MacOS" "$resources/scripts/macos" "$resources/docs"
+          mkdir -p "$app/Contents/MacOS" "$resources"
           cp target/release/iris-app "$app/Contents/MacOS/"
+          # The app installs this for remote unlock.
           cp target/release/iris-host "$resources/"
-          cp scripts/macos/*.plist scripts/macos/*-macos-service.sh "$resources/scripts/macos/"
-          cp docs/MACOS_UNLOCK.md "$resources/docs/"
 
           # Apple allows only numbers here, so v0.1.0-rc.1 becomes 0.1.0.
           version=${TAG#v}

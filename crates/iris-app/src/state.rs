@@ -282,6 +282,7 @@ pub struct SessionHudState {
     pub follow_mode: FollowMode,
     pub capture_hotkeys: bool,
     pub game_mode: bool,
+    pub host_audio_muted: bool,
     /// Whether game mode follows `host_mouse_grabbed`.
     pub auto_game_mode: bool,
     /// Whether a game on the host has taken the mouse for itself.
@@ -314,6 +315,7 @@ impl Default for SessionHudState {
             follow_mode: FollowMode::Off,
             capture_hotkeys: false,
             game_mode: false,
+            host_audio_muted: false,
             auto_game_mode: true,
             host_mouse_grabbed: false,
             auto_grab_suppressed: false,
@@ -500,6 +502,8 @@ pub enum HostEvent {
     },
     TrustedClients(Vec<PeerInfo>),
     WindowsService(ServiceState),
+    /// Installing or removing remote unlock is over.
+    RemoteUnlockChanged(Result<(), String>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -510,6 +514,8 @@ pub struct HostPanelState {
     pub trusted: Vec<PeerInfo>,
     /// `None` until Windows has told.
     pub windows_service: Option<ServiceState>,
+    /// While remote unlock is being installed or removed.
+    pub changing_unlock: bool,
     pub error: Option<String>,
 }
 
@@ -538,6 +544,10 @@ impl HostPanelState {
             }
             HostEvent::TrustedClients(trusted) => self.trusted = trusted,
             HostEvent::WindowsService(service) => self.windows_service = Some(service),
+            HostEvent::RemoteUnlockChanged(result) => {
+                self.changing_unlock = false;
+                self.error = result.err().map(|error| format!("Remote unlock: {error}"));
+            }
         }
     }
 

@@ -3,13 +3,13 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, Task, Window};
+use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, Stateful, Task, Window};
 use iris_host::FileAccess;
 use iris_proto::auth::DeviceId;
 use tokio::sync::mpsc;
 
 use crate::integration::HostBackendBridge;
-use crate::state::{AppConfig, HostPanelState, HostStatus, PeerInfo, Store};
+use crate::state::{AppConfig, HostEvent, HostPanelState, HostStatus, PeerInfo, Store};
 use crate::text_input::TextInput;
 use crate::ui::{self, button, card, dot, notice, row, theme, title_and_detail, ButtonKind};
 use crate::views::devices::Rename;
@@ -22,6 +22,8 @@ pub struct HostView {
     backend: Option<Rc<dyn HostBackendBridge>>,
     state: HostPanelState,
     config: AppConfig,
+    /// Sharing was on when remote unlock was enabled, and goes on if that fails.
+    resume_sharing: bool,
     device_id: DeviceId,
     device_name: String,
     port: Entity<TextInput>,
@@ -58,8 +60,7 @@ impl HostView {
             _events: cx.spawn(async move |this, cx| {
                 while let Some(event) = events.recv().await {
                     let update = this.update(cx, |this, cx| {
-                        this.state.apply(event);
-                        cx.notify();
+                        this.host_event(event, cx);
                     });
                     if update.is_err() {
                         return;
@@ -79,6 +80,7 @@ impl HostView {
             backend,
             state,
             config,
+            resume_sharing: false,
             rename: None,
             device_id,
             device_name,
@@ -110,9 +112,43 @@ impl HostView {
             self.config.auto_share = false;
             backend.stop();
         }
+        self.save_config();
+        cx.notify();
+    }
+
+    fn save_config(&mut self) {
         if let Err(error) = self.store.save_config(&self.config) {
             self.state.error = Some(format!("Could not save settings: {error}"));
         }
+    }
+
+    fn host_event(&mut self, event: HostEvent, cx: &mut Context<Self>) {
+        if let HostEvent::RemoteUnlockChanged(result) = &event {
+            let resume = std::mem::take(&mut self.resume_sharing) && result.is_err();
+            if let Some(backend) = self.backend.as_ref().filter(|_| resume) {
+                self.state.starting();
+                backend.start(self.config.host_port);
+                self.config.auto_share = true;
+                self.save_config();
+            }
+        }
+        self.state.apply(event);
+        cx.notify();
+    }
+
+    fn set_remote_unlock(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.state.changing_unlock = true;
+        self.state.error = None;
+        if enabled {
+            self.resume_sharing = self.state.status != HostStatus::Stopped;
+            // The service has the port from now on.
+            self.config.auto_share = false;
+            self.save_config();
+        }
+        backend.set_remote_unlock(enabled);
         cx.notify();
     }
 
@@ -147,6 +183,7 @@ impl HostView {
     fn sharing_card(&self, cx: &mut Context<Self>) -> Div {
         let stopped = self.state.status == HostStatus::Stopped;
         let available = self.backend.is_some();
+        let enabled = available && !self.state.changing_unlock;
         let (label, kind) = if stopped {
             ("Start sharing", ButtonKind::Primary)
         } else {
@@ -170,11 +207,11 @@ impl HostView {
                             .child(status),
                     )
                     .child(
-                        button("toggle-sharing", label, kind, available)
+                        button("toggle-sharing", label, kind, enabled)
                             .h(px(44.))
                             .px_6()
                             .text_size(px(15.))
-                            .when(available, |button| {
+                            .when(enabled, |button| {
                                 button.on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_sharing(cx);
                                 }))
@@ -261,7 +298,23 @@ impl HostView {
         }))
     }
 
-    fn readiness(&self) -> Div {
+    fn unlock_button(&self, installed: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (label, kind) = match (self.state.changing_unlock, installed) {
+            (true, _) => ("Waiting for an administrator…", ButtonKind::Secondary),
+            (false, true) => ("Disable Remote Unlock", ButtonKind::Danger),
+            (false, false) => ("Enable Remote Unlock", ButtonKind::Primary),
+        };
+        let enabled = !self.state.changing_unlock;
+        button("remote-unlock", label, kind, enabled)
+            .debug_selector(|| "remote-unlock".into())
+            .when(enabled, |button| {
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_remote_unlock(!installed, cx);
+                }))
+            })
+    }
+
+    fn readiness(&self, cx: &mut Context<Self>) -> Div {
         let checks = platform_checks(&self.state);
         card().children(checks.into_iter().enumerate().map(|(index, check)| {
             let (color, status) = match check.ready {
@@ -273,6 +326,12 @@ impl HostView {
                 .child(dot(color))
                 .child(title_and_detail(check.name, check.detail))
                 .child(ui::muted(status))
+                .children(
+                    check
+                        .installed
+                        .filter(|_| self.backend.is_some())
+                        .map(|installed| self.unlock_button(installed, cx)),
+                )
         }))
     }
 }
@@ -308,6 +367,8 @@ struct Check {
     detail: &'static str,
     /// `None` when nothing can tell.
     ready: Option<bool>,
+    /// For remote unlock, if known.
+    installed: Option<bool>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -318,7 +379,7 @@ fn platform_checks(state: &HostPanelState) -> Vec<Check> {
         Some(ServiceState::Running) => "Active — Lock Screen & UAC enabled",
         Some(ServiceState::Stopped) => "IrisHostService is installed but not running",
         Some(ServiceState::NotInstalled) => {
-            "User Mode — run scripts/windows/install-service.ps1 as Admin for Remote Unlock"
+            "Lets approved devices see and use the lock screen and UAC prompts"
         }
         None => "Could not ask Windows about IrisHostService",
     };
@@ -326,6 +387,9 @@ fn platform_checks(state: &HostPanelState) -> Vec<Check> {
         name: "Remote unlock",
         detail,
         ready: state.windows_service.map(|s| s == ServiceState::Running),
+        installed: state
+            .windows_service
+            .map(|s| s != ServiceState::NotInstalled),
     }]
 }
 
@@ -335,7 +399,7 @@ fn platform_checks(_: &HostPanelState) -> Vec<Check> {
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
     }
-    // From scripts/macos/install-macos-service.sh.
+    // From `iris_host::self_install`.
     let plist = "/Library/LaunchAgents/com.iris.host.daemon.plist";
     let installed = std::path::Path::new(plist).exists();
     vec![
@@ -344,11 +408,13 @@ fn platform_checks(_: &HostPanelState) -> Vec<Check> {
             detail: "Lets viewers see this screen",
             // SAFETY: no preconditions.
             ready: Some(unsafe { CGPreflightScreenCaptureAccess() }),
+            installed: None,
         },
         Check {
             name: "Accessibility",
             detail: "Lets viewers use the keyboard and pointer",
             ready: Some(iris_input_capture::accessibility_permission_granted()),
+            installed: None,
         },
         Check {
             name: "Remote unlock",
@@ -356,9 +422,10 @@ fn platform_checks(_: &HostPanelState) -> Vec<Check> {
             detail: if installed {
                 "Installed — allow iris-host under Screen Recording and Accessibility too"
             } else {
-                "User Mode — see docs/MACOS_UNLOCK.md in Iris.app/Contents/Resources"
+                "Lets approved devices use the login window, and the lock screen without this app"
             },
             ready: Some(installed),
+            installed: Some(installed),
         },
     ]
 }
@@ -379,7 +446,7 @@ impl Render for HostView {
             .children(pairing)
             .child(sharing.flex_none())
             .child(ui::section("Trusted clients").child(trusted))
-            .child(ui::section("Readiness").child(self.readiness()))
+            .child(ui::section("Readiness").child(self.readiness(cx)))
     }
 }
 
@@ -391,14 +458,18 @@ mod tests {
     use iris_proto::auth::DeviceIdentity;
 
     use super::*;
-    use crate::state::HostEvent;
     use crate::text_input::bind_keys;
 
     type Renames = Rc<RefCell<Vec<([u8; 32], String)>>>;
 
-    /// The port of each start, with `None` for each stop, and the renames.
+    /// The port of each start, with `None` for each stop, the renames, and the changes of remote
+    /// unlock.
     #[derive(Clone, Default)]
-    struct Calls(Rc<RefCell<Vec<Option<u16>>>>, Renames);
+    struct Calls(
+        Rc<RefCell<Vec<Option<u16>>>>,
+        Renames,
+        Rc<RefCell<Vec<bool>>>,
+    );
 
     impl HostBackendBridge for Calls {
         fn file_access(&self) -> &FileAccess {
@@ -415,6 +486,9 @@ mod tests {
         fn revoke(&self, _: [u8; 32]) {}
         fn rename(&self, public_key: [u8; 32], label: String) {
             self.1.borrow_mut().push((public_key, label));
+        }
+        fn set_remote_unlock(&self, enabled: bool) {
+            self.2.borrow_mut().push(enabled);
         }
     }
 
@@ -463,6 +537,68 @@ mod tests {
         click(cx, "rename-save");
         assert_eq!(calls.1.borrow()[1], ([1; 32], "laptop 1".to_owned()));
         assert!(view.read_with(cx, |view, _| view.rename.is_none()));
+    }
+
+    /// The button needs a service state, which only Windows reports.
+    #[cfg(windows)]
+    #[gpui::test]
+    fn remote_unlock_is_enabled_and_disabled_in_the_app(cx: &mut TestAppContext) {
+        use crate::state::ServiceState;
+
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let config = |auto_share| AppConfig {
+            host_port: 9000,
+            auto_share,
+        };
+        store.save_config(&config(true)).unwrap();
+        let calls = Calls::default();
+        let backend = Box::new(calls.clone());
+        let id = DeviceIdentity::generate().device_id();
+        let views = store.clone();
+        let (view, cx) =
+            cx.add_window_view(|_, cx| HostView::new(views, Some(backend), id, "desk".into(), cx));
+        let tell = |cx: &mut gpui::VisualTestContext, event| {
+            view.update(cx, |view, cx| view.host_event(event, cx));
+        };
+        let click = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds("remote-unlock").unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-unlock").is_none());
+
+        tell(cx, HostEvent::Listening { port: 9000 });
+        tell(cx, HostEvent::WindowsService(ServiceState::NotInstalled));
+        click(cx);
+        // Nothing more can be asked for until this is over.
+        click(cx);
+        assert_eq!(*calls.2.borrow(), [true]);
+        assert_eq!(store.load_config().unwrap(), config(false));
+
+        // Declined, so sharing goes on as before.
+        tell(cx, HostEvent::Stopped);
+        tell(cx, HostEvent::RemoteUnlockChanged(Err("canceled".into())));
+        assert_eq!(*calls.0.borrow(), [Some(9000), Some(9000)]);
+        assert_eq!(store.load_config().unwrap(), config(true));
+        let error = view.read_with(cx, |view, _| view.state.error.clone());
+        assert_eq!(error.as_deref(), Some("Remote unlock: canceled"));
+
+        tell(cx, HostEvent::Listening { port: 9000 });
+        click(cx);
+        tell(cx, HostEvent::Stopped);
+        tell(cx, HostEvent::RemoteUnlockChanged(Ok(())));
+        tell(cx, HostEvent::WindowsService(ServiceState::Running));
+        assert_eq!(calls.0.borrow().len(), 2);
+        assert_eq!(store.load_config().unwrap(), config(false));
+
+        click(cx);
+        assert_eq!(*calls.2.borrow(), [true, true, false]);
+        tell(cx, HostEvent::RemoteUnlockChanged(Err("canceled".into())));
+        // Sharing was off already.
+        assert_eq!(calls.0.borrow().len(), 2);
     }
 
     #[gpui::test]

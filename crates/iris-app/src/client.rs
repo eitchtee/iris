@@ -48,7 +48,9 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::FILE_TRANSFER.0
         | Capabilities::REMOTE_UNLOCK_SAS.0
         | Capabilities::FULL_HOTKEY_CAPTURE.0
-        | Capabilities::AUTO_GAME_MODE.0,
+        | Capabilities::AUTO_GAME_MODE.0
+        | Capabilities::AUDIO.0
+        | Capabilities::HOST_AUDIO_MUTE.0,
 );
 
 #[derive(Debug, Clone)]
@@ -110,9 +112,17 @@ pub enum ClientCommand {
     RequestKeyframe,
     SetInputMode(InputMode),
     SendInput(InputEvent),
-    SendRawMouse { dx: i32, dy: i32 },
-    SendRawKey { hid_usage: HidUsage, down: bool },
+    SendRawMouse {
+        dx: i32,
+        dy: i32,
+    },
+    SendRawKey {
+        hid_usage: HidUsage,
+        down: bool,
+    },
     SendSas,
+    /// Whether the host silences its own speakers.
+    SetHostAudioMute(bool),
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -211,7 +221,7 @@ impl IrisClient {
     }
 
     /// Commands sent before `Connected` or after the end are ignored. While reconnecting, only
-    /// the choice of display, follow mode and input mode is kept.
+    /// the choice of display, follow mode, input mode and muted host speakers is kept.
     pub fn send(&self, command: ClientCommand) {
         let _ = self.commands.send(command);
     }
@@ -229,6 +239,7 @@ struct Choices {
     display_id: Option<String>,
     follow_mode: Option<FollowMode>,
     input_mode: Option<InputMode>,
+    host_audio_muted: Option<bool>,
 }
 
 impl Choices {
@@ -237,6 +248,7 @@ impl Choices {
             ClientCommand::SelectDisplay(id) => self.display_id = Some(id.clone()),
             ClientCommand::SetFollowMode(mode) => self.follow_mode = Some(*mode),
             ClientCommand::SetInputMode(mode) => self.input_mode = Some(*mode),
+            ClientCommand::SetHostAudioMute(muted) => self.host_audio_muted = Some(*muted),
             _ => {}
         }
     }
@@ -245,7 +257,8 @@ impl Choices {
         let display = self.display_id.clone().map(ClientCommand::SelectDisplay);
         let follow = self.follow_mode.map(ClientCommand::SetFollowMode);
         let input = self.input_mode.map(ClientCommand::SetInputMode);
-        display.into_iter().chain(follow).chain(input)
+        let mute = self.host_audio_muted.map(ClientCommand::SetHostAudioMute);
+        display.into_iter().chain(follow).chain(input).chain(mute)
     }
 }
 
@@ -576,6 +589,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SetInputMode(mode) => ControlMessage::SetInputMode { mode },
         ClientCommand::SendInput(event) => ControlMessage::InputEvent { event },
         ClientCommand::SendSas => ControlMessage::SendSas,
+        ClientCommand::SetHostAudioMute(muted) => ControlMessage::SetHostAudioMute { muted },
         ClientCommand::SendClipboard(update) => ControlMessage::ClipboardUpdate {
             sequence: update.sequence,
             content_hash: update.content_hash,
@@ -993,8 +1007,11 @@ mod tests {
         };
         client.send(ClientCommand::SelectDisplay("left".into()));
         client.send(ClientCommand::SetFollowMode(FollowMode::Cursor));
+        client.send(ClientCommand::SetHostAudioMute(true));
         assert_eq!(heard(&mut socket).await, text(&display("left")).unwrap());
         assert_eq!(heard(&mut socket).await, text(&follow).unwrap());
+        let mute = ControlMessage::SetHostAudioMute { muted: true };
+        assert_eq!(heard(&mut socket).await, text(&mute).unwrap());
 
         // The host disappears, port and all.
         let address = host.listener.local_addr().unwrap();
@@ -1031,6 +1048,7 @@ mod tests {
             display("right"),
             follow,
             game,
+            mute,
             ControlMessage::RequestKeyframe,
         ] {
             assert_eq!(heard(&mut socket).await, text(&expected).unwrap());

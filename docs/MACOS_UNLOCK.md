@@ -1,41 +1,30 @@
 # Remote unlock on macOS
 
 The Iris app shares a Mac only while someone is logged in and the app is open. To reach the
-login window, and to keep the lock screen reachable without the app, install `iris-host` as a
-service.
+login window, and to keep the lock screen reachable without the app, let Iris install `iris-host`,
+which is inside the app, as a service.
 
-> The scripts and launchd jobs have not been run on a Mac yet. Try them while you can still
+> The installer and launchd jobs have not been run on a Mac yet. Try them while you can still
 > reach the machine another way.
 
 ## Install
 
-1. Open `Iris-macos-arm64.dmg` from the release and drag Iris to Applications. `iris-host` and the
-   scripts are inside the app.
+1. Open `Iris-macos-arm64.dmg` from the release and drag Iris to Applications.
 2. Open Iris, start sharing, and approve each device that should be able to connect.
-3. Stop sharing in the app. The app and the service both use port 7890.
-4. Install the service, from the account that uses Iris:
-
-   ```sh
-   sudo /Applications/Iris.app/Contents/Resources/scripts/macos/install-macos-service.sh
-   ```
-
-   From a source checkout instead:
-
-   ```sh
-   cargo build --release -p iris-host
-   sudo scripts/macos/install-macos-service.sh
-   ```
-
-5. Grant the [permissions](#permissions) it lists.
-6. Log out and connect from another device to check the login window.
+3. Under **Readiness**, click **Enable Remote Unlock** and enter an administrator's password. Iris
+   stops sharing, because the service takes over port 7890.
+4. Grant the [permissions](#permissions) to `iris-host`.
+5. Log out and connect from another device to check the login window.
 
 The service has no window to approve devices in, so it refuses new ones. The installer copies the
-app's identity, certificate and pairings, and clients see the same host as before. **Run it again
-after you pair or revoke a device in the app**, and after updating Iris: until then, the service
-keeps the old list and the old `iris-host`.
+app's identity, certificate and pairings, and clients see the same host as before. To pair or
+revoke devices later, click **Disable Remote Unlock**, change them in the app, and enable it again.
+Do the same after updating Iris: until then, the service keeps the old list and the old `iris-host`.
 
-`uninstall-macos-service.sh`, in the same folder and also run with `sudo`, removes the service.
-Run it before you delete Iris.
+**Disable Remote Unlock** removes the service. Click it before you delete Iris.
+
+In a source checkout, build `iris-host` too (`cargo build --release -p iris-app -p iris-host`), so
+that the app finds it. `scripts/macos/install-macos-service.sh` does the same without the app.
 
 ## How it works
 

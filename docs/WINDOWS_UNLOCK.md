@@ -7,33 +7,32 @@ screens. `IrisHostService` runs the host as `LocalSystem` instead, which may do 
 
 ## Install
 
-From an administrator PowerShell in the repository or the unpacked release, after pairing your clients with the Iris app
-and turning off sharing in the app:
+1. In Iris, open **Share this device**, start sharing, and approve each device that should be able
+   to connect.
+2. Under **Readiness**, click **Enable Remote Unlock** and confirm the UAC prompt.
+
+Iris stops sharing, because the service takes over the port, and copies itself to
+`%ProgramFiles%\Iris`. It does not need any other file.
+
+The service has no window to ask in, so it **refuses new pairings**. It gets a copy of the app's
+identity, certificate and paired clients. To add or revoke clients later, click **Disable Remote
+Unlock**, change them in the app, and enable it again. Do the same after updating Iris. Revoking in
+the app alone does not affect the service.
+
+**Disable Remote Unlock** removes the service. It keeps `%ProgramData%\Iris` and the
+`SoftwareSASGeneration` policy, which other programs may rely on.
+
+### From a command line
+
+As administrator, with your own account's folder:
 
 ```powershell
-cargo build --release -p iris-host
-scripts\windows\install-service.ps1 -ImportPairingsFrom "$env:APPDATA\Iris"
+iris-app.exe --install-service --import-pairings-from "$env:APPDATA\Iris"
+iris-app.exe --uninstall-service
 ```
 
-The release already has `iris-host.exe`, so skip the first line there.
-
-If you had to enter another account's password to become administrator, `$env:APPDATA` is that
-account's folder; write out the path of your own.
-
-The service has no window to ask in, so it **refuses new pairings**. `-ImportPairingsFrom` copies
-the app's identity, certificate and paired clients to the service. To add or revoke clients later,
-do it in the app and run the script again. Revoking in the app alone does not affect the service.
-
-The app and the service can't listen on the same port at once. Keep sharing off in the app while
-the service runs, or give the service another port with `-Port`.
-
-To remove it:
-
-```powershell
-scripts\windows\uninstall-service.ps1
-```
-
-This keeps `%ProgramData%\Iris` and the `SoftwareSASGeneration` policy, and says how to remove them.
+In a source checkout, `scripts\windows\install-service.ps1` installs a separately built
+`iris-host.exe` and can give it another port with `-Port`.
 
 ## How it works
 
@@ -69,13 +68,13 @@ Only the console session is shared, not Remote Desktop sessions.
   administrator. Import only clients you trust that far.
 - The program is copied to `%ProgramFiles%\Iris`, and the service must not run from a folder that
   normal users can write to: whoever replaces the file becomes `LocalSystem`.
-- `%ProgramData%\Iris` holds the private key and the pairings. The script gives access only to
+- `%ProgramData%\Iris` holds the private key and the pairings. The installer gives access only to
   `LocalSystem` and administrators, and refuses a folder it did not make. The service does not
   start without the folder.
 - Clients can read and add files as `LocalSystem`, also while nobody is signed in. `--files-root`
   limits them to one folder.
 - Never install the service with `--auto-approve-pairing`.
-- The script sets `SoftwareSASGeneration` to 3, which lets every service and accessibility program
+- The installer sets `SoftwareSASGeneration` to 3, which lets every service and accessibility program
   send Ctrl+Alt+Del, not only Iris. A group policy from your organization can override it.
 - The firewall rule covers this program and port, on private and domain networks only.
 

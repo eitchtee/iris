@@ -76,6 +76,7 @@ impl Root {
                     device_name: gethostname::gethostname().to_string_lossy().into_owned(),
                     decoder: integrations.decoder.clone(),
                     files: None,
+                    store: store.clone(),
                     toolbar: cx.new(|_| ToolbarPrefsStore::load(store.dir())),
                 };
                 Self::Ready(cx.new(|cx| IrisApp::new(store, env, integrations, window, cx)))

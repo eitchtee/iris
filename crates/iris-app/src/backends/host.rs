@@ -3,14 +3,17 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iris_host::trust::TrustStore;
-use iris_host::{FileAccess, HostConfig, HostError, HostHandle, HostServer, PairingPrompt};
+use iris_host::{
+    self_install, FileAccess, HostConfig, HostError, HostHandle, HostServer, PairingPrompt,
+};
 use iris_proto::auth::DeviceId;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::time::interval;
 
 use crate::integration::HostBackendBridge;
@@ -34,6 +37,7 @@ enum Command {
     Decide([u8; 32], bool),
     Revoke([u8; 32]),
     Rename([u8; 32], String),
+    SetRemoteUnlock(bool),
 }
 
 /// Hands every call to a task that owns the host.
@@ -83,30 +87,39 @@ impl HostBackendBridge for HostBridge {
     fn rename(&self, public_key: [u8; 32], label: String) {
         self.send(Command::Rename(public_key, label));
     }
+
+    fn set_remote_unlock(&self, enabled: bool) {
+        self.send(Command::SetRemoteUnlock(enabled));
+    }
 }
 
-/// Follows the service that `scripts/windows/install-service.ps1` installs.
+/// Follows the service that `iris_host::self_install` installs.
 #[cfg(windows)]
 mod service {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use tokio::sync::mpsc::UnboundedSender;
+    use tokio::sync::Notify;
     use tokio::time::interval;
 
     use crate::state::{HostEvent, ServiceState};
 
     const CHECK: Duration = Duration::from_secs(10);
+    /// For a service that was just installed to start.
+    const STARTUP: Duration = Duration::from_secs(1);
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
-    pub async fn watch(events: UnboundedSender<HostEvent>) {
+    pub async fn watch(events: UnboundedSender<HostEvent>, changed: Arc<Notify>) {
         let mut last = None;
         let mut checks = interval(CHECK);
         loop {
             tokio::select! {
                 _ = checks.tick() => {}
+                () = changed.notified() => checks.reset_after(STARTUP),
                 () = events.closed() => return,
             }
             let state = tokio::task::spawn_blocking(query).await.ok().flatten();
@@ -170,6 +183,8 @@ struct Sharing {
     settings: HostSettings,
     pairing: mpsc::Sender<PairingPrompt>,
     events: Option<UnboundedSender<HostEvent>>,
+    /// Tells the watch of the Windows service to look now.
+    service_changed: Arc<Notify>,
     host: Option<HostHandle>,
     /// Requests the user has not answered. Dropping one declines it.
     waiting: HashMap<[u8; 32], oneshot::Sender<bool>>,
@@ -184,6 +199,7 @@ async fn run(settings: HostSettings, mut commands: UnboundedReceiver<Command>) {
         settings,
         pairing,
         events: None,
+        service_changed: Arc::default(),
         host: None,
         waiting: HashMap::new(),
         viewers: 0,
@@ -213,7 +229,7 @@ impl Sharing {
         match command {
             Command::Subscribe(events) => {
                 #[cfg(windows)]
-                tokio::spawn(service::watch(events.clone()));
+                tokio::spawn(service::watch(events.clone(), self.service_changed.clone()));
                 self.events = Some(events);
                 self.trusted = None;
                 self.report_trusted();
@@ -249,6 +265,13 @@ impl Sharing {
                 }
                 self.report_trusted();
             }
+            Command::SetRemoteUnlock(enabled) => {
+                if enabled {
+                    self.stop().await;
+                    self.emit(HostEvent::Stopped);
+                }
+                self.change_remote_unlock(enabled);
+            }
         }
     }
 
@@ -265,6 +288,27 @@ impl Sharing {
             }
             Err(error) => self.emit(HostEvent::Failed(format!("Could not share: {error}"))),
         }
+    }
+
+    /// Waits for the administrator prompt on another thread, so that other commands go on.
+    fn change_remote_unlock(&self, enabled: bool) {
+        let data_dir = self.settings.data_dir.clone();
+        let service_changed = self.service_changed.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let change = tokio::task::spawn_blocking(move || {
+                if enabled {
+                    self_install::prompt_install_remote_unlock(&data_dir)
+                } else {
+                    self_install::prompt_uninstall_remote_unlock()
+                }
+            });
+            let result = change.await.unwrap_or_else(|error| Err(error.to_string()));
+            service_changed.notify_one();
+            if let Some(events) = events {
+                let _ = events.send(HostEvent::RemoteUnlockChanged(result));
+            }
+        });
     }
 
     async fn stop(&mut self) {

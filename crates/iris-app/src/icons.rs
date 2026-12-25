@@ -30,6 +30,7 @@ icons! {
     SETTINGS = "settings.svg";
     SHARE = "share.svg";
     SHIELD_ALERT = "shield-alert.svg";
+    SPEAKER = "speaker.svg";
     VOLUME = "volume-2.svg";
     VOLUME_MUTED = "volume-x.svg";
     ZAP = "zap.svg";
