@@ -309,9 +309,24 @@ pub fn follow_mode_label(mode: FollowMode) -> &'static str {
     match mode {
         FollowMode::Off => "Off",
         FollowMode::Cursor => "Cursor",
-        FollowMode::ActiveWindow => "Active window",
+        FollowMode::ActiveWindow => "Window",
         FollowMode::Both => "Both",
     }
+}
+
+pub fn display_label(display: &DisplayInfo) -> String {
+    let primary = if display.is_primary {
+        " · Primary"
+    } else {
+        ""
+    };
+    let DisplayInfo {
+        name,
+        width,
+        height,
+        ..
+    } = display;
+    format!("{name} · {width}×{height}{primary}")
 }
 
 /// A client asking to pair, or already trusted.

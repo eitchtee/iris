@@ -1,8 +1,8 @@
 //! Colours and the few controls every view shares.
 
 use gpui::{
-    div, prelude::*, px, rgb, App, ClickEvent, Div, ElementId, FontWeight, Role, SharedString,
-    Stateful, Window,
+    div, prelude::*, px, rgb, rgba, svg, App, ClickEvent, Context, Div, ElementId, FontWeight,
+    KeyDownEvent, Role, SharedString, Stateful, Svg, Window,
 };
 
 pub mod theme {
@@ -18,6 +18,9 @@ pub mod theme {
     pub const ONLINE: u32 = 0x22C55E;
     pub const WARNING: u32 = 0xF59E0B;
     pub const DANGER: u32 = 0xEF4444;
+    /// With alpha, for what floats over the remote picture.
+    pub const GLASS: u32 = 0x10131BE6;
+    pub const GLASS_BORDER: u32 = 0xFFFFFF18;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,7 +29,129 @@ pub enum ButtonKind {
     Secondary,
     /// A toggle that is on.
     On,
+    Warning,
     Danger,
+}
+
+impl ButtonKind {
+    /// Background, background under the pointer, border and text.
+    fn colors(self) -> (u32, u32, u32, u32) {
+        match self {
+            Self::Primary => (theme::ACCENT, theme::ACCENT_BRIGHT, theme::ACCENT, 0xFFFFFF),
+            Self::Secondary => (theme::RAISED, theme::BORDER, theme::BORDER, theme::TEXT),
+            Self::On => (0x2A2450, 0x352D66, theme::ACCENT, 0xD6CCFF),
+            Self::Warning => (theme::WARNING, 0xFBBF24, theme::WARNING, theme::BACKGROUND),
+            Self::Danger => (0x33191E, 0x4A2026, 0x6B2A31, 0xFCA5A5),
+        }
+    }
+}
+
+/// Fills a window and sets its text style.
+pub fn window_frame() -> Div {
+    text_style(div()).size_full().bg(rgb(theme::BACKGROUND))
+}
+
+fn text_style(div: Div) -> Div {
+    div.text_color(rgb(theme::TEXT))
+        .text_size(px(14.))
+        .font_family(if cfg!(target_os = "macos") {
+            ".SystemUIFont"
+        } else {
+            "Segoe UI"
+        })
+}
+
+/// Moves the focus with Tab and Shift+Tab.
+pub fn navigate_focus(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    if event.keystroke.key != "tab" {
+        return;
+    }
+    if event.keystroke.modifiers.shift {
+        window.focus_prev(cx);
+    } else {
+        window.focus_next(cx);
+    }
+    cx.stop_propagation();
+}
+
+struct Tooltip(SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        text_style(div())
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::RAISED))
+            .shadow_md()
+            .text_size(px(12.))
+            .child(self.0.clone())
+    }
+}
+
+pub fn with_tooltip(element: Stateful<Div>, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
+    element.tooltip(move |_, cx| cx.new(|_| Tooltip(text.clone())).into())
+}
+
+/// `path` is one of [`crate::icons`].
+pub fn icon(path: &'static str, size: f32, color: u32) -> Svg {
+    svg()
+        .path(path)
+        .flex_none()
+        .size(px(size))
+        .text_color(rgb(color))
+}
+
+/// A button for the session toolbar, named by its tooltip. It grows with children added to it.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    path: &'static str,
+    name: impl Into<SharedString>,
+    kind: ButtonKind,
+) -> Stateful<Div> {
+    let (id, name) = (id.into(), name.into());
+    let opaque = |color: u32| rgba((color << 8) | 0xFF);
+    let clear = rgba(0);
+    let (background, hover, border, text) = match kind {
+        ButtonKind::Secondary => (clear, rgba(0xFFFFFF18), clear, theme::TEXT),
+        ButtonKind::Danger => (clear, rgba(0xEF444440), clear, 0xFCA5A5),
+        _ => {
+            let (background, hover, border, text) = kind.colors();
+            (opaque(background), opaque(hover), opaque(border), text)
+        }
+    };
+    let selector = id.to_string();
+    let button = div()
+        .id(id)
+        .debug_selector(|| selector)
+        .role(Role::Button)
+        .aria_label(name.clone())
+        .tab_index(0)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .h(px(28.))
+        .min_w(px(28.))
+        .px(px(5.))
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(text))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .active(|style| style.opacity(0.8))
+        .focus_visible(|style| style.border_color(rgb(0xFFFFFF)))
+        .child(icon(path, 16., text));
+    with_tooltip(button, name)
 }
 
 /// Callers of a disabled button must not attach a click handler.
@@ -37,12 +162,7 @@ pub fn button(
     enabled: bool,
 ) -> Stateful<Div> {
     let label = label.into();
-    let (background, hover, border, text) = match kind {
-        ButtonKind::Primary => (theme::ACCENT, theme::ACCENT_BRIGHT, theme::ACCENT, 0xFFFFFF),
-        ButtonKind::Secondary => (theme::RAISED, theme::BORDER, theme::BORDER, theme::TEXT),
-        ButtonKind::On => (0x2A2450, 0x352D66, theme::ACCENT, 0xD6CCFF),
-        ButtonKind::Danger => (0x33191E, 0x4A2026, 0x6B2A31, 0xFCA5A5),
-    };
+    let (background, hover, border, text) = kind.colors();
     div()
         .id(id)
         .role(Role::Button)
