@@ -28,7 +28,9 @@ use iris_voxl::{
     encoder_trait::{create_encoder, EncoderConfig, Frame, Plane, VideoEncoder},
     follow::FollowController,
 };
+use parking_lot::{Condvar, Mutex};
 use tokio::{
+    runtime::Handle,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{interval, timeout, MissedTickBehavior},
@@ -55,7 +57,8 @@ const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const STREAM_RETRY: Duration = Duration::from_secs(2);
 
 const FPS: u32 = 60;
-const MAX_KBPS: u32 = 20_000;
+const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
+const MAX_KBPS: u32 = 35_000;
 const MIN_KBPS: u32 = 500;
 
 /// Why a session ended, for the log.
@@ -213,7 +216,7 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
     let (sink, mut incoming) = socket.split();
     // A client that doesn't even read this many replies is not worth keeping.
     let (out, out_rx) = mpsc::channel(64);
-    // Short, so that a slow connection delays capture instead of piling up old frames.
+    // Short, so that a slow connection skips pictures instead of piling up old ones.
     let (video, video_rx) = mpsc::channel(2);
     let generation = Arc::new(AtomicU32::new(0));
     let writer = tokio::spawn(write(sink, out_rx, video_rx, generation.clone()));
@@ -312,7 +315,7 @@ struct Show {
     generation: u32,
 }
 
-/// The thread that captures and encodes. It ends when this is dropped.
+/// The threads that capture and encode. They end when this is dropped.
 struct Stream {
     show: Sender<Show>,
     task: JoinHandle<()>,
@@ -522,7 +525,7 @@ impl Session {
         let out = self.out.downgrade();
         let (sender, shows) = channel();
         let task = tokio::task::spawn_blocking(move || {
-            if let Err(e) = stream(&*backend, show, &shows, &video, &out) {
+            if let Err(e) = stream(&*backend, show, shows, &video, &out) {
                 log::warn!("streaming stopped: {e}");
             }
         });
@@ -692,21 +695,85 @@ impl Stats {
     }
 }
 
-/// Streams what `shows` says until its sender is gone, starting with `show`.
+/// The newest picture that nobody has encoded yet, and the generation it belongs to. A picture that
+/// is still here when the next one comes is dropped, so delay can't build up.
+#[derive(Default)]
+struct Mailbox {
+    slot: Mutex<Slot>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Slot {
+    newest: Option<(u32, CapturedFrame)>,
+    closed: bool,
+}
+
+impl Mailbox {
+    fn put(&self, generation: u32, frame: CapturedFrame) {
+        // The stale picture is dropped after the lock.
+        let _stale = self.slot.lock().newest.replace((generation, frame));
+        self.changed.notify_one();
+    }
+
+    /// Takes the newest picture, waiting up to `limit` for one.
+    fn take(&self, limit: Duration) -> Slot {
+        let mut slot = self.slot.lock();
+        if slot.newest.is_none() && !slot.closed {
+            self.changed.wait_for(&mut slot, limit);
+        }
+        Slot {
+            newest: slot.newest.take(),
+            closed: slot.closed,
+        }
+    }
+}
+
+/// Tells the other thread of a stream to stop, however this one ends.
+struct Close<'a>(&'a Mailbox);
+
+impl Drop for Close<'_> {
+    fn drop(&mut self) {
+        self.0.slot.lock().closed = true;
+        self.0.changed.notify_one();
+    }
+}
+
+/// Streams what `shows` says until its sender is gone, starting with `show`. Encodes on this
+/// thread, which must be in a Tokio runtime but not be one of its workers.
 fn stream(
     backend: &dyn HostBackend,
-    mut show: Show,
-    shows: &Receiver<Show>,
+    show: Show,
+    shows: Receiver<Show>,
     video: &mpsc::Sender<BinaryFrame>,
     out: &mpsc::WeakSender<String>,
 ) -> Result<(), String> {
+    let mailbox = Mailbox::default();
+    thread::scope(|scope| {
+        let capture = thread::Builder::new()
+            .name("iris-capture".into())
+            .spawn_scoped(scope, || capture(backend, show, shows, &mailbox))
+            .map_err(|e| format!("cannot start capturing: {e}"))?;
+        let encoded = encode(&mailbox, video, out);
+        let captured = capture
+            .join()
+            .unwrap_or_else(|_| Err("capturing panicked".into()));
+        encoded.and(captured)
+    })
+}
+
+/// Puts what `shows` says in the mailbox, up to [`FPS`] times a second.
+fn capture(
+    backend: &dyn HostBackend,
+    mut show: Show,
+    shows: Receiver<Show>,
+    mailbox: &Mailbox,
+) -> Result<(), String> {
+    let _close = Close(mailbox);
     let mut source = backend.open_display(&show.display)?;
-    let mut encoder: Option<(Box<dyn VideoEncoder>, EncoderConfig)> = None;
     let mut last: Option<CapturedFrame> = None;
-    // This generation still needs its keyframe.
-    let mut starting = true;
-    let mut stats = Stats::new();
-    loop {
+    let mut due = Instant::now();
+    while !mailbox.slot.lock().closed {
         let mut next = None;
         loop {
             match shows.try_recv() {
@@ -720,23 +787,68 @@ fn stream(
                 last = None;
                 source.switch_display(&next.display)?;
             }
-            if let Some((encoder, _)) = &mut encoder {
-                encoder.request_keyframe();
-            }
-            starting = true;
             show = next;
-        }
-        stats.report(out);
-
-        let began = Instant::now();
-        // The keyframe can't wait for a picture that may never change again.
-        if !starting || last.is_none() {
-            match source.next_frame()? {
-                Some(frame) => last = Some(frame),
-                None => continue,
+            // Its keyframe can't wait for a picture that may never change again.
+            if let Some(last) = &last {
+                mailbox.put(show.generation, last.clone());
             }
         }
-        let Some(frame) = &last else { continue };
+
+        let Some(frame) = source.next_frame()? else {
+            continue;
+        };
+        last = Some(frame.clone());
+        mailbox.put(show.generation, frame);
+        // Counts from when this picture was due, so that waiting for one now and then doesn't
+        // lower the rate.
+        let now = Instant::now();
+        due = (due + FRAME_TIME).max(now);
+        thread::sleep(due - now);
+    }
+    Ok(())
+}
+
+/// Encodes and sends the pictures from the mailbox until it is closed.
+fn encode(
+    mailbox: &Mailbox,
+    video: &mpsc::Sender<BinaryFrame>,
+    out: &mpsc::WeakSender<String>,
+) -> Result<(), String> {
+    let _close = Close(mailbox);
+    let runtime = Handle::current();
+    let mut encoder: Option<(Box<dyn VideoEncoder>, EncoderConfig)> = None;
+    let mut current: Option<(u32, CapturedFrame)> = None;
+    // This generation still needs its keyframe.
+    let mut starting = true;
+    let mut stats = Stats::new();
+    loop {
+        stats.report(out);
+        // Before taking a picture, so that a slow connection skips pictures that aren't encoded
+        // yet. Without one that is, the client couldn't decode those after it.
+        let Ok(room) = runtime.block_on(video.reserve()) else {
+            return Ok(());
+        };
+        let slot = mailbox.take(FRAME_TIME);
+        if slot.closed {
+            return Ok(());
+        }
+        match slot.newest {
+            Some(newest) => {
+                if current.as_ref().is_some_and(|old| old.0 != newest.0) {
+                    if let Some((encoder, _)) = &mut encoder {
+                        encoder.request_keyframe();
+                    }
+                    starting = true;
+                }
+                current = Some(newest);
+            }
+            // Again, until the encoder returns the keyframe.
+            None if starting => {}
+            None => continue,
+        }
+        let Some((generation, frame)) = &current else {
+            continue;
+        };
 
         let config = EncoderConfig {
             width: frame.width,
@@ -775,16 +887,146 @@ fn stream(
             starting = false;
             stats.frames += 1;
             stats.bytes += packet.data.len();
-            let sent = video.blocking_send(BinaryFrame::Video {
+            room.send(BinaryFrame::Video {
                 keyframe: packet.is_keyframe,
                 timestamp_us: packet.timestamp_us,
-                display_gen: show.generation,
+                display_gen: *generation,
                 data: packet.data,
             });
-            if sent.is_err() {
-                return Ok(());
-            }
         }
-        thread::sleep((Duration::from_secs(1) / FPS).saturating_sub(began.elapsed()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_voxl::encoder_trait::FrameFormat;
+
+    use super::*;
+
+    #[test]
+    fn mailbox_keeps_only_the_newest_picture() {
+        let mailbox = Mailbox::default();
+        let long = Duration::from_secs(60);
+        for timestamp_us in 1..=3 {
+            let frame = CapturedFrame {
+                format: FrameFormat::Bgra,
+                width: 2,
+                height: 2,
+                planes: Vec::new(),
+                timestamp_us,
+            };
+            mailbox.put(7, frame);
+        }
+        let (generation, frame) = mailbox.take(long).newest.unwrap();
+        assert_eq!((generation, frame.timestamp_us), (7, 3));
+        assert!(mailbox.take(Duration::ZERO).newest.is_none());
+        // Wakes a thread that waits.
+        thread::scope(|scope| {
+            scope.spawn(|| drop(Close(&mailbox)));
+            assert!(mailbox.take(long).closed);
+        });
+    }
+}
+
+#[cfg(all(test, windows))]
+mod live_tests {
+    use windows::{
+        core::w,
+        Win32::{
+            Foundation::RECT,
+            Graphics::Gdi::{GetDC, PatBlt, ReleaseDC, BLACKNESS, WHITENESS},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetClientRect, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            },
+        },
+    };
+
+    use super::*;
+    use crate::LiveHostBackend;
+
+    /// Scrolls stripes through a window on `display` until `stop` is dropped.
+    fn scroll(display: &DisplayInfo, stop: Receiver<()>) {
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("STATIC"),
+                None,
+                WS_POPUP | WS_VISIBLE,
+                display.x,
+                display.y,
+                display.width as i32 / 2,
+                display.height as i32 / 2,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut area = RECT::default();
+            GetClientRect(window, &mut area).unwrap();
+            let dc = GetDC(Some(window));
+            let mut offset = 0;
+            while stop.try_recv() == Err(TryRecvError::Empty) {
+                for y in 0..area.bottom {
+                    let light = (y + offset) / 12 % 2 == 0;
+                    let _ = PatBlt(
+                        dc,
+                        0,
+                        y,
+                        area.right,
+                        1,
+                        if light { WHITENESS } else { BLACKNESS },
+                    );
+                }
+                offset += 5;
+                thread::sleep(Duration::from_millis(5));
+            }
+            ReleaseDC(Some(window), dc);
+            DestroyWindow(window).unwrap();
+        }
+    }
+
+    /// The windows features this needs beyond the crate's own come with iris-voxl.
+    #[test]
+    #[ignore = "measures this machine, on a desktop that is not locked: use --release --nocapture"]
+    fn streams_a_scrolling_desktop_at_60_fps() {
+        const LENGTH: Duration = Duration::from_secs(3);
+        let backend = LiveHostBackend::default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for display in backend.displays().unwrap() {
+            let (stop, stopped) = channel();
+            let (video, mut frames) = mpsc::channel(2);
+            let (out, mut stats) = mpsc::channel(64);
+            let (_show, shows) = channel();
+            thread::scope(|scope| {
+                scope.spawn(|| scroll(&display, stopped));
+                let show = Show {
+                    display: display.clone(),
+                    generation: 1,
+                };
+                let (backend, out) = (&backend, out.downgrade());
+                let runtime = runtime.handle();
+                scope.spawn(move || {
+                    let _entered = runtime.enter();
+                    stream(backend, show, shows, &video, &out).unwrap()
+                });
+                frames.blocking_recv().unwrap();
+                let began = Instant::now();
+                let mut count = 0;
+                while began.elapsed() < LENGTH {
+                    frames.blocking_recv().unwrap();
+                    count += 1;
+                }
+                let fps = count as f64 / began.elapsed().as_secs_f64();
+                // Ends the stream, and the scrolling.
+                drop((frames, stop));
+                println!("{}: {fps:.1} fps", display.id);
+                while let Ok(text) = stats.try_recv() {
+                    println!("  {text}");
+                }
+                assert!(fps >= 55.0, "{fps:.1} fps");
+            });
+        }
     }
 }

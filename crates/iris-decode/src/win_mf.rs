@@ -1,25 +1,28 @@
 //! H.264 decoding with Windows' Media Foundation decoder, on the GPU where there is one.
 
+use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 
 use windows::core::{Interface, Result as WinResult};
 use windows::Win32::Foundation::{E_UNEXPECTED, HMODULE};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoDecrementMTAUsage, CoIncrementMTAUsage, CLSCTX_INPROC_SERVER,
     CO_MTA_USAGE_COOKIE,
 };
 
-use crate::video::{DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
+use yuv::{yuv_nv12_to_bgra, YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix};
 
-/// Enough to convert 4K in time for 60 fps.
-const CONVERT_THREADS: usize = 4;
+use crate::video::{DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
 
 /// Names the step that failed.
 trait Context<T> {
@@ -84,6 +87,8 @@ pub struct MfDecoder {
     next_id: i64,
     /// Sample time, `timestamp_us` and `display_gen` of the inputs with no picture yet.
     pending: VecDeque<(i64, u64, u32)>,
+    /// Where frames are read from the GPU, and its size.
+    staging: Option<((u32, u32), ID3D11Texture2D)>,
     // Last, so that it outlives the transform.
     _session: MfSession,
 }
@@ -129,6 +134,7 @@ impl MfDecoder {
                 awaiting_keyframe: true,
                 next_id: 0,
                 pending: VecDeque::new(),
+                staging: None,
                 _session: session,
             };
             decoder.negotiate_output()?;
@@ -234,7 +240,7 @@ impl MfDecoder {
             source.ok_or(DecodeError::InvalidData("a frame that was never sent"))?;
 
         let OutputLayout { width, height, .. } = self.layout;
-        let data = read_picture(sample, &self.layout)?;
+        let data = self.read_picture(sample)?;
         Ok(DecodedFrame {
             width: width as u32,
             height: height as u32,
@@ -245,6 +251,74 @@ impl MfDecoder {
                 stride: width as u32 * 4,
             },
         })
+    }
+
+    fn read_picture(&mut self, sample: &IMFSample) -> Result<Vec<u8>, DecodeError> {
+        unsafe {
+            let buffer = sample.GetBufferByIndex(0).context("reading a frame")?;
+            if let Ok(buffer) = buffer.cast::<IMFDXGIBuffer>() {
+                return self.read_texture(&buffer);
+            }
+            let (mut start, mut len) = (std::ptr::null_mut(), 0);
+            buffer
+                .Lock(&mut start, None, Some(&mut len))
+                .context("locking a frame")?;
+            // SAFETY: locked, with `len` valid bytes.
+            let picture = convert(start, len as usize, self.layout.stride, &self.layout);
+            buffer.Unlock().context("unlocking a frame")?;
+            picture
+        }
+    }
+
+    /// Reads a frame from the GPU. Locking `buffer` would too, but several times slower, because
+    /// that makes a new staging texture for every frame.
+    unsafe fn read_texture(&mut self, buffer: &IMFDXGIBuffer) -> Result<Vec<u8>, DecodeError> {
+        let mut texture: Option<ID3D11Texture2D> = None;
+        buffer
+            .GetResource(&ID3D11Texture2D::IID, (&raw mut texture).cast())
+            .context("reading a frame's texture")?;
+        let texture = texture.ok_or(DecodeError::InvalidData("a frame without a texture"))?;
+        let index = buffer
+            .GetSubresourceIndex()
+            .context("reading a frame's index")?;
+        let device = texture.GetDevice().context("reading a frame's GPU")?;
+        let context = device
+            .GetImmediateContext()
+            .context("reading a frame's GPU")?;
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        let size = (desc.Width, desc.Height);
+        let staging = match self.staging.take().filter(|s| s.0 == size) {
+            Some((_, staging)) => staging,
+            None => {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    ArraySize: 1,
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                    ..desc
+                };
+                let mut staging = None;
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut staging))
+                    .context("creating a staging texture")?;
+                staging.ok_or(DecodeError::InvalidData("no staging texture"))?
+            }
+        };
+        context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &texture, index, None);
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
+            .context("mapping a frame")?;
+        let stride = map.RowPitch as usize;
+        // SAFETY: mapped NV12 has the luma rows and then half as many of chroma.
+        let len = stride * (desc.Height as usize * 3 / 2);
+        let picture = convert(map.pData.cast(), len, stride, &self.layout);
+        context.Unmap(&staging, 0);
+        self.staging = Some((size, staging));
+        picture
     }
 
     fn reset(&mut self) -> WinResult<()> {
@@ -297,12 +371,20 @@ impl VideoDecoder for MfDecoder {
     }
 }
 
-/// Lets the decoder use the default GPU's video engine.
+/// Lets the decoder use a GPU's video engine: the discrete one's, which has more memory of its own
+/// and is several times faster, if there is one.
 unsafe fn attach_gpu(transform: &IMFTransform) -> WinResult<()> {
+    let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+    let memory = |a: &IDXGIAdapter1| a.GetDesc1().map_or(0, |d| d.DedicatedVideoMemory);
+    // The first of those with the most, so the default one if they are equal.
+    let adapter = (0..)
+        .map_while(|i| factory.EnumAdapters1(i).ok())
+        .min_by_key(|a| Reverse(memory(a)))
+        .ok_or(E_UNEXPECTED)?;
     let mut device: Option<ID3D11Device> = None;
     D3D11CreateDevice(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
+        &adapter,
+        D3D_DRIVER_TYPE_UNKNOWN,
         HMODULE::default(),
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         None,
@@ -366,41 +448,18 @@ unsafe fn read_layout(output: &IMFMediaType) -> WinResult<OutputLayout> {
     Ok(layout)
 }
 
-/// Copies the visible part of an NV12 sample out as BGRA.
-fn read_picture(sample: &IMFSample, layout: &OutputLayout) -> Result<Vec<u8>, DecodeError> {
-    let convert = |start: *const u8, len: u32, stride: usize| {
-        // SAFETY: the caller holds the lock on these `len` bytes.
-        let data = unsafe { std::slice::from_raw_parts(start, len as usize) };
-        nv12_picture(data, stride, layout).ok_or(DecodeError::InvalidData("frame is too small"))
-    };
-    unsafe {
-        let buffer = sample.GetBufferByIndex(0).context("reading a frame")?;
-        let mut len = 0;
-        // GPU frames have the driver's own stride.
-        if let Ok(buffer) = buffer.cast::<IMF2DBuffer2>() {
-            let (mut row0, mut start, mut pitch) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
-            buffer
-                .Lock2DSize(
-                    MF2DBuffer_LockFlags_Read,
-                    &mut row0,
-                    &mut pitch,
-                    &mut start,
-                    &mut len,
-                )
-                .context("locking a frame")?;
-            let picture = convert(start, len, pitch.max(0) as usize);
-            buffer.Unlock2D().context("unlocking a frame")?;
-            picture
-        } else {
-            let mut start = std::ptr::null_mut();
-            buffer
-                .Lock(&mut start, None, Some(&mut len))
-                .context("locking a frame")?;
-            let picture = convert(start, len, layout.stride);
-            buffer.Unlock().context("unlocking a frame")?;
-            picture
-        }
-    }
+/// Copies the visible part of `len` bytes of NV12 out as BGRA.
+///
+/// # Safety
+/// `start` points to that many readable bytes.
+unsafe fn convert(
+    start: *const u8,
+    len: usize,
+    stride: usize,
+    layout: &OutputLayout,
+) -> Result<Vec<u8>, DecodeError> {
+    let data = std::slice::from_raw_parts(start, len);
+    nv12_picture(data, stride, layout).ok_or(DecodeError::InvalidData("frame is too small"))
 }
 
 /// Crops and converts a whole NV12 buffer. `None` if it is too small for `layout`.
@@ -410,6 +469,23 @@ fn nv12_picture(data: &[u8], stride: usize, layout: &OutputLayout) -> Option<Vec
     let y = data.get(layout.y * stride + layout.x..)?;
     let uv = data.get((rows + layout.y / 2) * stride + layout.x..)?;
     nv12_to_bgra(y, stride, uv, stride, layout.width, layout.height)
+}
+
+/// The first `rows` rows of a plane, whose used part is `row` bytes. `None` if it is too small.
+///
+/// The converter goes by whole rows: it leaves out a last one that ends without its padding, so
+/// that gets some, and takes the last ones there are for the last of the picture.
+fn whole_rows(plane: &[u8], stride: usize, row: usize, rows: usize) -> Option<Cow<'_, [u8]>> {
+    let len = stride.checked_mul(rows)?;
+    if let Some(whole) = plane.get(..len) {
+        return Some(Cow::Borrowed(whole));
+    }
+    let padding = stride.checked_sub(row)?;
+    (plane.len() + padding >= len).then(|| {
+        let mut padded = plane.to_vec();
+        padded.resize(len, 0);
+        Cow::Owned(padded)
+    })
 }
 
 /// Converts NV12 (BT.601 limited range, as the Iris host encodes) to opaque BGRA8 with no row
@@ -422,74 +498,28 @@ pub fn nv12_to_bgra(
     width: usize,
     height: usize,
 ) -> Option<Vec<u8>> {
-    // The last row may end without padding.
-    let fits = |plane: &[u8], stride: usize, row: usize, rows: usize| {
-        stride >= row
-            && stride
-                .checked_mul(rows.saturating_sub(1))
-                .and_then(|n| n.checked_add(row))
-                .is_some_and(|need| plane.len() >= need)
+    let y = whole_rows(y, y_stride, width, height)?;
+    let uv = whole_rows(uv, uv_stride, width.next_multiple_of(2), height.div_ceil(2))?;
+    let nv12 = YuvBiPlanarImage {
+        y_plane: &y,
+        y_stride: y_stride.try_into().ok()?,
+        uv_plane: &uv,
+        uv_stride: uv_stride.try_into().ok()?,
+        width: width.try_into().ok()?,
+        height: height.try_into().ok()?,
     };
-    let uv_row = width.div_ceil(2) * 2;
-    if width == 0
-        || height == 0
-        || !fits(y, y_stride, width, height)
-        || !fits(uv, uv_stride, uv_row, height.div_ceil(2))
-    {
-        return None;
-    }
-
-    let mut out = vec![0; width.checked_mul(height)?.checked_mul(4)?];
-    // Even, so that no two bands share a chroma row.
-    let band_rows = height.div_ceil(CONVERT_THREADS).next_multiple_of(2);
-    std::thread::scope(|scope| {
-        let mut bands = out.chunks_mut(band_rows * width * 4).enumerate();
-        let first = bands.next();
-        for (i, band) in bands {
-            let (y, uv) = (
-                &y[i * band_rows * y_stride..],
-                &uv[i * band_rows / 2 * uv_stride..],
-            );
-            scope.spawn(move || convert_band(y, y_stride, uv, uv_stride, width, band));
-        }
-        if let Some((_, band)) = first {
-            convert_band(y, y_stride, uv, uv_stride, width, band);
-        }
-    });
+    let row = width.checked_mul(4)?;
+    let mut out = vec![0; row.checked_mul(height)?];
+    yuv_nv12_to_bgra(
+        &nv12,
+        &mut out,
+        row.try_into().ok()?,
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt601,
+        YuvConversionMode::Balanced,
+    )
+    .ok()?;
     Some(out)
-}
-
-/// Fills `out` with whole rows of BGRA, from planes that start at its first row.
-fn convert_band(
-    y: &[u8],
-    y_stride: usize,
-    uv: &[u8],
-    uv_stride: usize,
-    width: usize,
-    out: &mut [u8],
-) {
-    // What chroma adds to B, G and R, per pixel. Two rows share it, and with it spread out the
-    // pixel loop is plain enough for the compiler to vectorize. The fourth entry is padding,
-    // which makes that faster.
-    let mut offsets = vec![[0i32; 4]; width.next_multiple_of(2)];
-    for (row, line) in out.chunks_exact_mut(width * 4).enumerate() {
-        if row % 2 == 0 {
-            let chroma = &uv[row / 2 * uv_stride..][..offsets.len()];
-            let pairs = offsets.as_chunks_mut::<2>().0;
-            for (pair, &[u, v]) in pairs.iter_mut().zip(chroma.as_chunks::<2>().0) {
-                let (d, e) = (u as i32 - 128, v as i32 - 128);
-                *pair = [[516 * d + 128, -100 * d - 208 * e + 128, 409 * e + 128, 0]; 2];
-            }
-        }
-        let luma = &y[row * y_stride..][..width];
-        let pixels = line.as_chunks_mut::<4>().0;
-        for ((pixel, &luma), [b, g, r, _]) in pixels.iter_mut().zip(luma).zip(&offsets) {
-            let c = 298 * (luma as i32 - 16);
-            let channel = |offset: i32| ((c + offset) >> 8).clamp(0, 255) as u32;
-            let bgra = channel(*b) | channel(*g) << 8 | channel(*r) << 16 | 0xff << 24;
-            *pixel = bgra.to_le_bytes();
-        }
-    }
 }
 
 #[cfg(test)]

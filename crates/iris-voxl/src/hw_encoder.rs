@@ -1,6 +1,13 @@
 //! The operating system's own H.264 encoders, which need no extra toolchain: Media Foundation
 //! on Windows and VideoToolbox on macOS. Both use the GPU when it can encode.
 
+use std::borrow::Cow;
+
+use yuv::{
+    bgra_to_yuv_nv12, BufferStoreMut, YuvBiPlanarImageMut, YuvConversionMode, YuvRange,
+    YuvStandardMatrix,
+};
+
 use crate::encoder_trait::{Frame, FrameFormat};
 
 #[cfg(target_os = "macos")]
@@ -17,54 +24,58 @@ pub fn hardware_available() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// Enough to convert 4K in time for 60 fps.
-const CONVERT_THREADS: usize = 4;
+/// The first `rows` rows of a plane, whose used part is `row` bytes. `None` if it is too small.
+///
+/// The converter goes by whole rows: it leaves out a last one that ends without its padding, so
+/// that gets some, and takes the last ones there are for the last of the picture.
+fn whole_rows(plane: &[u8], stride: usize, row: usize, rows: usize) -> Option<Cow<'_, [u8]>> {
+    let len = stride.checked_mul(rows)?;
+    if let Some(whole) = plane.get(..len) {
+        return Some(Cow::Borrowed(whole));
+    }
+    let padding = stride.checked_sub(row)?;
+    (plane.len() + padding >= len).then(|| {
+        let mut padded = plane.to_vec();
+        padded.resize(len, 0);
+        Cow::Owned(padded)
+    })
+}
 
 /// Converts BGRA to NV12 (BT.601 limited range, which Iris clients expect). `width` and `height`
 /// are even, and `out` holds exactly `width * height * 3 / 2` bytes: Y, then interleaved UV.
-pub fn bgra_to_nv12(bgra: &[u8], stride: usize, width: usize, height: usize, out: &mut [u8]) {
-    assert_eq!(out.len(), width * height * 3 / 2);
-    let (y, uv) = out.split_at_mut(width * height);
-    // Even, so that no two bands share a chroma row.
-    let rows = height.div_ceil(CONVERT_THREADS).next_multiple_of(2);
-    std::thread::scope(|scope| {
-        let bands = bgra
-            .chunks(rows * stride)
-            .zip(y.chunks_mut(rows * width))
-            .zip(uv.chunks_mut(rows / 2 * width));
-        for ((bgra, y), uv) in bands {
-            scope.spawn(move || convert_band(bgra, stride, width, y, uv));
-        }
-    });
-}
-
-fn convert_band(bgra: &[u8], stride: usize, width: usize, y: &mut [u8], uv: &mut [u8]) {
-    let pairs = y
-        .chunks_exact_mut(width * 2)
-        .zip(uv.chunks_exact_mut(width));
-    for (row, (y, uv)) in pairs.enumerate() {
-        let top = &bgra[row * 2 * stride..][..width * 4];
-        let bottom = &bgra[(row * 2 + 1) * stride..][..width * 4];
-        let (y_top, y_bottom) = y.split_at_mut(width);
-        for (line, y) in [(top, y_top), (bottom, y_bottom)] {
-            for (p, y) in line.chunks_exact(4).zip(y) {
-                let [b, g, r] = [p[0] as i32, p[1] as i32, p[2] as i32];
-                *y = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
-            }
-        }
-        let squares = top.chunks_exact(8).zip(bottom.chunks_exact(8));
-        for ((t, l), uv) in squares.zip(uv.chunks_exact_mut(2)) {
-            let sum = |i: usize| t[i] as i32 + t[i + 4] as i32 + l[i] as i32 + l[i + 4] as i32;
-            let (b, g, r) = (sum(0), sum(1), sum(2));
-            uv[0] = (((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128) as u8;
-            uv[1] = (((112 * r - 94 * g - 18 * b + 512) >> 10) + 128) as u8;
-        }
-    }
+pub fn bgra_to_nv12(
+    bgra: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    out: &mut [u8],
+) -> Result<(), String> {
+    let bgra = whole_rows(bgra, stride, width * 4, height).ok_or("the picture is too small")?;
+    let (y, uv) = out
+        .split_at_mut_checked(width * height)
+        .ok_or("no room for the converted picture")?;
+    let mut nv12 = YuvBiPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y),
+        y_stride: width as u32,
+        uv_plane: BufferStoreMut::Borrowed(uv),
+        uv_stride: width as u32,
+        width: width as u32,
+        height: height as u32,
+    };
+    bgra_to_yuv_nv12(
+        &mut nv12,
+        &bgra,
+        stride as u32,
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt601,
+        YuvConversionMode::Balanced,
+    )
+    .map_err(|e| format!("converting a frame: {e}"))
 }
 
 /// Fills `out`, laid out as for [`bgra_to_nv12`], from a validated frame of any format.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-fn frame_to_nv12(frame: &Frame, width: usize, height: usize, out: &mut [u8]) {
+fn frame_to_nv12(frame: &Frame, width: usize, height: usize, out: &mut [u8]) -> Result<(), String> {
     if frame.format == FrameFormat::Bgra {
         let p = &frame.planes[0];
         return bgra_to_nv12(p.data, p.stride, width, height, out);
@@ -78,7 +89,8 @@ fn frame_to_nv12(frame: &Frame, width: usize, height: usize, out: &mut [u8]) {
     };
     copy(0, y);
     if frame.format == FrameFormat::Nv12 {
-        return copy(1, uv);
+        copy(1, uv);
+        return Ok(());
     }
     let [_, u, v] = frame.planes else {
         unreachable!("validated I420 has three planes")
@@ -91,6 +103,7 @@ fn frame_to_nv12(frame: &Frame, width: usize, height: usize, out: &mut [u8]) {
             uv.copy_from_slice(&[u, v]);
         }
     }
+    Ok(())
 }
 
 const NAL_SLICE: u8 = 1;
@@ -127,18 +140,19 @@ fn avcc_to_annex_b(mut avcc: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 mod win {
+    use std::cmp::Reverse;
     use std::collections::VecDeque;
     use std::mem::ManuallyDrop;
     use std::time::{Duration, Instant};
 
-    use windows::core::{Interface, GUID, PWSTR};
+    use windows::core::{IUnknown_Vtbl, Interface, GUID, PWSTR};
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         D3D11_SDK_VERSION,
     };
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{
         CoDecrementMTAUsage, CoIncrementMTAUsage, CoTaskMemFree, CO_MTA_USAGE_COOKIE,
@@ -151,6 +165,10 @@ mod win {
     /// A hardware encoder that takes longer than this for a frame is given up on. The first
     /// frame, which sets up the GPU, can take a few hundred milliseconds.
     const TIMEOUT: Duration = Duration::from_secs(1);
+    /// 0 is the fastest and 100 the best looking.
+    const SPEED: u32 = 0;
+    /// Input buffers to keep. Encoders may hold on to some after they return a packet.
+    const INPUT_BUFFERS: usize = 3;
 
     /// Names the step that failed.
     trait Context<T> {
@@ -239,6 +257,9 @@ mod win {
             // Outlives the list.
             let _session = MfSession::start()?;
             let mut all = encoders(MFT_ENUM_FLAG_HARDWARE);
+            // Integrated GPUs encode at half the speed of discrete ones, which have more memory
+            // of their own. Which GPU the display is on doesn't matter: frames come from the CPU.
+            all.sort_by_cached_key(|e| Reverse(unsafe { gpu(e) }.map_or(0, |(_, memory)| memory)));
             all.extend(encoders(MFT_ENUM_FLAG_SYNCMFT));
             let mut why = "no H.264 encoder is left to try".to_string();
             for (index, activate) in all.iter().enumerate().skip(skip) {
@@ -314,6 +335,7 @@ mod win {
         next_time: i64,
         /// `timestamp_us` of the frames with no packet yet.
         pending: VecDeque<u64>,
+        inputs: Vec<IMFMediaBuffer>,
         // Last, so that it outlives the transform.
         _session: MfSession,
     }
@@ -350,8 +372,9 @@ mod win {
         }
     }
 
-    /// Gives a hardware encoder a device on its vendor's GPU. AMD's doesn't start without one.
-    unsafe fn attach_gpu(activate: &IMFActivate, transform: &IMFTransform) -> Result<(), String> {
+    /// The GPU of a hardware encoder and how much memory it has. If there are several from the
+    /// encoder's vendor, that is the one with the most.
+    unsafe fn gpu(activate: &IMFActivate) -> Result<(IDXGIAdapter1, usize), String> {
         // Such as VEN_1002.
         let vendor = text(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
             .and_then(|v| u32::from_str_radix(v.trim_start_matches("VEN_"), 16).ok())
@@ -359,8 +382,17 @@ mod win {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
         let adapter = (0..)
             .map_while(|i| factory.EnumAdapters1(i).ok())
-            .find(|a| a.GetDesc1().is_ok_and(|d| d.VendorId == vendor))
-            .ok_or("its GPU is not there")?;
+            .filter_map(|a| {
+                let desc = a.GetDesc1().ok().filter(|d| d.VendorId == vendor)?;
+                Some((a, desc.DedicatedVideoMemory))
+            })
+            .max_by_key(|(_, memory)| *memory);
+        adapter.ok_or("its GPU is not there".into())
+    }
+
+    /// Gives a hardware encoder a device on its GPU. AMD's doesn't start without one.
+    unsafe fn attach_gpu(activate: &IMFActivate, transform: &IMFTransform) -> Result<(), String> {
+        let (adapter, _) = gpu(activate)?;
         let mut device: Option<ID3D11Device> = None;
         D3D11CreateDevice(
             &adapter,
@@ -411,6 +443,14 @@ mod win {
         cfg.max_kbps.saturating_mul(1000)
     }
 
+    /// Whether nothing else, such as an encoder still reading it, holds `buffer`.
+    fn is_free(buffer: &IMFMediaBuffer) -> bool {
+        let raw = buffer.clone().into_raw();
+        // SAFETY: every COM object starts with a pointer to IUnknown's functions, and this gives
+        // back the reference that `clone` took.
+        unsafe { ((**raw.cast::<*const IUnknown_Vtbl>()).Release)(raw) == 1 }
+    }
+
     impl Transform {
         fn open(activate: &IMFActivate, cfg: &EncoderConfig) -> Result<Self, String> {
             let name = text(activate, &MFT_FRIENDLY_NAME_Attribute)
@@ -444,6 +484,7 @@ mod win {
                     keyframe: false,
                     next_time: 0,
                     pending: VecDeque::new(),
+                    inputs: Vec::new(),
                     _session: session,
                 };
                 if encoder.events.is_some() {
@@ -510,6 +551,10 @@ mod win {
                 "B-frame control",
                 set(&self.codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32),
             );
+            try_set(
+                "speed control",
+                set(&self.codec, &CODECAPI_AVEncCommonQualityVsSpeed, SPEED),
+            );
             // Clients ask for the keyframes they need; others only cost a burst of data.
             try_set(
                 "keyframe interval",
@@ -522,8 +567,9 @@ mod win {
             let rate = bits_per_second(cfg);
             // Not every encoder has these.
             let _ = set(&self.codec, &CODECAPI_AVEncCommonMaxBitRate, rate);
-            // An eighth of a second, which bounds how long a keyframe takes to send.
-            let _ = set(&self.codec, &CODECAPI_AVEncCommonBufferSize, rate / 8);
+            // A quarter of a second: bounds how long a keyframe takes to send, with enough left
+            // for a whole screen that scrolls.
+            let _ = set(&self.codec, &CODECAPI_AVEncCommonBufferSize, rate / 4);
             set(&self.codec, &CODECAPI_AVEncCommonMeanBitRate, rate)
         }
 
@@ -536,7 +582,7 @@ mod win {
                 set(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1u32)
                     .map_err(|e| format!("forcing a keyframe: {e}"))?;
             }
-            let sample = self.input_sample(frame, cfg).context("filling the input")?;
+            let sample = self.input_sample(frame, cfg)?;
             self.wait(METransformNeedInput)?;
             unsafe { self.transform.ProcessInput(0, &sample, 0) }.context("ProcessInput")?;
             self.pending.push_back(frame.timestamp_us);
@@ -564,23 +610,39 @@ mod win {
             &mut self,
             frame: &Frame,
             cfg: &EncoderConfig,
-        ) -> windows::core::Result<IMFSample> {
+        ) -> Result<IMFSample, String> {
             let (w, h) = (cfg.width as usize, cfg.height as usize);
             let len = w * h * 3 / 2;
             // 100 ns units.
             let duration = 10_000_000 / cfg.fps as i64;
             unsafe {
-                let buffer = MFCreateMemoryBuffer(len as u32)?;
+                let buffer = match self.inputs.iter().find(|b| is_free(b)) {
+                    Some(buffer) => buffer.clone(),
+                    None => {
+                        let new = MFCreateMemoryBuffer(len as u32).context("allocating input")?;
+                        if self.inputs.len() < INPUT_BUFFERS {
+                            self.inputs.push(new.clone());
+                        }
+                        new
+                    }
+                };
                 let mut start = std::ptr::null_mut();
-                buffer.Lock(&mut start, None, None)?;
-                // SAFETY: the buffer was created with `len` bytes and is locked.
-                frame_to_nv12(frame, w, h, std::slice::from_raw_parts_mut(start, len));
-                buffer.Unlock()?;
-                buffer.SetCurrentLength(len as u32)?;
-                let sample = MFCreateSample()?;
-                sample.AddBuffer(&buffer)?;
-                sample.SetSampleTime(self.next_time)?;
-                sample.SetSampleDuration(duration)?;
+                buffer
+                    .Lock(&mut start, None, None)
+                    .context("locking input")?;
+                // SAFETY: a `Transform` has one size, so the buffer was created with `len` bytes,
+                // and it is locked.
+                let to = std::slice::from_raw_parts_mut(start, len);
+                let converted = frame_to_nv12(frame, w, h, to);
+                buffer.Unlock().context("unlocking input")?;
+                converted?;
+                let sample = MFCreateSample().context("MFCreateSample")?;
+                buffer
+                    .SetCurrentLength(len as u32)
+                    .and_then(|()| sample.AddBuffer(&buffer))
+                    .and_then(|()| sample.SetSampleTime(self.next_time))
+                    .and_then(|()| sample.SetSampleDuration(duration))
+                    .context("preparing input")?;
                 self.next_time += duration;
                 Ok(sample)
             }
@@ -925,7 +987,7 @@ mod mac {
             frame.validate(&self.cfg)?;
             let (w, h) = (self.cfg.width as usize, self.cfg.height as usize);
             self.nv12.resize(w * h * 3 / 2, 0);
-            frame_to_nv12(frame, w, h, &mut self.nv12);
+            frame_to_nv12(frame, w, h, &mut self.nv12)?;
             let picture = pixel_buffer(&self.nv12, w, h)?;
 
             let options = self.keyframe.then(|| {
@@ -1015,7 +1077,7 @@ mod tests {
         ] {
             let [b, g, r] = bgr;
             let mut out = [0; 6];
-            bgra_to_nv12(&[b, g, r, 7].repeat(4), 8, 2, 2, &mut out);
+            bgra_to_nv12(&[b, g, r, 7].repeat(4), 8, 2, 2, &mut out).unwrap();
             let [y, u, v] = yuv;
             for (got, want) in out.iter().zip([y, y, y, y, u, v]) {
                 assert!(got.abs_diff(want) <= 1, "{bgr:?}: {out:?}, want {yuv:?}");
@@ -1034,12 +1096,13 @@ mod tests {
         // As a capture without padding after its last row.
         bgra.truncate(stride * (height - 1) + width * 4);
         let mut out = vec![0; width * height * 3 / 2];
-        bgra_to_nv12(&bgra, stride, width, height, &mut out);
+        bgra_to_nv12(&bgra, stride, width, height, &mut out).unwrap();
         let (y, uv) = out.split_at(width * height);
         for (row, line) in y.chunks_exact(width).enumerate() {
             let grey = (row / 2 * 20) as i32;
             let want = (((220 * grey + 128) >> 8) + 16) as u8;
-            assert_eq!(line, vec![want; width], "row {row}");
+            let close = line.iter().all(|y| y.abs_diff(want) <= 1);
+            assert!(close, "row {row}: {line:?}, want {want}");
         }
         assert!(uv.iter().all(|&c| c == 128), "{uv:?}");
     }
@@ -1148,5 +1211,94 @@ mod tests {
             }
         }
         true
+    }
+
+    /// Prints what each step takes for text that scrolls over the whole picture, and checks the
+    /// encoder that would be used.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "measures this machine: run alone, with --release and --nocapture"]
+    fn keeps_up_with_60_fps() {
+        use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
+        use std::time::{Duration, Instant};
+
+        const FRAMES: usize = 60;
+        for (w, h, encode_limit, decode_limit) in [
+            (1920, 1080, 6.0, 5.0),
+            (2560, 1440, 8.0, 7.0),
+            (3840, 2160, 12.0, 10.0),
+        ] {
+            let cfg = EncoderConfig {
+                width: w,
+                height: h,
+                fps: 60,
+                max_kbps: 35_000,
+                min_kbps: 500,
+            };
+            let (width, height) = (w as usize, h as usize);
+            // Glyph-like blocks, in a page taller than the screen.
+            let extra = FRAMES * 8;
+            let mut page = vec![245u8; width * 4 * (height + extra)];
+            for (row, line) in page.chunks_exact_mut(width * 4).enumerate() {
+                for (x, pixel) in line.chunks_exact_mut(4).enumerate() {
+                    let glyph = (x / 2 * 7919) ^ (row / 2 * 104_729) ^ (row / 16 * 31);
+                    if row % 16 < 11 && glyph % 5 < 2 {
+                        pixel.copy_from_slice(&[40, 40, (row / 16 % 200) as u8, 255]);
+                    }
+                }
+            }
+            let mut nv12 = vec![0; width * height * 3 / 2];
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0 / FRAMES as f64;
+            let shown = |i: usize| &page[i * 8 * width * 4..][..width * height * 4];
+            let began = Instant::now();
+            for i in 0..FRAMES {
+                bgra_to_nv12(shown(i), width * 4, width, height, &mut nv12).unwrap();
+            }
+            println!("{w}x{h}: converting takes {:.2} ms", ms(began.elapsed()));
+
+            for skip in 0.. {
+                let Ok(mut encoder) = MediaFoundationEncoder::open(&cfg, skip) else {
+                    break;
+                };
+                let mut decoder = iris_decode::video::create_default_decoder();
+                let (mut encoding, mut decoding, mut bytes) = (Duration::ZERO, Duration::ZERO, 0);
+                // The first frame sets up the GPU.
+                for i in 0..=FRAMES {
+                    let planes = [Plane {
+                        data: shown(i.saturating_sub(1)),
+                        stride: width * 4,
+                    }];
+                    let frame = Frame {
+                        format: FrameFormat::Bgra,
+                        planes: &planes,
+                        timestamp_us: i as u64,
+                    };
+                    let began = Instant::now();
+                    let packet = encoder.encode(&frame).unwrap().expect("a packet");
+                    let encoded = began.elapsed();
+                    let began = Instant::now();
+                    decoder
+                        .decode(&packet.data, i as u64, 0, packet.is_keyframe)
+                        .unwrap()
+                        .expect("a picture");
+                    if i > 0 {
+                        encoding += encoded;
+                        decoding += began.elapsed();
+                        bytes += packet.data.len();
+                    }
+                }
+                let (encoding, decoding) = (ms(encoding), ms(decoding));
+                println!(
+                    "{w}x{h}: {} takes {encoding:.2} ms with converting, {} {decoding:.2} ms, {} KB a frame",
+                    encoder.name(),
+                    decoder.backend_name(),
+                    bytes / FRAMES / 1000,
+                );
+                if skip == 0 {
+                    assert!(encoding < encode_limit, "encoding takes {encoding:.2} ms");
+                    assert!(decoding < decode_limit, "decoding takes {decoding:.2} ms");
+                }
+            }
+        }
     }
 }

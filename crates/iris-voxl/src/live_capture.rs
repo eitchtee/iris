@@ -1,10 +1,74 @@
 //! Captures one display at a time as BGRA frames, and moves between displays without its user
 //! having to start over.
 
+use std::ops::Deref;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use parking_lot::Mutex;
+
 /// How long [`ScreenCapturer::next_frame`] waits for the picture to change.
-const WAIT: Duration = Duration::from_millis(50);
+const WAIT: Duration = Duration::from_millis(16);
+
+/// The pixels of a picture. Their memory goes back to the capturer after the last clone, because
+/// allocating megabytes for every frame takes longer than copying them.
+#[derive(Debug, Clone)]
+pub struct Pixels(Bytes);
+
+impl Deref for Pixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Pixels> for Bytes {
+    fn from(pixels: Pixels) -> Self {
+        pixels.0
+    }
+}
+
+/// Buffers that no picture uses now.
+#[derive(Default, Clone)]
+struct Pool(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl Pool {
+    /// As many as a stream has in use at once.
+    const KEEP: usize = 4;
+
+    /// Pixels that `fill` writes. It gets `len` bytes left over from any earlier picture.
+    fn pixels(&self, len: usize, fill: impl FnOnce(&mut [u8])) -> Pixels {
+        let mut bytes = self.0.lock().pop().unwrap_or_default();
+        bytes.resize(len, 0);
+        fill(&mut bytes);
+        Pixels(Bytes::from_owner(Pooled {
+            bytes,
+            pool: self.clone(),
+        }))
+    }
+}
+
+struct Pooled {
+    bytes: Vec<u8>,
+    pool: Pool,
+}
+
+impl AsRef<[u8]> for Pooled {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let mut pool = self.pool.0.lock();
+        if pool.len() < Pool::KEEP {
+            pool.push(std::mem::take(&mut self.bytes));
+        }
+    }
+}
 
 /// A picture of a display. Both sides are even.
 #[derive(Debug, Clone)]
@@ -14,7 +78,7 @@ pub struct CapturedFrame {
     /// Bytes from one row to the next.
     pub stride: usize,
     /// The alpha bytes have no meaning.
-    pub bgra: Vec<u8>,
+    pub bgra: Pixels,
     /// Since the capturer was created.
     pub timestamp_us: u64,
 }
@@ -23,7 +87,7 @@ struct Picture {
     width: usize,
     height: usize,
     stride: usize,
-    bgra: Vec<u8>,
+    bgra: Pixels,
 }
 
 /// Must stay on the thread that created it.
@@ -78,18 +142,59 @@ fn fit(width: usize, height: usize) -> (usize, usize) {
     ((w * scale) as usize & !1, (h * scale) as usize & !1)
 }
 
+/// Copies BGRA rows of `pitch` bytes to `out`, without padding and turned clockwise by `turns`
+/// quarters. `out` holds rows of `width` pixels, which are columns of `from` after an odd turn.
+#[cfg(any(target_os = "windows", test))]
+fn copy_turned(from: &[u8], pitch: usize, turns: usize, width: usize, out: &mut [u8]) {
+    let row = width * 4;
+    if turns == 0 && pitch == row {
+        return out.copy_from_slice(&from[..out.len()]);
+    }
+    if turns == 0 {
+        for (to, from) in out.chunks_exact_mut(row).zip(from.chunks(pitch)) {
+            to.copy_from_slice(&from[..row]);
+        }
+        return;
+    }
+    // Where the first pixel comes from, and how far from there the next one in its row and the
+    // one below it are.
+    let height = out.len() / row;
+    let (first, right, down) = match turns {
+        1 => ((width - 1) * pitch, -(pitch as isize), 4),
+        2 => (
+            (height - 1) * pitch + (width - 1) * 4,
+            -4,
+            -(pitch as isize),
+        ),
+        _ => ((height - 1) * 4, pitch as isize, -4),
+    };
+    // Squares that fit in the cache, because whole rows of one side are columns of the other.
+    const SQUARE: usize = 32;
+    for (band, rows) in out.chunks_mut(SQUARE * row).enumerate() {
+        for left in (0..row).step_by(SQUARE * 4) {
+            for (y, line) in rows.chunks_exact_mut(row).enumerate() {
+                let y = (band * SQUARE + y) as isize;
+                let mut at = first as isize + y * down + (left / 4) as isize * right;
+                let end = row.min(left + SQUARE * 4);
+                for pixel in line[left..end].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&from[at as usize..][..4]);
+                    at += right;
+                }
+            }
+        }
+    }
+}
+
 /// Desktop Duplication, and GDI where that isn't available: over Remote Desktop, while another
-/// program has the display, and for rotated displays and those too big for H.264.
+/// program has the display, and for displays too big for H.264.
 #[cfg(target_os = "windows")]
 mod platform {
     use std::time::{Duration, Instant};
 
     use iris_proto::protocol::DisplayInfo;
+    use windows::Win32::Foundation::E_UNEXPECTED;
     use windows::Win32::Graphics::Direct3D11::{
-        ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+        ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -97,28 +202,32 @@ mod platform {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC,
         SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+        BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
     };
 
-    use super::{fit, Picture, WAIT};
+    use super::{copy_turned, fit, Picture, Pixels, Pool, WAIT};
     use crate::displays::{list_displays, PhysicalPixels};
     use crate::win::capture::{open_dup, Dup};
     use crate::win::{cast, follow_input_desktop, from_wide, outputs};
     use crate::win_desktop::{self, is_running_as_system};
 
     /// GDI doesn't say when the picture changes, so it is compared at this interval.
-    const GDI_INTERVAL: Duration = Duration::from_millis(33);
+    const GDI_INTERVAL: Duration = Duration::from_millis(16);
     /// How often Desktop Duplication is tried again while GDI stands in for it.
     const RETRY: Duration = Duration::from_secs(3);
 
     pub struct Source {
         display: DisplayInfo,
         dup: Option<Dup>,
+        /// How many quarters clockwise the display is turned from what `dup` sees.
+        turns: usize,
         /// `dup` has just been opened.
         first: bool,
         retry_at: Instant,
-        /// What GDI last saw.
-        last: Vec<u8>,
+        /// What GDI last saw, and when.
+        last: Option<Pixels>,
+        looked: Instant,
+        pool: Pool,
     }
 
     impl Source {
@@ -130,9 +239,12 @@ mod platform {
             let mut source = Self {
                 display,
                 dup: None,
+                turns: 0,
                 first: true,
                 retry_at: Instant::now(),
-                last: Vec::new(),
+                last: None,
+                looked: Instant::now(),
+                pool: Pool::default(),
             };
             if let Err(e) = source.duplicate() {
                 log::info!("capturing {display_id} with GDI: {e}");
@@ -147,16 +259,17 @@ mod platform {
                 .into_iter()
                 .find(|o| from_wide(&o.desc.DeviceName) == self.display.id)
                 .ok_or("DXGI doesn't have it")?;
-            let rotation = output.desc.Rotation;
-            if rotation != DXGI_MODE_ROTATION_IDENTITY && rotation != DXGI_MODE_ROTATION_UNSPECIFIED
-            {
-                return Err("it is rotated".into());
-            }
             let size = (self.display.width as usize, self.display.height as usize);
             if fit(size.0, size.1) != size {
                 return Err("it has to be scaled down".into());
             }
-            self.dup = Some(open_dup(&output)?);
+            let mut dup = open_dup(&output)?;
+            // Counts from 1, and 0 means unspecified.
+            self.turns = output.desc.Rotation.0.saturating_sub(1) as usize;
+            if self.turns % 2 == 1 {
+                unturn(&mut dup).map_err(|e| format!("a staging texture: {e}"))?;
+            }
+            self.dup = Some(dup);
             self.first = true;
             log::info!("capturing {} with Desktop Duplication", self.display.id);
             Ok(())
@@ -167,7 +280,7 @@ mod platform {
             if is_running_as_system() && win_desktop::follow_input_desktop() == Ok(true) {
                 log::info!("the input desktop changed");
                 self.dup = None;
-                self.last.clear();
+                self.last = None;
                 self.retry_at = Instant::now();
             }
             if self.dup.is_none() && Instant::now() >= self.retry_at {
@@ -180,19 +293,19 @@ mod platform {
             };
             // Duplication only has what is drawn after it starts, and black until then.
             if std::mem::take(&mut self.first) {
-                let whole = screenshot(&self.display)
-                    .filter(|p| (p.width, p.height) == (dup.width as usize, dup.height as usize));
+                let whole = screenshot(&self.display, &self.pool)
+                    .filter(|p| (p.width, p.height) == size(dup, self.turns));
                 if whole.is_some() {
                     return Ok(whole);
                 }
             }
-            match duplicated(dup) {
+            match duplicated(dup, self.turns, &self.pool) {
                 Ok(picture) => Ok(picture),
                 // A desktop switch, a UAC prompt or a new display mode.
                 Err(e) => {
                     log::info!("Desktop Duplication was interrupted: {e}");
                     self.dup = None;
-                    self.last.clear();
+                    self.last = None;
                     self.retry_at = Instant::now();
                     Ok(None)
                 }
@@ -200,10 +313,11 @@ mod platform {
         }
 
         fn next_gdi(&mut self) -> Result<Option<Picture>, String> {
-            std::thread::sleep(GDI_INTERVAL);
-            match screenshot(&self.display) {
-                Some(picture) if picture.bgra != self.last => {
-                    self.last.clone_from(&picture.bgra);
+            std::thread::sleep(GDI_INTERVAL.saturating_sub(self.looked.elapsed()));
+            self.looked = Instant::now();
+            match screenshot(&self.display, &self.pool) {
+                Some(picture) if self.last.as_deref() != Some(&*picture.bgra) => {
+                    self.last = Some(picture.bgra.clone());
                     Ok(Some(picture))
                 }
                 Some(_) => Ok(None),
@@ -216,7 +330,33 @@ mod platform {
         }
     }
 
-    fn duplicated(d: &Dup) -> Result<Option<Picture>, String> {
+    /// Makes room for the images of a display on its side. They come unturned, while `open_dup`
+    /// goes by the size of the desktop.
+    fn unturn(d: &mut Dup) -> windows::core::Result<()> {
+        std::mem::swap(&mut d.width, &mut d.height);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        let mut staging = None;
+        unsafe {
+            d.staging.GetDesc(&mut desc);
+            (desc.Width, desc.Height) = (d.width, d.height);
+            let device = d.ctx.GetDevice()?;
+            device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        }
+        d.staging = staging.ok_or(E_UNEXPECTED)?;
+        Ok(())
+    }
+
+    /// Width and height as the display shows them.
+    fn size(d: &Dup, turns: usize) -> (usize, usize) {
+        let (width, height) = (d.width as usize, d.height as usize);
+        if turns % 2 == 0 {
+            (width, height)
+        } else {
+            (height, width)
+        }
+    }
+
+    fn duplicated(d: &Dup, turns: usize, pool: &Pool) -> Result<Option<Picture>, String> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut image: Option<IDXGIResource> = None;
         unsafe {
@@ -230,7 +370,7 @@ mod platform {
             }
             let picture = match &image {
                 // Without a present time, there is no new image: only the pointer moved.
-                Some(image) if info.LastPresentTime != 0 => copy(d, image).map(Some),
+                Some(image) if info.LastPresentTime != 0 => copy(d, turns, pool, image).map(Some),
                 _ => Ok(None),
             };
             drop(image);
@@ -239,33 +379,38 @@ mod platform {
         }
     }
 
-    unsafe fn copy(d: &Dup, image: &IDXGIResource) -> Result<Picture, String> {
+    unsafe fn copy(
+        d: &Dup,
+        turns: usize,
+        pool: &Pool,
+        image: &IDXGIResource,
+    ) -> Result<Picture, String> {
         let texture: ID3D11Texture2D = cast(image)?;
         d.ctx.CopyResource(&d.staging, &texture);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         d.ctx
             .Map(&d.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
             .map_err(|e| format!("Map: {e}"))?;
-        let (width, height) = (d.width as usize, d.height as usize);
-        let (row, pitch) = (width * 4, map.RowPitch as usize);
-        // SAFETY: while mapped, there are `height` rows of `pitch` bytes, the last of which may
-        // end without its padding.
-        let mapped = std::slice::from_raw_parts(map.pData as *const u8, pitch * (height - 1) + row);
-        let mut bgra = Vec::with_capacity(row * height);
-        for line in mapped.chunks(pitch) {
-            bgra.extend_from_slice(&line[..row]);
-        }
+        let (row, rows) = (d.width as usize * 4, d.height as usize);
+        let pitch = map.RowPitch as usize;
+        // SAFETY: while mapped, there are `rows` rows of `pitch` bytes, the last of which may end
+        // without its padding.
+        let mapped = std::slice::from_raw_parts(map.pData as *const u8, pitch * (rows - 1) + row);
+        let (width, height) = size(d, turns);
+        let bgra = pool.pixels(row * rows, |out| {
+            copy_turned(mapped, pitch, turns, width, out)
+        });
         d.ctx.Unmap(&d.staging, 0);
         Ok(Picture {
             width,
             height,
-            stride: row,
+            stride: width * 4,
             bgra,
         })
     }
 
     /// `None` when this process may not see the current desktop.
-    fn screenshot(display: &DisplayInfo) -> Option<Picture> {
+    fn screenshot(display: &DisplayInfo, pool: &Pool) -> Option<Picture> {
         let _dpi = PhysicalPixels::enter();
         let (from_w, from_h) = (display.width as usize, display.height as usize);
         let (width, height) = fit(from_w, from_h);
@@ -289,7 +434,9 @@ mod platform {
             let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0);
             let picture = bitmap.ok().and_then(|bitmap| {
                 let old = SelectObject(memory, bitmap.into());
-                SetStretchBltMode(memory, HALFTONE);
+                // Looks best but is slow, even when there is nothing to scale.
+                let scaled = (width, height) != (from_w, from_h);
+                SetStretchBltMode(memory, if scaled { HALFTONE } else { COLORONCOLOR });
                 let _ = SetBrushOrgEx(memory, 0, 0, None);
                 let copied = StretchBlt(
                     memory,
@@ -307,9 +454,11 @@ mod platform {
                 .as_bool();
                 let _ = GdiFlush();
                 let len = width * height * 4;
-                // SAFETY: the bitmap has this size and is deleted only below.
-                let bgra =
-                    copied.then(|| std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec());
+                let bgra = copied.then(|| {
+                    // SAFETY: the bitmap has this size and is deleted only below.
+                    let shot = std::slice::from_raw_parts(bits.cast::<u8>(), len);
+                    pool.pixels(len, |out| out.copy_from_slice(shot))
+                });
                 SelectObject(memory, old);
                 let _ = DeleteObject(bitmap.into());
                 bgra
@@ -332,21 +481,31 @@ mod platform {
         #[test]
         #[ignore = "needs a desktop that is not locked, on which something moves"]
         fn duplication_and_gdi_see_the_same() {
-            let id = &list_displays().unwrap()[0].id;
-            let mut source = Source::open(id).unwrap();
-            assert!(source.dup.is_some());
-            for what in ["the first picture", "a duplicated one"] {
-                let picture = (0..40).find_map(|_| source.next().unwrap()).expect(what);
-                let gdi = screenshot(&source.display).unwrap();
-                assert_eq!((gdi.width, gdi.height), (picture.width, picture.height));
-                let near = |(a, b): (&u8, &u8)| a.abs_diff(*b) < 8;
-                let same = gdi.bgra.chunks(4).zip(picture.bgra.chunks(4));
-                let same = same.filter(|(a, b)| a[..3].iter().zip(&b[..3]).all(near));
-                let same = same.count() as f64 / (gdi.width * gdi.height) as f64;
-                // Something may have moved in between.
-                assert!(same > 0.8, "{what}: only {same} of the pixels match");
+            for display in list_displays().unwrap() {
+                let id = &display.id;
+                let mut source = Source::open(id).unwrap();
+                assert!(source.dup.is_some(), "{id}");
+                for what in ["the first picture", "a duplicated one"] {
+                    let picture = (0..200).find_map(|_| source.next().unwrap());
+                    let Some(picture) = picture else {
+                        println!("{id}: nothing moved, so there was no {what}");
+                        continue;
+                    };
+                    let gdi = screenshot(&source.display, &source.pool).unwrap();
+                    assert_eq!((gdi.width, gdi.height), (picture.width, picture.height));
+                    let near = |(a, b): (&u8, &u8)| a.abs_diff(*b) < 8;
+                    let same = gdi.bgra.chunks(4).zip(picture.bgra.chunks(4));
+                    let same = same.filter(|(a, b)| a[..3].iter().zip(&b[..3]).all(near));
+                    let same = same.count() as f64 / (gdi.width * gdi.height) as f64;
+                    println!(
+                        "{id}, turned by {}: {what} is {same} the same",
+                        source.turns
+                    );
+                    // Something may have moved in between.
+                    assert!(same > 0.8, "{id}, {what}: only {same} of the pixels match");
+                }
+                assert!(source.dup.is_some(), "{id}");
             }
-            assert!(source.dup.is_some());
         }
     }
 }
@@ -362,7 +521,7 @@ mod platform {
     use objc2_screen_capture_kit::{SCCaptureResolutionType, SCStreamFrameInfoStatus};
     use parking_lot::{Condvar, Mutex};
 
-    use super::{fit, Picture, WAIT};
+    use super::{fit, Picture, Pool, WAIT};
     use crate::mac::capture::dict_i64;
     use crate::mac::ffi::*;
     use crate::mac::native_scale;
@@ -389,6 +548,7 @@ mod platform {
             );
             let latest = Latest::default();
             let slot = latest.clone();
+            let pool = Pool::default();
             let stream = stream::start(
                 id,
                 "live",
@@ -412,7 +572,7 @@ mod platform {
                     if kind != OutputType::Screen {
                         return;
                     }
-                    if let Some(picture) = unsafe { read(sample) } {
+                    if let Some(picture) = unsafe { read(sample, &pool) } {
                         *slot.0.lock() = Some(picture);
                         slot.1.notify_one();
                     }
@@ -437,7 +597,7 @@ mod platform {
     }
 
     /// Copies the picture out of a sample, if it has a new one.
-    unsafe fn read(sample: CMSampleBufferRef) -> Option<Picture> {
+    unsafe fn read(sample: CMSampleBufferRef, pool: &Pool) -> Option<Picture> {
         if !CMSampleBufferIsValid(sample) {
             return None;
         }
@@ -462,9 +622,12 @@ mod platform {
         );
         let stride = CVPixelBufferGetBytesPerRow(buffer);
         let base = CVPixelBufferGetBaseAddress(buffer);
-        // SAFETY: while locked, there are `height` rows of `stride` bytes.
-        let bgra = (!base.is_null())
-            .then(|| std::slice::from_raw_parts(base.cast::<u8>(), stride * height).to_vec());
+        let len = stride * height;
+        let bgra = (!base.is_null()).then(|| {
+            // SAFETY: while locked, there are `height` rows of `stride` bytes.
+            let shot = std::slice::from_raw_parts(base.cast::<u8>(), len);
+            pool.pixels(len, |out| out.copy_from_slice(shot))
+        });
         CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
         Some(Picture {
             width,
@@ -504,6 +667,51 @@ mod tests {
         assert_eq!(fit(7680, 4320), (4096, 2304));
         let (w, h) = fit(4096, 4096);
         assert!(w == h && w * h <= 4096 * 2304 && w > 3000, "{w}x{h}");
+    }
+
+    #[test]
+    fn copies_drop_padding_and_turn_the_picture() {
+        // Two rows of three pixels, and padding that must not show.
+        let from: Vec<u8> = [1, 2, 3, 99, 4, 5, 6]
+            .iter()
+            .flat_map(|&p| [p; 4])
+            .collect();
+        for (turns, width, want) in [
+            (0, 3, [1, 2, 3, 4, 5, 6]),
+            (1, 2, [4, 1, 5, 2, 6, 3]),
+            (2, 3, [6, 5, 4, 3, 2, 1]),
+            (3, 2, [3, 6, 2, 5, 1, 4]),
+        ] {
+            let mut out = [0; 24];
+            copy_turned(&from, 16, turns, width, &mut out);
+            assert_eq!(
+                out.as_slice(),
+                want.map(|p| [p; 4]).as_flattened(),
+                "{turns}"
+            );
+        }
+        // Bigger than the squares it works in: four turns end where they began.
+        let (width, height) = (70, 41);
+        let picture: Vec<u8> = (0..width * height * 4).map(|i| (i % 251) as u8).collect();
+        let mut turned = picture.clone();
+        for side in [height, width, height, width] {
+            let pitch = turned.len() / side;
+            let from = turned.clone();
+            copy_turned(&from, pitch, 1, side, &mut turned);
+        }
+        assert!(turned == picture);
+    }
+
+    #[test]
+    fn pictures_give_their_memory_back() {
+        let pool = Pool::default();
+        let first = pool.pixels(8, |out| out.fill(1));
+        let (at, clone) = (first.as_ptr(), first.clone());
+        drop(first);
+        assert_ne!(pool.pixels(8, |out| out.fill(2)).as_ptr(), at);
+        assert_eq!(*clone, [1; 8]);
+        drop(clone);
+        assert_eq!(pool.pixels(8, |_| {}).as_ptr(), at);
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
