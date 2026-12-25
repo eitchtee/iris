@@ -47,7 +47,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::CLIPBOARD.0
         | Capabilities::FILE_TRANSFER.0
         | Capabilities::REMOTE_UNLOCK_SAS.0
-        | Capabilities::FULL_HOTKEY_CAPTURE.0,
+        | Capabilities::FULL_HOTKEY_CAPTURE.0
+        | Capabilities::AUTO_GAME_MODE.0,
 );
 
 #[derive(Debug, Clone)]
@@ -90,6 +91,8 @@ pub enum ClientEvent {
     StreamStats(StreamStats),
     ClipboardUpdate(ClipboardUpdate),
     DesktopStateChanged(DesktopState),
+    /// Whether a game on the host has taken the mouse for itself.
+    MouseGrabChanged(bool),
     /// The link was lost. `Connected` follows once a retry succeeds.
     Reconnecting {
         /// Counts from 1 for each loss.
@@ -110,7 +113,6 @@ pub enum ClientCommand {
     SendRawMouse { dx: i32, dy: i32 },
     SendRawKey { hid_usage: HidUsage, down: bool },
     SendSas,
-    WakeDisplay,
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -478,6 +480,9 @@ where
                 ControlMessage::DesktopStateChanged { state } => {
                     ClientEvent::DesktopStateChanged(state)
                 }
+                ControlMessage::MouseGrabChanged { grabbed } => {
+                    ClientEvent::MouseGrabChanged(grabbed)
+                }
                 ControlMessage::Pong { client_ts_us, .. } => ClientEvent::Pong {
                     rtt_ms: micros(started).saturating_sub(client_ts_us) as f32 / 1000.0,
                 },
@@ -571,7 +576,6 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SetInputMode(mode) => ControlMessage::SetInputMode { mode },
         ClientCommand::SendInput(event) => ControlMessage::InputEvent { event },
         ClientCommand::SendSas => ControlMessage::SendSas,
-        ClientCommand::WakeDisplay => ControlMessage::WakeDisplay,
         ClientCommand::SendClipboard(update) => ControlMessage::ClipboardUpdate {
             sequence: update.sequence,
             content_hash: update.content_hash,
@@ -739,7 +743,9 @@ mod tests {
                     protocol_version,
                     public_key: self.identity.public_key(),
                     device_name: "desk".into(),
-                    capabilities: Capabilities::CLIPBOARD | Capabilities::HW_ENCODE,
+                    capabilities: Capabilities::CLIPBOARD
+                        | Capabilities::HW_ENCODE
+                        | Capabilities::AUTO_GAME_MODE,
                 }),
             )
             .await;
@@ -836,7 +842,7 @@ mod tests {
             Some(ClientEvent::Connected(ConnectedHost {
                 name: "desk".into(),
                 device_id: host.identity.device_id(),
-                capabilities: Capabilities::CLIPBOARD,
+                capabilities: Capabilities::CLIPBOARD | Capabilities::AUTO_GAME_MODE,
                 cert_sha256: host.cert_sha256,
                 session_token: Some("t0k".into()),
             }))
@@ -878,6 +884,12 @@ mod tests {
         assert_eq!(events.recv().await, Some(ClientEvent::VideoFrame(video)));
         assert_eq!(events.recv().await, Some(ClientEvent::AudioPacket(packet)));
 
+        for grabbed in [true, false] {
+            say(&mut socket, ControlMessage::MouseGrabChanged { grabbed }).await;
+            let event = ClientEvent::MouseGrabChanged(grabbed);
+            assert_eq!(events.recv().await, Some(event));
+        }
+
         // The repeated sequence number is stale.
         for (sequence, content) in [(4, "new"), (4, "stale"), (5, "newer")] {
             say(
@@ -914,11 +926,6 @@ mod tests {
         assert_eq!(
             heard(&mut socket).await,
             text(&ControlMessage::SendSas).unwrap()
-        );
-        client.send(ClientCommand::WakeDisplay);
-        assert_eq!(
-            heard(&mut socket).await,
-            text(&ControlMessage::WakeDisplay).unwrap()
         );
         client.send(ClientCommand::Disconnect);
         assert!(matches!(heard(&mut socket).await, Message::Close(_)));
@@ -1015,12 +1022,17 @@ mod tests {
             events.recv().await,
             Some(ClientEvent::Connected(_))
         ));
-        client.send(ClientCommand::WakeDisplay);
+        client.send(ClientCommand::RequestKeyframe);
         let game = ControlMessage::SetInputMode {
             mode: InputMode::Game,
         };
         // Without the key combination pressed during the outage.
-        for expected in [display("right"), follow, game, ControlMessage::WakeDisplay] {
+        for expected in [
+            display("right"),
+            follow,
+            game,
+            ControlMessage::RequestKeyframe,
+        ] {
             assert_eq!(heard(&mut socket).await, text(&expected).unwrap());
         }
 

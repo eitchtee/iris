@@ -74,10 +74,10 @@ to be removed from the lists and added again.
 
 ## Unlocking
 
-Connect, click **Wake Display** if the picture is black, and type the password. macOS has no
+Connect and type the password. macOS has no
 Ctrl+Alt+Del, so that button is not shown.
 
-**Wake Display** declares user activity with an `IOPMAssertion`, as `caffeinate -u` does. It turns on
+Connecting wakes the display: the host declares user activity with an `IOPMAssertion`, as `caffeinate -u` does. It turns on
 a sleeping display, but cannot reach a Mac that is itself asleep. To keep one awake on power:
 
 ```sh

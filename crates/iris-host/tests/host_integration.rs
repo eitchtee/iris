@@ -584,6 +584,7 @@ async fn input_and_commands_reach_the_backend() {
     assert_eq!(
         *f.backend.done.lock(),
         [
+            "wake".into(),
             format!("one: {raw_key:?}"),
             format!("one: MouseMoveAbs {{ x: 1.0, y: 0.5, display_gen: {display_gen} }}"),
             "one: ReleaseAllKeys".into(),
@@ -614,7 +615,7 @@ async fn clients_hear_of_the_lock_screen_and_can_send_ctrl_alt_del() {
 
     client.send(ControlMessage::SendSas).await;
     client.sync().await;
-    assert_eq!(*f.backend.done.lock(), ["sas"]);
+    assert_eq!(*f.backend.done.lock(), ["wake", "sas"]);
 
     // Only changes are reported, to everyone.
     let (mut other, _) = Client::paired(&f).await;
@@ -711,6 +712,7 @@ async fn live_backend_injects_input_and_lets_go_of_it() {
     let mode = InputMode::Game;
     client.send(ControlMessage::SetInputMode { mode }).await;
     injected(&[
+        Injected::WakeDisplay,
         Injected::MoveTo {
             display_id: "one".into(),
             x: 0.25,
@@ -930,7 +932,10 @@ async fn clipboard_goes_both_ways_without_echo() {
     // From one client: applied, and passed on to the other one only.
     a.send(update(9, "from a")).await;
     assert_eq!(b.control().await, update(2, "from a"));
-    assert_eq!(*f.backend.done.lock(), [r#"Text("from a")"#]);
+    assert_eq!(
+        *f.backend.done.lock(),
+        ["wake", "wake", r#"Text("from a")"#]
+    );
 
     // The next thing `a` hears of is something else.
     copy("from a");

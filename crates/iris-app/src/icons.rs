@@ -25,9 +25,9 @@ icons! {
     MONITOR = "monitor.svg";
     POWER = "power.svg";
     SHIELD_ALERT = "shield-alert.svg";
-    SUN = "sun.svg";
     VOLUME = "volume-2.svg";
     VOLUME_MUTED = "volume-x.svg";
+    ZAP = "zap.svg";
 }
 
 pub struct IrisAssets;

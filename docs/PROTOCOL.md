@@ -226,7 +226,7 @@ Errors are `{"error": "<reason>"}` with a matching status code.
 
 `desktop_state_changed` reports `user_desktop`, `lock_screen`, `secure_uac` or `unknown`.
 `send_sas` asks the host to raise Ctrl+Alt+Del and needs `REMOTE_UNLOCK_SAS`. `wake_display`
-turns on a sleeping display.
+turns on a sleeping display, which the host also does by itself after `accepted`.
 
 ## Keepalive and statistics
 

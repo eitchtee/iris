@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement,
-    Bounds, Context, Corners, Div, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    Bounds, Context, Div, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
     ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, RenderImage,
-    Role, ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled,
-    UTF16Selection, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, Role,
+    ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled, UTF16Selection,
+    Window,
 };
 use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
@@ -27,13 +27,13 @@ use crate::client::{ClientCommand, ClientEvent, ConnectOptions, ConnectedHost, I
 use crate::clipboard::{self, ClipboardSync, ClipboardSyncGuard, SharedGuard};
 use crate::icons;
 use crate::integration::{
-    DecodedFrame, DecoderFactory, FileSession, FileTransferBridge, FrameReceiver, VideoError,
+    DecoderFactory, FileSession, FileTransferBridge, FrameReceiver, VideoError, VideoPicture,
 };
 use crate::keys::KeyForwarder;
 use crate::state::{display_label, follow_mode_label, Rect, SessionHudState};
 use crate::ui::{
     badge, banner, button, dot, icon, icon_button, muted, navigate_focus, notice, theme,
-    with_tooltip, ButtonKind,
+    title_and_detail, with_tooltip, ButtonKind,
 };
 use crate::views::devices::SessionTarget;
 use crate::views::files_drawer::{self, FilesDrawer};
@@ -75,6 +75,7 @@ pub struct SessionEnv {
 
 pub enum SessionEvent {
     Connected(ConnectedHost),
+    Reconnecting,
     Ended,
 }
 
@@ -84,8 +85,16 @@ pub fn session_title(host_name: &str) -> String {
 
 enum Phase {
     Connecting,
-    AwaitingApproval { host_name: String, host_id: String },
+    AwaitingApproval {
+        host_name: String,
+        host_id: String,
+    },
     Live,
+    /// The link was lost. The last picture stays while the client keeps trying.
+    Reconnecting {
+        attempt: u32,
+        reason: String,
+    },
     Ended(String),
 }
 
@@ -96,24 +105,6 @@ enum Update {
     MediaError(String),
     /// The escape chord or focus loss. Captured input goes straight to the client.
     Capture(CapturedEvent),
-}
-
-#[derive(Clone)]
-struct Picture {
-    image: Arc<RenderImage>,
-    display_gen: u32,
-}
-
-impl Picture {
-    fn new(frame: DecodedFrame) -> Result<Self, String> {
-        let pixels = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
-            .ok_or("The video decoder returned a picture of the wrong size")?;
-        Ok(Self {
-            // GPUI reads these pixels as BGRA.
-            image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
-            display_gen: frame.display_gen,
-        })
-    }
 }
 
 pub struct SessionView {
@@ -139,7 +130,7 @@ pub struct SessionView {
     /// As of the last frame.
     fullscreen: bool,
     screen_area: Rect,
-    picture: Option<Picture>,
+    picture: Option<VideoPicture>,
     files: Option<Entity<FilesDrawer>>,
     file_session: Option<FileSession>,
     notice: Option<String>,
@@ -280,6 +271,10 @@ impl SessionView {
                         };
                     }
                     ClientEvent::Connected(host) => self.connected(host, window, cx),
+                    ClientEvent::Reconnecting { attempt, reason } => {
+                        self.link_lost(attempt, reason, window, cx);
+                    }
+                    ClientEvent::MouseGrabChanged(_) => self.follow_mouse_grab(window, cx),
                     ClientEvent::ClipboardUpdate(update) => {
                         if let Some(clipboard) = &self.clipboard {
                             clipboard.apply(update);
@@ -317,8 +312,31 @@ impl SessionView {
             .capabilities
             .contains(Capabilities::CLIPBOARD)
             .then(|| ClipboardSync::start(self.clipboard_guard.clone(), self.client.sender()));
+        // The token of the connection before this one is void.
+        self.files = None;
+        if std::mem::take(&mut self.hud.files_open) {
+            self.toggle_files(cx);
+        }
         self.back_to_screen(window, cx);
         cx.emit(SessionEvent::Connected(host));
+    }
+
+    /// Gives the pointer and keyboard back until the client has reconnected.
+    fn link_lost(
+        &mut self,
+        attempt: u32,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.phase = Phase::Reconnecting { attempt, reason };
+        self.clipboard = None;
+        self.sync_focus(window, cx);
+        // Only the first time, so that Tab can reach the button.
+        if attempt == 1 {
+            self.focus.focus(window, cx);
+        }
+        cx.emit(SessionEvent::Reconnecting);
     }
 
     fn ended(&mut self, reason: String, cx: &mut Context<Self>) {
@@ -339,17 +357,17 @@ impl SessionView {
 
     fn drop_picture(&mut self, cx: &mut gpui::App) {
         if let Some(picture) = self.picture.take() {
-            cx.drop_image(picture.image, None);
+            picture.surface.drop_in(None, cx);
         }
     }
 
-    fn show_picture(&mut self, picture: Picture, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_picture(&mut self, picture: VideoPicture, window: &mut Window, cx: &mut Context<Self>) {
         // The last picture can arrive after the end of the session.
-        if !self.is_live() {
+        if matches!(self.phase, Phase::Ended(_)) {
             return;
         }
         if let Some(old) = self.picture.replace(picture) {
-            cx.drop_image(old.image, Some(window));
+            old.surface.drop_in(Some(window), cx);
         }
         cx.notify();
     }
@@ -386,8 +404,7 @@ impl SessionView {
     /// Ends game mode, so coming back to the window does not lock the pointer by surprise.
     fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.hud.game_mode {
-            self.hud.game_mode = false;
-            self.sync_capture(window, cx);
+            self.leave_game_mode(window, cx);
         } else {
             self.forget_held();
             self.send_input(InputEvent::ReleaseAllKeys);
@@ -459,10 +476,35 @@ impl SessionView {
     }
 
     fn start_game_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hud.enter_game_mode();
         self.files = None;
+        self.enter_game_mode(window, cx);
+    }
+
+    fn enter_game_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.enter_game_mode();
         self.back_to_screen(window, cx);
         self.sync_capture(window, cx);
+    }
+
+    fn leave_game_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.game_mode = false;
+        self.sync_capture(window, cx);
+    }
+
+    /// Enters game mode with the game on the host, unless the user is busy elsewhere, and leaves
+    /// it with the game. File transfers go on.
+    fn follow_mouse_grab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.hud.auto_game_change() {
+            Some(true) if self.input_active => self.enter_game_mode(window, cx),
+            Some(false) => self.leave_game_mode(window, cx),
+            _ => {}
+        }
+    }
+
+    fn toggle_auto_game_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.auto_game_mode = !self.hud.auto_game_mode;
+        self.back_to_screen(window, cx);
+        cx.notify();
     }
 
     /// Gives the keyboard to the remote screen, once there is one.
@@ -534,8 +576,8 @@ impl SessionView {
     }
 
     fn picture_rect(&self) -> Option<Rect> {
-        let size = self.picture.as_ref()?.image.size(0);
-        self.screen_area.fit(size.width.into(), size.height.into())
+        let (width, height) = self.picture.as_ref()?.surface.size();
+        self.screen_area.fit(width, height)
     }
 
     /// Returns whether the pointer is on the picture.
@@ -633,6 +675,7 @@ impl SessionView {
                 format!("Not connected to {}", self.target.name),
                 reason.clone(),
             ),
+            Phase::Reconnecting { .. } => return None,
             Phase::Live if self.picture.is_some() => return None,
             Phase::Live if self.env.decoder.is_none() => (
                 format!("Connected to {}", self.target.name),
@@ -688,9 +731,44 @@ impl SessionView {
         )
     }
 
+    /// Dims the last picture and keeps the pointer off it.
+    fn reconnecting(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let Phase::Reconnecting { attempt, reason } = &self.phase else {
+            return None;
+        };
+        let title = format!("Reconnecting to {}… (attempt {attempt})", self.target.name);
+        let card = glass()
+            .debug_selector(|| "reconnecting".into())
+            .gap_4()
+            .max_w(px(520.))
+            .px_4()
+            .py_3()
+            .rounded_xl()
+            .child(dot(theme::WARNING))
+            .child(title_and_detail(title, reason.clone()))
+            .child(
+                button("cancel", "Cancel", ButtonKind::Secondary, true)
+                    .debug_selector(|| "cancel".into())
+                    // Closing the window disconnects.
+                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000080))
+                .child(card),
+        )
+    }
+
     fn screen(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let view = cx.entity();
-        let image = self.picture.as_ref().map(|picture| picture.image.clone());
+        let picture = self.picture.as_ref();
+        let picture = picture.map(|picture| picture.surface.clone());
         let surface = canvas(
             |_, _, _| (),
             move |bounds, (), window, cx| {
@@ -699,10 +777,8 @@ impl SessionView {
                     (this.screen_focus.clone(), this.picture_rect())
                 });
                 window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
-                if let (Some(image), Some(rect)) = (image, rect) {
-                    let target = to_bounds(rect);
-                    // Fails only for a picture larger than the GPU accepts; the area stays black.
-                    let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
+                if let (Some(picture), Some(rect)) = (picture, rect) {
+                    picture.paint(to_bounds(rect), window);
                 }
             },
         )
@@ -961,7 +1037,18 @@ impl SessionView {
                 .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx)))
                 .into_any_element()
         });
-        hotkeys.into_iter().chain(game_mode).collect()
+        let auto = has(Capabilities::AUTO_GAME_MODE).then(|| {
+            let on = self.hud.auto_game_mode;
+            let name = if on {
+                "Auto Game Mode: On — starts and ends with games on the host"
+            } else {
+                "Auto Game Mode: Off"
+            };
+            icon_toggle("auto-game-mode", icons::ZAP, name, on)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_auto_game_mode(window, cx)))
+                .into_any_element()
+        });
+        hotkeys.into_iter().chain(game_mode).chain(auto).collect()
     }
 
     fn tools_group(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -994,19 +1081,6 @@ impl SessionView {
             icon_toggle("files", icons::FOLDER, "Files", self.hud.files_open)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx)))
                 .into_any_element(),
-        );
-        group.push(
-            icon_button(
-                "wake",
-                icons::SUN,
-                "Wake remote display",
-                ButtonKind::Secondary,
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.client.send(ClientCommand::WakeDisplay);
-                this.back_to_screen(window, cx);
-            }))
-            .into_any_element(),
         );
         if has(Capabilities::REMOTE_UNLOCK_SAS) {
             let secure = self.hud.secure_desktop();
@@ -1179,6 +1253,7 @@ impl SessionView {
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.is_live();
+        let reconnecting = self.reconnecting(cx);
         self.fullscreen = window.is_fullscreen();
         div()
             .track_focus(&self.focus)
@@ -1188,8 +1263,11 @@ impl Render for SessionView {
             .size_full()
             .overflow_hidden()
             .bg(rgb(theme::BACKGROUND))
-            .when(live, |view| view.child(self.screen(cx)))
+            .when(live || reconnecting.is_some(), |view| {
+                view.child(self.screen(cx))
+            })
             .children(self.status(cx))
+            .children(reconnecting)
             .when(live, |view| view.child(self.overlay(cx)))
             .when(live && self.hud.files_open, |view| {
                 view.children(self.files.clone())
@@ -1344,7 +1422,7 @@ fn pump(
     mut play: impl FnMut(&[u8]) -> Result<(), String>,
     commands: mpsc::WeakUnboundedSender<ClientCommand>,
     updates: mpsc::UnboundedSender<Update>,
-    pictures: watch::Sender<Option<Picture>>,
+    pictures: watch::Sender<Option<VideoPicture>>,
 ) {
     let mut decoder = None;
     let mut last_error = None;
@@ -1399,13 +1477,12 @@ fn decode(
     decoder: &mut Option<Box<dyn FrameReceiver>>,
     factory: &DecoderFactory,
     frame: BinaryFrame,
-) -> Result<Option<Picture>, VideoError> {
+) -> Result<Option<VideoPicture>, VideoError> {
     let decoder = match decoder {
         Some(decoder) => decoder,
         None => decoder.insert(factory().map_err(VideoError::Failed)?),
     };
-    let picture = decoder.receive(frame)?.map(Picture::new).transpose();
-    picture.map_err(VideoError::Failed)
+    decoder.receive_surface(frame)
 }
 
 fn request_capture_permission() {
@@ -1494,7 +1571,8 @@ mod tests {
 
     use super::*;
     use crate::capture_bridge::Capture;
-    use crate::integration::FileRequests;
+    use crate::integration::{DecodedFrame, FileRequests};
+    use crate::video_surface::VideoFrameSurface;
     use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest};
 
     struct FakeDecoder;
@@ -1567,7 +1645,10 @@ mod tests {
         assert_eq!(played, [1, 2]);
         let picture = latest.borrow().clone().unwrap();
         assert_eq!(picture.display_gen, 2);
-        assert_eq!(picture.image.as_bytes(0), Some(&[5, 6, 7, 8][..]));
+        assert!(matches!(
+            picture.surface,
+            VideoFrameSurface::Image(image) if image.as_bytes(0) == Some(&[5, 6, 7, 8][..])
+        ));
         let mut errors = 0;
         let mut states = 0;
         while let Ok(update) = seen.try_recv() {
@@ -1725,7 +1806,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_toolbar_wakes_and_unlocks_the_host(cx: &mut TestAppContext) {
+    fn the_toolbar_unlocks_the_host(cx: &mut TestAppContext) {
         let (view, mut receiver, cx) = live_view(None, cx);
         for (state, marked) in [
             (DesktopState::UserDesktop, false),
@@ -1746,16 +1827,10 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        for (button, command) in [
-            ("wake", ClientCommand::WakeDisplay),
-            ("sas", ClientCommand::SendSas),
-        ] {
-            commands(&mut receiver);
-            let bounds = cx.debug_bounds(button).unwrap();
-            cx.simulate_click(bounds.center(), Modifiers::none());
-            // Focus moves on the way, which releases held keys.
-            assert!(commands(&mut receiver).contains(&command));
-        }
+        commands(&mut receiver);
+        click("sas", cx);
+        // Focus moves on the way, which releases held keys.
+        assert!(commands(&mut receiver).contains(&ClientCommand::SendSas));
     }
 
     struct FakeFiles(mpsc::UnboundedSender<FileTransferRequest>);
@@ -1810,18 +1885,20 @@ mod tests {
         assert!(requests.try_recv().is_err());
     }
 
+    fn picture(display_gen: u32) -> VideoPicture {
+        let bgra = vec![0; 1600 * 900 * 4];
+        VideoPicture {
+            display_gen,
+            surface: VideoFrameSurface::from_bgra(1600, 900, bgra).unwrap(),
+        }
+    }
+
     /// The picture is 1600x900, so it takes 800x450 with bars of 75 above and below.
     #[gpui::test]
     fn input_reaches_the_host_only_while_the_screen_has_focus(cx: &mut TestAppContext) {
         let (view, mut commands, cx) = live_view(None, cx);
         view.update_in(cx, |view, window, cx| {
-            let frame = DecodedFrame {
-                width: 1600,
-                height: 900,
-                display_gen: 9,
-                bgra: vec![0; 1600 * 900 * 4],
-            };
-            view.show_picture(Picture::new(frame).unwrap(), window, cx);
+            view.show_picture(picture(9), window, cx);
             view.back_to_screen(window, cx);
         });
         cx.run_until_parked();
@@ -1974,6 +2051,126 @@ mod tests {
         captured(&view, CapturedEvent::EscapeChordTriggered, cx);
         assert_eq!(commands(&mut receiver), []);
         assert_eq!(toast(cx), None);
+    }
+
+    fn client_event(view: &Entity<SessionView>, event: ClientEvent, cx: &mut VisualTestContext) {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_update(Update::Client(event), window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn connected_again() -> ClientEvent {
+        ClientEvent::Connected(ConnectedHost {
+            name: "desk".into(),
+            device_id: DeviceIdentity::generate().device_id(),
+            // Without the clipboard, which would be this machine's.
+            capabilities: Capabilities::GAME_MODE
+                | Capabilities::AUTO_GAME_MODE
+                | Capabilities::FILE_TRANSFER,
+            cert_sha256: [0; 32],
+            session_token: Some("new".into()),
+        })
+    }
+
+    #[gpui::test]
+    fn a_lost_link_frees_the_pointer_until_the_client_is_back(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(true, true, &capture, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.show_picture(picture(1), window, cx);
+        });
+        for attempt in [1, 2] {
+            let reason = "gone".into();
+            client_event(&view, ClientEvent::Reconnecting { attempt, reason }, cx);
+            assert!(cx.debug_bounds("reconnecting").is_some());
+            assert!(cx.debug_bounds("expand").is_none());
+        }
+        assert_eq!(
+            capture.take(),
+            [
+                CaptureCall::Focused(false),
+                CaptureCall::Mode(CaptureMode::HotkeysOnly)
+            ]
+        );
+        assert!(view.read_with(cx, |view, _| view.picture.is_some() && !view.is_live()));
+        // The client gives the host the last mode it was told.
+        assert_eq!(commands(&mut receiver), released(InputMode::Desktop));
+        cx.simulate_click(point(px(100.), px(100.)), Modifiers::none());
+        cx.simulate_keystrokes("x");
+        assert_eq!(commands(&mut receiver), []);
+
+        client_event(&view, connected_again(), cx);
+        assert!(cx.debug_bounds("reconnecting").is_none());
+        assert!(cx.debug_bounds("expand").is_some());
+        assert_eq!(capture.take(), [CaptureCall::Focused(true)]);
+        assert!(view.read_with(cx, |view, _| view.is_live() && view.input_active));
+    }
+
+    #[gpui::test]
+    fn reconnecting_can_be_cancelled(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        let reason = "gone".into();
+        client_event(&view, ClientEvent::Reconnecting { attempt: 1, reason }, cx);
+        drop(view);
+        click("cancel", cx);
+        assert!(cx.windows().is_empty());
+        assert!(commands(&mut receiver).contains(&ClientCommand::Disconnect));
+    }
+
+    /// The host accepts file requests only with the token of the latest connection.
+    #[gpui::test]
+    fn the_file_drawer_moves_to_the_new_connection(cx: &mut TestAppContext) {
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        let (view, _commands, cx) = live_view(Some(Box::new(FakeFiles(sender))), cx);
+        client_event(&view, connected_again(), cx);
+        view.update(cx, |view, cx| view.toggle_files(cx));
+        let old = view.read_with(cx, |view, _| view.files.clone());
+        while requests.try_recv().is_ok() {}
+
+        client_event(&view, connected_again(), cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.hud.files_open && view.files.is_some() && view.files != old);
+        });
+        let list = FileTransferRequest::List(String::new());
+        assert_eq!(requests.try_recv(), Ok(list));
+    }
+
+    #[gpui::test]
+    fn game_mode_follows_the_mouse_grab_of_the_host(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(false, false, &capture, cx);
+        let grab = |grabbed, cx: &mut VisualTestContext| {
+            client_event(&view, ClientEvent::MouseGrabChanged(grabbed), cx);
+            mode(&view, cx)
+        };
+        assert_eq!(grab(true, cx), CaptureMode::GameMode);
+        assert_eq!(commands(&mut receiver), released(InputMode::Game));
+        assert_eq!(grab(false, cx), CaptureMode::Disabled);
+        assert_eq!(commands(&mut receiver), released(InputMode::Desktop));
+
+        // The user leaves the game's grab. The host reports it again after a reconnect.
+        assert_eq!(grab(true, cx), CaptureMode::GameMode);
+        captured(&view, CapturedEvent::EscapeChordTriggered, cx);
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+        client_event(&view, connected_again(), cx);
+        assert_eq!(grab(true, cx), CaptureMode::Disabled);
+        assert_eq!(grab(false, cx), CaptureMode::Disabled);
+        assert_eq!(grab(true, cx), CaptureMode::GameMode);
+        grab(false, cx);
+
+        // Not while the user is in the toolbar or another window.
+        view.update_in(cx, |view, window, cx| view.hud_focus.focus(window, cx));
+        cx.run_until_parked();
+        assert_eq!(grab(true, cx), CaptureMode::Disabled);
+        grab(false, cx);
+
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_auto_game_mode(window, cx)
+        });
+        assert_eq!(grab(true, cx), CaptureMode::Disabled);
+        view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
+        assert_eq!(grab(false, cx), CaptureMode::GameMode);
     }
 
     #[gpui::test]
@@ -2181,13 +2378,7 @@ mod tests {
         let capture = FakeCapture::default();
         let (view, mut receiver, cx) = capturing_view(true, false, &capture, cx);
         view.update_in(cx, |view, window, cx| {
-            let frame = DecodedFrame {
-                width: 1600,
-                height: 900,
-                display_gen: 1,
-                bgra: vec![0; 1600 * 900 * 4],
-            };
-            view.show_picture(Picture::new(frame).unwrap(), window, cx);
+            view.show_picture(picture(1), window, cx);
         });
         let pointer_events =
             |cx: &mut VisualTestContext, receiver: &mut mpsc::UnboundedReceiver<ClientCommand>| {

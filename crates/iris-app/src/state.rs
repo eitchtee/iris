@@ -190,6 +190,13 @@ pub struct SessionHudState {
     pub follow_mode: FollowMode,
     pub capture_hotkeys: bool,
     pub game_mode: bool,
+    /// Whether game mode follows `host_mouse_grabbed`.
+    pub auto_game_mode: bool,
+    /// Whether a game on the host has taken the mouse for itself.
+    host_mouse_grabbed: bool,
+    /// The user left game mode during this grab, so game mode waits for the next one. A reconnect
+    /// keeps it, because the host then reports the same grab again.
+    auto_grab_suppressed: bool,
     /// Features both peers support.
     pub capabilities: Capabilities,
     pub desktop_state: DesktopState,
@@ -215,6 +222,9 @@ impl Default for SessionHudState {
             follow_mode: FollowMode::Off,
             capture_hotkeys: false,
             game_mode: false,
+            auto_game_mode: true,
+            host_mouse_grabbed: false,
+            auto_grab_suppressed: false,
             capabilities: Capabilities::default(),
             desktop_state: DesktopState::Unknown,
             stats: None,
@@ -226,7 +236,15 @@ impl Default for SessionHudState {
 impl SessionHudState {
     pub fn apply(&mut self, event: &ClientEvent) {
         match event {
-            ClientEvent::Connected(host) => self.capabilities = host.capabilities,
+            ClientEvent::Connected(host) => {
+                self.capabilities = host.capabilities;
+                // The host tells only of changes from this.
+                self.host_mouse_grabbed = false;
+            }
+            ClientEvent::MouseGrabChanged(grabbed) => {
+                self.host_mouse_grabbed = *grabbed;
+                self.auto_grab_suppressed &= *grabbed;
+            }
             ClientEvent::DisplayList(displays) => self.displays = displays.clone(),
             ClientEvent::DisplayChanged(display) => {
                 self.streamed_display = Some(display.id.clone());
@@ -271,12 +289,20 @@ impl SessionHudState {
     /// The pointer is locked in game mode, so nothing clickable stays open.
     pub fn enter_game_mode(&mut self) {
         self.game_mode = true;
+        self.auto_grab_suppressed = false;
         self.monitor_menu_open = false;
         self.files_open = false;
     }
 
+    /// What the host's last mouse grab or release asks of game mode, if it has to change.
+    pub fn auto_game_change(&self) -> Option<bool> {
+        let wanted = self.host_mouse_grabbed && !self.auto_grab_suppressed;
+        (self.auto_game_mode && wanted != self.game_mode).then_some(wanted)
+    }
+
     /// The escape chord ends game mode and keeps hotkey capture; pressed again, it ends that too.
     pub fn escape_capture(&mut self) {
+        self.auto_grab_suppressed = self.host_mouse_grabbed;
         if self.game_mode {
             self.game_mode = false;
         } else {

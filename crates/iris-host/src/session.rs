@@ -410,6 +410,8 @@ impl Session {
             status: AuthStatus::Accepted,
             session_token: Some(self.token.clone()),
         })?;
+        // A sleeping display shows no picture, and on macOS may be missing from the list.
+        self.host.backend.wake_display();
         self.send_desktop_state(self.host.backend.desktop_state())?;
 
         self.displays = self.host.backend.displays().unwrap_or_else(|e| {

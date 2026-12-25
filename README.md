@@ -12,11 +12,11 @@ account or a relay server.
 | --- | --- |
 | **Multiple monitors** | Switch between the host's displays without reconnecting |
 | **Follow mode** | The stream moves to the display with the cursor, the active window, or whichever changed last |
-| **Game mode** | Pointer lock, raw mouse movement and physical keys (HID scancodes) |
+| **Game mode** | Pointer lock, raw mouse movement and physical keys (HID scancodes). Starts and ends by itself when a game on the host takes or releases the mouse |
 | **Hotkey capture** | Alt+Tab, Cmd+Space and other OS shortcuts go to the host; Ctrl+Alt+Shift+G gives them back |
 | **Clipboard** | Text and images, in both directions |
 | **File transfer** | Browse all drives and folders of the host, and upload and download anywhere on it |
-| **Remote unlock** | Wake the display and unlock [Windows](docs/WINDOWS_UNLOCK.md) and [macOS](docs/MACOS_UNLOCK.md) hosts, with an optional service |
+| **Remote unlock** | Connecting wakes the display; unlock [Windows](docs/WINDOWS_UNLOCK.md) and [macOS](docs/MACOS_UNLOCK.md) hosts, with an optional service |
 | **Discovery and pairing** | Finds hosts on the LAN over mDNS; each device proves an Ed25519 identity that the host approves once |
 | **Hardware video** | H.264 through Media Foundation on Windows and VideoToolbox on macOS |
 

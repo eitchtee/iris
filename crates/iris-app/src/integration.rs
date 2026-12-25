@@ -22,6 +22,7 @@ pub struct DecodedFrame {
 }
 
 /// A picture that is ready to paint.
+#[derive(Clone)]
 pub struct VideoPicture {
     /// As in [`DecodedFrame`].
     pub display_gen: u32,
