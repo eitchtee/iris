@@ -124,10 +124,29 @@ async fn pair_transfer_files_and_revoke() {
     let total = until!(files, FileTransferEvent::Started { total_bytes, .. } => total_bytes);
     assert_eq!(total, content.len() as u64);
     until!(files, FileTransferEvent::Ended { result, .. } => result).unwrap();
-    request(upload());
-    let refused = until!(files, FileTransferEvent::Ended { result, .. } => result);
-    let conflict = "The host already has a file with this name";
-    assert_eq!(refused, Err(conflict.into()));
+    // Repeated, because a body sent despite the refusal only sometimes hides it.
+    for _ in 0..50 {
+        request(upload());
+        let refused = until!(files, FileTransferEvent::Ended { result, .. } => result);
+        let conflict = "The host already has a file with this name";
+        assert_eq!(refused, Err(conflict.into()));
+
+        request(FileTransferRequest::Upload {
+            from: local.clone(),
+            to_folder: vec!["..".into()],
+        });
+        let refused = until!(files, FileTransferEvent::Ended { result, .. } => result);
+        let outside = "The host refused: outside the shared folder";
+        assert_eq!(refused, Err(outside.into()));
+    }
+    // Has no body for the host to ask for.
+    let empty = dir.path().join("empty");
+    std::fs::write(&empty, "").unwrap();
+    request(FileTransferRequest::Upload {
+        from: empty,
+        to_folder: Vec::new(),
+    });
+    until!(files, FileTransferEvent::Ended { result, .. } => result).unwrap();
     // Dropping files can also drop folders.
     request(FileTransferRequest::Upload {
         from: dir.path().into(),
@@ -181,7 +200,11 @@ async fn pair_transfer_files_and_revoke() {
     until!(host, HostEvent::Viewers(0) => ());
     request(FileTransferRequest::List(Vec::new()));
     let listed = until!(files, FileTransferEvent::Listed { entries, .. } => entries);
-    assert_eq!(listed, Err("The host refused: no such session".into()));
+    let no_session = "The host refused: no such session";
+    assert_eq!(listed, Err(no_session.into()));
+    request(upload());
+    let refused = until!(files, FileTransferEvent::Ended { result, .. } => result);
+    assert_eq!(refused, Err(no_session.into()));
 
     client.send(ClientCommand::Disconnect);
     bridge.stop();

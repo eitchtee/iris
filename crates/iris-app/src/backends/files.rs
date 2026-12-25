@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures_util::StreamExt;
-use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Limited, StreamBody};
+use futures_util::{stream, StreamExt};
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, BodyStream, Empty, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
-use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HOST};
+use hyper::header::{HeaderValue, AUTHORIZATION, CONTENT_LENGTH, EXPECT, HOST};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
@@ -253,7 +253,16 @@ async fn send(
         let empty = Empty::new().map_err(|never| match never {});
         (empty.boxed_unsync(), 0)
     });
-    let request = Request::builder()
+    // The body waits until the host asks for it. A host that refuses closes the connection, and
+    // still writing to it then could fail before the refusal is read.
+    let wanted = Arc::new(Notify::new());
+    let asked = wanted.clone();
+    let body = stream::once(async move {
+        asked.notified().await;
+        BodyStream::new(body)
+    });
+    let body = StreamBody::new(body.flatten()).boxed_unsync();
+    let mut request = Request::builder()
         .method(method)
         .uri(format!("/files/{action}?path={path}"))
         .header(HOST, &session.address)
@@ -261,6 +270,15 @@ async fn send(
         .header(CONTENT_LENGTH, length)
         .body(body)
         .map_err(message)?;
+    if length > 0 {
+        let expect = HeaderValue::from_static("100-continue");
+        request.headers_mut().insert(EXPECT, expect);
+        hyper::ext::on_informational(&mut request, move |answer| {
+            if answer.status() == StatusCode::CONTINUE {
+                wanted.notify_one();
+            }
+        });
+    }
 
     let connection = timeout(STEP_TIMEOUT, connect(session));
     let stream = connection

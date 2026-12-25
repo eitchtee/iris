@@ -193,7 +193,11 @@ async fn upload(
     while let Some(chunk) = chunks.next().await {
         let chunk =
             chunk.map_err(|_| FileError(StatusCode::BAD_REQUEST, "the upload broke off"))?;
-        file.write_all(&chunk).await?;
+        if let Err(e) = file.write_all(&chunk).await {
+            // Closing on a client that is still sending could cost it this answer.
+            tokio::spawn(async move { while let Some(Ok(_)) = chunks.next().await {} });
+            return Err(e.into());
+        }
         size += chunk.len();
     }
     file.sync_all().await?;
