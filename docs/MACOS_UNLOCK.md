@@ -11,7 +11,8 @@ service.
 
 1. Open Iris, start sharing, and approve each device that should be able to connect.
 2. Stop sharing in the app. The app and the service both use port 7890.
-3. Build and install, from the account that uses Iris:
+3. Build and install, from the account that uses Iris. The release already has `iris-host`, so skip
+   the first line there:
 
    ```sh
    cargo build --release -p iris-host

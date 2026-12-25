@@ -11,7 +11,10 @@ fail() {
 }
 
 here=$(cd "$(dirname "$0")" && pwd)
-host=${1:-$here/../../target/release/iris-host}
+# Next to Iris.app in the release archive.
+released=$here/../../iris-host
+[[ -f $released ]] || released=$here/../../target/release/iris-host
+host=${1:-$released}
 data="/Library/Application Support/Iris"
 agents=/Library/LaunchAgents
 login_label=com.iris.host.daemon

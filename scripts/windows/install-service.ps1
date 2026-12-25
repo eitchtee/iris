@@ -12,7 +12,8 @@ in Windows Firewall, and starts the service as LocalSystem. Run it again to upda
 the options.
 
 .PARAMETER ExePath
-The program to install. Defaults to what "cargo build --release -p iris-host" makes.
+The program to install. Defaults to the one from the release archive, or else to what
+"cargo build --release -p iris-host" makes.
 
 .PARAMETER Port
 The TCP port that clients connect to.
@@ -26,7 +27,11 @@ over. Without any, the service refuses every client. Replaces what the service h
 #>
 [CmdletBinding()]
 param(
-    [string]$ExePath = "$PSScriptRoot\..\..\target\release\iris-host.exe",
+    [string]$ExePath = $(
+        $released = "$PSScriptRoot\..\..\iris-host.exe"
+        if (Test-Path -LiteralPath $released) { $released }
+        else { "$PSScriptRoot\..\..\target\release\iris-host.exe" }
+    ),
     [ValidateRange(1, 65535)][int]$Port = 7890,
     [string]$ImportPairingsFrom
 )

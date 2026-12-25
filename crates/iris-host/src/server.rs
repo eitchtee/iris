@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -24,6 +24,7 @@ use iris_proto::{
     protocol::PROTOCOL_VERSION,
 };
 use parking_lot::Mutex;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
@@ -49,6 +50,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct HostConfig {
     /// Holds the host's identity, certificate and pairings.
     pub data_dir: PathBuf,
+    /// An unspecified address of either family stands for every address of both.
     pub bind_addr: SocketAddr,
     pub device_name: String,
     /// More names for the certificate, if it doesn't exist yet.
@@ -135,9 +137,7 @@ impl HostServer {
             addr: config.bind_addr,
             source,
         };
-        let listener = TcpListener::bind(config.bind_addr)
-            .await
-            .map_err(bind_error)?;
+        let listener = listen(config.bind_addr).await.map_err(bind_error)?;
         let bind_addr = listener.local_addr().map_err(bind_error)?;
 
         let device_name = clean_name(&config.device_name);
@@ -224,6 +224,35 @@ impl Drop for HostHandle {
     fn drop(&mut self) {
         self.host.cancel.cancel();
     }
+}
+
+async fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+    if !addr.ip().is_unspecified() {
+        return TcpListener::bind(addr).await;
+    }
+    match listen_dual_stack(addr.port()) {
+        // Falling back would hide that another program has the port.
+        Err(e) if e.kind() != io::ErrorKind::AddrInUse => {
+            log::warn!("listening on IPv4 only: {e}");
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, addr.port())).await
+        }
+        result => result,
+    }
+}
+
+/// `localhost` is `::1` first on Windows, where IPv6 sockets refuse IPv4 unless told otherwise.
+fn listen_dual_stack(port: u16) -> io::Result<TcpListener> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(false)?;
+    // On Windows, address reuse would share the port with another program instead of failing.
+    #[cfg(windows)]
+    socket.set_exclusive_address(true)?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
 }
 
 async fn accept(host: Arc<Host>, listener: TcpListener, tls: TlsAcceptor, app: Router) {

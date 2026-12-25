@@ -1,6 +1,7 @@
 //! A client on this machine talking to a real host over TLS.
 
 use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
     thread,
@@ -10,7 +11,7 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use iris_host::{
     tls::certificate_fingerprint, CapturedFrame, CapturedPlane, FrameSource, HostBackend,
-    HostConfig, HostHandle, HostServer, LiveHostBackend, PairingPrompt,
+    HostConfig, HostError, HostHandle, HostServer, LiveHostBackend, PairingPrompt,
 };
 use iris_proto::{
     auth::{content_sha256, DeviceIdentity},
@@ -220,6 +221,10 @@ impl ServerCertVerifier for Pinned {
 }
 
 async fn connect(host: &HostHandle) -> TlsStream<TcpStream> {
+    connect_to(host, host.status().bind_addr).await
+}
+
+async fn connect_to(host: &HostHandle, addr: SocketAddr) -> TlsStream<TcpStream> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let pinned = Pinned(host.tls_fingerprint().into(), provider.clone());
@@ -229,7 +234,7 @@ async fn connect(host: &HostHandle) -> TlsStream<TcpStream> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(pinned))
         .with_no_client_auth();
-    let tcp = TcpStream::connect(host.status().bind_addr).await.unwrap();
+    let tcp = TcpStream::connect(addr).await.unwrap();
     TlsConnector::from(Arc::new(config))
         .connect("localhost".try_into().unwrap(), tcp)
         .await
@@ -873,6 +878,39 @@ async fn clipboard_goes_both_ways_without_echo() {
     copy("more from the host");
     assert_eq!(a.control().await, update(2, "more from the host"));
     assert_eq!(b.control().await, update(3, "more from the host"));
+}
+
+#[tokio::test]
+async fn an_unspecified_address_covers_ipv4_and_ipv6() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = async |port| {
+        let mut config = HostConfig::new(dir.path().into(), mpsc::channel(1).0);
+        config.bind_addr = (Ipv4Addr::UNSPECIFIED, port).into();
+        config.advertise = false;
+        config.backend = Arc::new(TestBackend::default());
+        HostServer::start(config).await
+    };
+    let host = start(0).await.unwrap();
+    let port = host.status().bind_addr.port();
+    let client = connect_to(&host, (Ipv4Addr::LOCALHOST, port).into()).await;
+    if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        connect_to(&host, (Ipv6Addr::LOCALHOST, port).into()).await;
+    }
+
+    let taken = start(port).await.err().expect("the port is taken");
+    assert!(matches!(taken, HostError::Bind { .. }), "{taken}");
+    // Sharing can resume at once, even if a client has not hung up yet.
+    host.shutdown().await;
+    start(port).await.unwrap().shutdown().await;
+    drop(client);
+
+    // As a program that only knows IPv4 does.
+    #[cfg(windows)]
+    {
+        let other = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = other.local_addr().unwrap().port();
+        assert!(start(port).await.is_err());
+    }
 }
 
 /// The real thing: this machine's displays, through its encoder and the client's decoder.

@@ -7,13 +7,15 @@ screens. `IrisHostService` runs the host as `LocalSystem` instead, which may do 
 
 ## Install
 
-From an administrator PowerShell in the repository, after pairing your clients with the Iris app
+From an administrator PowerShell in the repository or the unpacked release, after pairing your clients with the Iris app
 and turning off sharing in the app:
 
 ```powershell
 cargo build --release -p iris-host
 scripts\windows\install-service.ps1 -ImportPairingsFrom "$env:APPDATA\Iris"
 ```
+
+The release already has `iris-host.exe`, so skip the first line there.
 
 If you had to enter another account's password to become administrator, `$env:APPDATA` is that
 account's folder; write out the path of your own.

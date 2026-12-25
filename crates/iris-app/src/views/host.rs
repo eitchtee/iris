@@ -19,6 +19,7 @@ pub struct HostView {
     /// `None` when this build cannot host.
     backend: Option<Rc<dyn HostBackendBridge>>,
     state: HostPanelState,
+    config: AppConfig,
     device_id: DeviceId,
     device_name: String,
     port: Entity<TextInput>,
@@ -43,6 +44,10 @@ impl HostView {
         let backend: Option<Rc<dyn HostBackendBridge>> = backend.map(Rc::from);
         if let Some(backend) = &backend {
             backend.subscribe(sender);
+            if config.auto_share {
+                state.starting();
+                backend.start(config.host_port);
+            }
         }
         Self {
             port: cx.new(|cx| TextInput::new("Port", "7890", config.host_port.to_string(), cx)),
@@ -69,6 +74,7 @@ impl HostView {
             store,
             backend,
             state,
+            config,
             device_id,
             device_name,
         }
@@ -90,12 +96,17 @@ impl HostView {
                 return;
             };
             self.state.starting();
-            if let Err(error) = self.store.save_config(&AppConfig { host_port }) {
-                self.state.error = Some(format!("Could not save settings: {error}"));
-            }
+            self.config = AppConfig {
+                host_port,
+                auto_share: true,
+            };
             backend.start(host_port);
         } else {
+            self.config.auto_share = false;
             backend.stop();
+        }
+        if let Err(error) = self.store.save_config(&self.config) {
+            self.state.error = Some(format!("Could not save settings: {error}"));
         }
         cx.notify();
     }
@@ -322,5 +333,70 @@ impl Render for HostView {
             .child(sharing.flex_none())
             .child(ui::section("Trusted clients").child(trusted))
             .child(ui::section("Readiness").child(self.readiness()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    use gpui::TestAppContext;
+    use iris_proto::auth::DeviceIdentity;
+
+    use super::*;
+    use crate::state::HostEvent;
+
+    /// The port of each start, and `None` for each stop.
+    #[derive(Clone, Default)]
+    struct Calls(Rc<RefCell<Vec<Option<u16>>>>);
+
+    impl HostBackendBridge for Calls {
+        fn shared_folder(&self) -> &Path {
+            Path::new("")
+        }
+        fn subscribe(&self, _: mpsc::UnboundedSender<HostEvent>) {}
+        fn start(&self, port: u16) {
+            self.0.borrow_mut().push(Some(port));
+        }
+        fn stop(&self) {
+            self.0.borrow_mut().push(None);
+        }
+        fn decide_pairing(&self, _: [u8; 32], _: bool) {}
+        fn revoke(&self, _: [u8; 32]) {}
+    }
+
+    #[gpui::test]
+    fn sharing_resumes_unless_it_was_stopped(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let config = |auto_share| AppConfig {
+            host_port: 9000,
+            auto_share,
+        };
+        store.save_config(&config(false)).unwrap();
+        let open = |cx: &mut TestAppContext| {
+            let calls = Calls::default();
+            let backend = Box::new(calls.clone());
+            let id = DeviceIdentity::generate().device_id();
+            let store = store.clone();
+            let view = cx.new(|cx| HostView::new(store, Some(backend), id, "desk".into(), cx));
+            (view, calls.0)
+        };
+
+        let (view, calls) = open(cx);
+        assert!(calls.borrow().is_empty());
+        view.update(cx, |view, cx| view.toggle_sharing(cx));
+        assert_eq!(*calls.borrow(), [Some(9000)]);
+        assert_eq!(store.load_config().unwrap(), config(true));
+
+        let (view, calls) = open(cx);
+        assert_eq!(*calls.borrow(), [Some(9000)]);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.state.status, HostStatus::Starting);
+            view.toggle_sharing(cx);
+        });
+        assert_eq!(*calls.borrow(), [Some(9000), None]);
+        assert_eq!(store.load_config().unwrap(), config(false));
     }
 }

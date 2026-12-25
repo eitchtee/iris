@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag to build and release, such as v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: iris-windows-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: iris-macos-arm64
+    name: ${{ matrix.archive }}
+    runs-on: ${{ matrix.os }}
+    env:
+      ARCHIVE: ${{ matrix.archive }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p iris-app -p iris-host
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+
+      # Both archives keep the repository's layout, which the install scripts and links rely on.
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory "$env:ARCHIVE/scripts/windows", "$env:ARCHIVE/docs" | Out-Null
+          Copy-Item target/release/iris-app.exe, target/release/iris-host.exe, README.md $env:ARCHIVE
+          Copy-Item scripts/windows/install-service.ps1, scripts/windows/uninstall-service.ps1 "$env:ARCHIVE/scripts/windows"
+          Copy-Item docs/WINDOWS_UNLOCK.md "$env:ARCHIVE/docs"
+          Compress-Archive $env:ARCHIVE "$env:ARCHIVE.zip"
+
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app="$ARCHIVE/Iris.app"
+          mkdir -p "$app/Contents/MacOS" "$ARCHIVE/scripts/macos" "$ARCHIVE/docs"
+          cp target/release/iris-app "$app/Contents/MacOS/"
+          cp target/release/iris-host README.md "$ARCHIVE/"
+          cp scripts/macos/* "$ARCHIVE/scripts/macos/"
+          cp docs/MACOS_UNLOCK.md "$ARCHIVE/docs/"
+
+          # Apple allows only numbers here, so v0.1.0-rc.1 becomes 0.1.0.
+          version=${TAG#v}
+          version=${version%%-*}
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleName</key>
+              <string>Iris</string>
+              <key>CFBundleDisplayName</key>
+              <string>Iris</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.iris.app</string>
+              <key>CFBundleExecutable</key>
+              <string>iris-app</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>$version</string>
+              <key>CFBundleVersion</key>
+              <string>$version</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>13.0</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSScreenCaptureUsageDescription</key>
+              <string>Iris shows this screen to the devices you approve.</string>
+              <key>NSAccessibilityUsageDescription</key>
+              <string>Iris lets the devices you approve use the keyboard and pointer.</string>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$ARCHIVE" "$ARCHIVE.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum ./*.zip | sed 's|\./||' > SHA256SUMS.txt
+          prerelease=false
+          if [[ $TAG == v0.* || $TAG == *-* ]]; then prerelease=true; fi
+          gh release create "$TAG" ./*.zip SHA256SUMS.txt \
+            --verify-tag --title "Iris $TAG" --generate-notes --prerelease="$prerelease"

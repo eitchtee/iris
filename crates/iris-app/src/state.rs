@@ -20,12 +20,16 @@ pub const DEFAULT_PORT: u16 = 7890;
 pub struct AppConfig {
     /// Port this device listens on while sharing.
     pub host_port: u16,
+    /// Whether opening the app resumes sharing.
+    #[serde(default)]
+    pub auto_share: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             host_port: DEFAULT_PORT,
+            auto_share: false,
         }
     }
 }
@@ -515,7 +519,10 @@ mod tests {
         assert_eq!(store.load_config().unwrap(), AppConfig::default());
         assert!(store.load_devices().unwrap().is_empty());
 
-        let config = AppConfig { host_port: 9000 };
+        let config = AppConfig {
+            host_port: 9000,
+            auto_share: true,
+        };
         let devices = vec![device("a:1", Some(HostOs::MacOs)), device("b:2", None)];
         store.save_config(&config).unwrap();
         store.save_devices(&devices).unwrap();
@@ -524,6 +531,17 @@ mod tests {
         assert_eq!(store.load_config().unwrap(), config);
         assert_eq!(store.load_devices().unwrap(), devices);
         assert_eq!(store.load_or_create_identity().unwrap().device_id(), id);
+    }
+
+    #[test]
+    fn settings_from_before_auto_share_do_not_share() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("config.json"), r#"{"host_port":8000}"#).unwrap();
+        let old = AppConfig {
+            host_port: 8000,
+            auto_share: false,
+        };
+        assert_eq!(Store::at(dir.path().into()).load_config().unwrap(), old);
     }
 
     #[test]

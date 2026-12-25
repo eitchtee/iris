@@ -28,6 +28,8 @@ rand.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 serde.workspace = true
 serde_json.workspace = true
+# "all" has what only some systems offer, such as exclusive ports on Windows.
+socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

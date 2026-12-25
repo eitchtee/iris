@@ -42,6 +42,8 @@ cargo run --release -p iris-app
 2. On the other one, pick it from the list, or enter its address. The default port is 7890.
 3. Compare the device ID, then approve the request on the first computer.
 
+While sharing is on, opening Iris again resumes it. **Stop sharing** ends that.
+
 ## Crates
 
 | Crate | What it does |
