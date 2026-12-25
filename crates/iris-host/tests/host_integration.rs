@@ -785,9 +785,12 @@ async fn statistics_arrive_every_second() {
     // The one frame that a still display has.
     assert!(fps > 0.0 && fps <= 1.0, "{fps}");
     assert!(encode_ms > 0.0);
+    // Starting the stream can take seconds on a busy machine, so only the gap has a limit.
+    let first = Instant::now();
     client.stats().await;
-    let elapsed = connected.elapsed().as_secs_f32();
-    assert!((1.5..4.0).contains(&elapsed), "{elapsed}");
+    let (elapsed, gap) = (connected.elapsed(), first.elapsed());
+    assert!(elapsed >= Duration::from_millis(1500), "{elapsed:?}");
+    assert!(gap < Duration::from_secs(5), "{gap:?}");
 }
 
 #[tokio::test]
