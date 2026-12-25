@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, Task, Window};
+use iris_host::FileAccess;
 use iris_proto::auth::DeviceId;
 use tokio::sync::mpsc;
 
@@ -160,8 +161,11 @@ impl HostView {
             .child(detail("Device ID", self.device_id.to_string()))
             .child(detail("Name", self.device_name.clone()))
             .children(self.backend.as_ref().map(|backend| {
-                let folder = backend.shared_folder().display().to_string();
-                detail("Shared folder", folder)
+                let access = match backend.file_access() {
+                    FileAccess::FullSystem => "Full system access (all drives & folders)".into(),
+                    FileAccess::Jailed(folder) => folder.display().to_string(),
+                };
+                detail("File transfer", access)
             }))
             .child(row(false).child(label_cell("Port")).child(if stopped {
                 div().w(px(120.)).child(self.port.clone())
@@ -339,7 +343,6 @@ impl Render for HostView {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::path::Path;
 
     use gpui::TestAppContext;
     use iris_proto::auth::DeviceIdentity;
@@ -352,8 +355,8 @@ mod tests {
     struct Calls(Rc<RefCell<Vec<Option<u16>>>>);
 
     impl HostBackendBridge for Calls {
-        fn shared_folder(&self) -> &Path {
-            Path::new("")
+        fn file_access(&self) -> &FileAccess {
+            &FileAccess::FullSystem
         }
         fn subscribe(&self, _: mpsc::UnboundedSender<HostEvent>) {}
         fn start(&self, port: u16) {

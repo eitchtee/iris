@@ -53,8 +53,11 @@ all the time and keep port 7890 from the user's session.
 At login one job ends and the other starts, so the connection drops. If the new one finds the port
 still taken, launchd tries again after about 10 seconds. Reconnect then.
 
-They share `/Library/Application Support/Iris`: keys, pairings, the `files` folder that viewers
-browse, and the logs `login-window.log` and `session.log`. Only the installing user and root can
+Viewers can read files and add new ones wherever the job's user can, which at the login window is
+root. Add `--files-root` and a folder to `ProgramArguments` in the plist to limit them.
+
+They share `/Library/Application Support/Iris`: keys, pairings, and the logs `login-window.log` and
+`session.log`. Only the installing user and root can
 read it, so the service does not work in other users' sessions.
 
 ## Permissions

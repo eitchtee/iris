@@ -21,6 +21,7 @@ pub use backend::{
     CapturedFrame, CapturedPlane, FrameSource, HostBackend, LiveHostBackend, StubBackend,
 };
 pub use error::HostError;
+pub use files::FileAccess;
 pub use server::{HostConfig, HostHandle, HostServer, HostStatus};
 pub use storage::default_data_dir;
 pub use trust::{PairingPrompt, TrustStore, TrustedClient};

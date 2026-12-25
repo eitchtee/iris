@@ -7,6 +7,7 @@ pub mod host;
 
 use std::net::Ipv4Addr;
 
+use iris_host::FileAccess;
 use tokio::runtime::Handle;
 
 use crate::integration::Integrations;
@@ -17,10 +18,7 @@ pub fn all(store: &Store, runtime: &Handle) -> Integrations {
     let own_id = store.load_or_create_identity().ok().map(|i| i.device_id());
     let host = host::HostSettings {
         data_dir: store.dir().into(),
-        // Visible to the user, and apart from everything that was not meant to be shared.
-        files_root: dirs::download_dir()
-            .unwrap_or_else(|| store.dir().into())
-            .join("Iris"),
+        files: FileAccess::FullSystem,
         ip: Ipv4Addr::UNSPECIFIED.into(),
     };
     Integrations {

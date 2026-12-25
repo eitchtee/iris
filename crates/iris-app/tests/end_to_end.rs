@@ -8,8 +8,9 @@ use iris_app::backends::host::{HostBridge, HostSettings};
 use iris_app::client::{ClientCommand, ClientEvent, ConnectOptions, IrisClient};
 use iris_app::integration::{FileSession, FileTransferBridge, HostBackendBridge};
 use iris_app::state::{HostEvent, PeerInfo};
-use iris_app::views::files_drawer::{FileEntry, FileTransferEvent, FileTransferRequest};
+use iris_app::views::files_drawer::{FileEntry, FileTransferEvent, FileTransferRequest, Listing};
 use iris_app::Store;
+use iris_host::FileAccess;
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::protocol::Capabilities;
 use tokio::runtime::Handle;
@@ -67,7 +68,7 @@ async fn pair_transfer_files_and_revoke() {
         &Handle::current(),
         HostSettings {
             data_dir: store.dir().into(),
-            files_root: files_root.clone(),
+            files: FileAccess::Jailed(files_root.clone()),
             ip: Ipv4Addr::LOCALHOST.into(),
         },
     );
@@ -115,7 +116,7 @@ async fn pair_transfer_files_and_revoke() {
     let local = dir.path().join("a & b+ç.bin");
     std::fs::write(&local, &content).unwrap();
     std::fs::create_dir(files_root.join("sub folder")).unwrap();
-    let folder = vec!["sub folder".to_owned()];
+    let folder = "sub folder".to_owned();
     let upload = || FileTransferRequest::Upload {
         from: local.clone(),
         to_folder: folder.clone(),
@@ -133,7 +134,7 @@ async fn pair_transfer_files_and_revoke() {
 
         request(FileTransferRequest::Upload {
             from: local.clone(),
-            to_folder: vec!["..".into()],
+            to_folder: "..".into(),
         });
         let refused = until!(files, FileTransferEvent::Ended { result, .. } => result);
         let outside = "The host refused: outside the shared folder";
@@ -144,7 +145,7 @@ async fn pair_transfer_files_and_revoke() {
     std::fs::write(&empty, "").unwrap();
     request(FileTransferRequest::Upload {
         from: empty,
-        to_folder: Vec::new(),
+        to_folder: ".".into(),
     });
     until!(files, FileTransferEvent::Ended { result, .. } => result).unwrap();
     // Dropping files can also drop folders.
@@ -158,25 +159,40 @@ async fn pair_transfer_files_and_revoke() {
     request(FileTransferRequest::List(folder.clone()));
     let entry = FileEntry {
         name: "a & b+ç.bin".into(),
+        path: "sub folder/a & b+ç.bin".into(),
         is_dir: false,
         size: total,
     };
-    let listed = until!(files, FileTransferEvent::Listed { path, entries } => (path, entries));
-    assert_eq!(listed, (folder.clone(), Ok(vec![entry.clone()])));
-
-    let copy = dir.path().join("copy.bin");
-    std::fs::write(&copy, "replaced").unwrap();
-    let download = |name: &str| FileTransferRequest::Download {
-        from: vec![folder[0].clone(), name.into()],
-        to: copy.clone(),
+    let listed = until!(files, FileTransferEvent::Listed { path, listing } => (path, listing));
+    let listing = Listing {
+        current_path: folder.clone(),
+        parent_path: Some(".".into()),
+        shortcuts: vec![],
+        entries: vec![entry.clone()],
     };
-    request(download(&entry.name));
-    until!(files, FileTransferEvent::Ended { result, .. } => result).unwrap();
+    assert_eq!(listed, (folder.clone(), Ok(listing)));
+
+    let downloads = tempfile::tempdir().unwrap();
+    let taken = downloads.path().join(&entry.name);
+    std::fs::write(&taken, "mine").unwrap();
+    let download = |path: String| FileTransferRequest::Download {
+        from: FileEntry {
+            path,
+            ..entry.clone()
+        },
+        to_folder: downloads.path().into(),
+    };
+    request(download(entry.path.clone()));
+    let saved = until!(files, FileTransferEvent::Ended { result, .. } => result).unwrap();
+    let copy = downloads.path().join("a & b+ç (1).bin");
+    assert_eq!(saved, copy.display().to_string());
     assert!(std::fs::read(&copy).unwrap() == content);
-    request(download("missing"));
+    assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
+    request(download("missing".into()));
     let missing = until!(files, FileTransferEvent::Ended { result, .. } => result);
     assert_eq!(missing, Err("The host refused: not found".into()));
-    assert!(std::fs::read(&copy).unwrap() == content, "still there");
+    let left = std::fs::read_dir(downloads.path()).unwrap().count();
+    assert_eq!(left, 2, "a failed download leaves nothing");
 
     // Another certificate must never see the token.
     let (sender, mut wrong) = mpsc::unbounded_channel();
@@ -187,8 +203,8 @@ async fn pair_transfer_files_and_revoke() {
         },
         sender,
     );
-    request_wrong(FileTransferRequest::List(Vec::new()));
-    let listed = until!(wrong, FileTransferEvent::Listed { entries, .. } => entries);
+    request_wrong(FileTransferRequest::List(String::new()));
+    let listed = until!(wrong, FileTransferEvent::Listed { listing, .. } => listing);
     assert!(listed.is_err());
 
     bridge.revoke(peer.public_key);
@@ -198,8 +214,8 @@ async fn pair_transfer_files_and_revoke() {
         .expect("the revoked client stays connected")
         .unwrap();
     until!(host, HostEvent::Viewers(0) => ());
-    request(FileTransferRequest::List(Vec::new()));
-    let listed = until!(files, FileTransferEvent::Listed { entries, .. } => entries);
+    request(FileTransferRequest::List(String::new()));
+    let listed = until!(files, FileTransferEvent::Listed { listing, .. } => listing);
     let no_session = "The host refused: no such session";
     assert_eq!(listed, Err(no_session.into()));
     request(upload());

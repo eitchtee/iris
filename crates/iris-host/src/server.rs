@@ -38,7 +38,7 @@ use crate::{
     discovery::HostAdvertiser,
     files, session, storage, tls,
     trust::{load_or_create_identity, PairingPrompt, TrustStore},
-    HostBackend, HostError, LiveHostBackend,
+    FileAccess, HostBackend, HostError, LiveHostBackend,
 };
 
 /// Room for a 15 MiB clipboard image in base64.
@@ -55,8 +55,7 @@ pub struct HostConfig {
     pub device_name: String,
     /// More names for the certificate, if it doesn't exist yet.
     pub extra_hosts: Vec<String>,
-    /// The folder clients can list, download from and upload to. Created if missing.
-    pub files_root: PathBuf,
+    pub files: FileAccess,
     /// Announce the host on the LAN. Never done when bound to a loopback address.
     pub advertise: bool,
     /// Where unknown clients that ask to pair are sent.
@@ -67,7 +66,7 @@ pub struct HostConfig {
 impl HostConfig {
     pub fn new(data_dir: PathBuf, pairing: mpsc::Sender<PairingPrompt>) -> Self {
         Self {
-            files_root: data_dir.join("files"),
+            files: FileAccess::FullSystem,
             data_dir,
             bind_addr: (Ipv4Addr::UNSPECIFIED, 7890).into(),
             device_name: gethostname::gethostname().to_string_lossy().into_owned(),
@@ -102,7 +101,8 @@ pub(crate) struct Host {
     pub identity: DeviceIdentity,
     pub device_name: String,
     pub trust: Arc<TrustStore>,
-    pub files_root: PathBuf,
+    /// A folder in it is resolved, so that resolved client paths can be compared with it.
+    pub files: FileAccess,
     pub backend: Arc<dyn HostBackend>,
     pub pairing: mpsc::Sender<PairingPrompt>,
     pub live: Mutex<Vec<Live>>,
@@ -126,12 +126,13 @@ impl HostServer {
         let identity = load_or_create_identity(&config.data_dir)?;
         let trust = Arc::new(TrustStore::load(&config.data_dir)?);
         let tls = tls::load_or_create(&config.data_dir, &config.extra_hosts)?;
-        std::fs::create_dir_all(&config.files_root).map_err(storage::error(&config.files_root))?;
-        // Resolved once, so that resolved client paths can be compared with it.
-        let files_root = config
-            .files_root
-            .canonicalize()
-            .map_err(storage::error(&config.files_root))?;
+        let files = match config.files {
+            FileAccess::FullSystem => FileAccess::FullSystem,
+            FileAccess::Jailed(root) => {
+                let resolved = std::fs::create_dir_all(&root).and_then(|()| root.canonicalize());
+                FileAccess::Jailed(resolved.map_err(storage::error(&root))?)
+            }
+        };
 
         let bind_error = |source: io::Error| HostError::Bind {
             addr: config.bind_addr,
@@ -155,7 +156,7 @@ impl HostServer {
             identity,
             device_name,
             trust,
-            files_root,
+            files,
             backend: config.backend,
             pairing: config.pairing,
             live: Mutex::default(),

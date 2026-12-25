@@ -2,7 +2,7 @@
 
 use iris_host::{
     cli::{Mode, Options, USAGE},
-    default_data_dir, HostConfig, HostServer,
+    default_data_dir, FileAccess, HostConfig, HostServer,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -59,7 +59,7 @@ async fn run(options: Options) -> Result<()> {
         config.device_name = name;
     }
     if let Some(files_root) = options.files_root {
-        config.files_root = files_root;
+        config.files = FileAccess::Jailed(files_root);
     }
 
     let host = HostServer::start(config).await?;

@@ -2,9 +2,9 @@
 //! [`backends`](crate::backends) implements. Everything left out of [`Integrations`] shows as
 //! unavailable in the UI.
 
-use std::path::Path;
 use std::sync::Arc;
 
+use iris_host::FileAccess;
 use iris_proto::frame::BinaryFrame;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -40,8 +40,8 @@ pub type DecoderFactory = Arc<dyn Fn() -> Result<Box<dyn FrameReceiver>, String>
 /// Sharing this device. The UI thread calls these, so they must return at once and report
 /// through events.
 pub trait HostBackendBridge {
-    /// The folder that viewers browse, and where their uploads go.
-    fn shared_folder(&self) -> &Path;
+    /// What viewers can browse, download and upload.
+    fn file_access(&self) -> &FileAccess;
     /// Called once at startup. Expected right away: `TrustedClients`. On Windows,
     /// `WindowsService` follows, and again whenever it changes.
     fn subscribe(&self, events: UnboundedSender<HostEvent>);

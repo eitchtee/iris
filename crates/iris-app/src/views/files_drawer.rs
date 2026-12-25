@@ -19,22 +19,65 @@ const TOAST_TIME: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     pub name: String,
+    /// Names it in requests.
+    pub path: String,
     pub is_dir: bool,
     pub size: u64,
 }
 
-/// Remote paths are folder names from the host's top level, so no separator is assumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shortcut {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub current_path: String,
+    /// `None` at the top.
+    pub parent_path: Option<String>,
+    pub shortcuts: Vec<Shortcut>,
+    pub entries: Vec<FileEntry>,
+}
+
+/// Remote paths are in the host's own style. An empty one is its list of drives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileTransferRequest {
-    List(Vec<String>),
+    List(String),
     Upload {
         from: PathBuf,
-        to_folder: Vec<String>,
+        to_folder: String,
     },
+    /// Under a name that is still free in `to_folder`.
     Download {
-        from: Vec<String>,
-        to: PathBuf,
+        from: FileEntry,
+        to_folder: PathBuf,
     },
+}
+
+/// The remote path of `name` in `folder`.
+pub fn join_remote(folder: &str, name: &str) -> Result<String, String> {
+    if folder.is_empty() {
+        return Err("Open a drive or folder on the host first".into());
+    }
+    let windows = folder.starts_with(r"\\") || folder.get(1..3) == Some(r":\");
+    // Would name something else there.
+    if windows && name.contains(['\\', '/', ':']) {
+        return Err("Windows does not allow this file name".into());
+    }
+    let separator = if windows { '\\' } else { '/' };
+    let folder = folder.strip_suffix(separator).unwrap_or(folder);
+    Ok(format!("{folder}{separator}{name}"))
+}
+
+/// What to call a remote folder.
+pub fn folder_label(path: &str) -> &str {
+    match path {
+        "" => "Drives",
+        // Of hosts that share a single folder.
+        "." => "Shared folder",
+        path => path,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,16 +89,15 @@ pub enum Direction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileTransferEvent {
     Listed {
-        path: Vec<String>,
-        entries: Result<Vec<FileEntry>, String>,
+        /// As requested.
+        path: String,
+        listing: Result<Listing, String>,
     },
     Started {
         id: u64,
         name: String,
         direction: Direction,
         total_bytes: u64,
-        /// Remote folder of an upload, local path of a download.
-        destination: String,
     },
     Progress {
         id: u64,
@@ -63,7 +105,8 @@ pub enum FileTransferEvent {
     },
     Ended {
         id: u64,
-        result: Result<(), String>,
+        /// Remote folder of an upload, local path of a download.
+        result: Result<String, String>,
     },
 }
 
@@ -74,28 +117,25 @@ struct Transfer {
     direction: Direction,
     done_bytes: u64,
     total_bytes: u64,
-    destination: String,
-    result: Option<Result<(), String>>,
+    result: Option<Result<String, String>>,
 }
 
 impl Transfer {
     fn fraction(&self) -> f32 {
         match (&self.result, self.total_bytes) {
-            (Some(Ok(())), _) => 1.0,
+            (Some(Ok(_)), _) => 1.0,
             (_, 0) => 0.0,
             (_, total) => (self.done_bytes as f32 / total as f32).min(1.0),
         }
     }
 
-    fn end(&mut self, result: Result<(), String>) -> Toast {
-        let Self {
-            name, destination, ..
-        } = self;
+    fn end(&mut self, result: Result<String, String>) -> Toast {
+        let name = &self.name;
         let toast = Toast {
             failed: result.is_err(),
             text: match (&result, self.direction) {
-                (Ok(()), Direction::Upload) => format!("Uploaded {name} to {destination}"),
-                (Ok(()), Direction::Download) => format!("Downloaded to {destination}"),
+                (Ok(destination), Direction::Upload) => format!("Uploaded {name} to {destination}"),
+                (Ok(destination), Direction::Download) => format!("Downloaded to {destination}"),
                 (Err(error), Direction::Upload) => format!("Could not upload {name}: {error}"),
                 (Err(error), Direction::Download) => format!("Could not download {name}: {error}"),
             },
@@ -113,18 +153,25 @@ struct Toast {
 
 #[derive(Default)]
 struct DrawerState {
-    path: Vec<String>,
+    path: String,
+    /// Where "up" leads. The folder it came from until the host has answered.
+    parent: Option<String>,
+    shortcuts: Vec<Shortcut>,
+    /// The first listing only tells where the home folder is.
+    started: bool,
     /// `None` while loading.
     entries: Option<Result<Vec<FileEntry>, String>>,
-    /// Name of the chosen file in the current folder.
-    selected: Option<String>,
+    /// The chosen file in the current folder.
+    selected: Option<FileEntry>,
     transfers: Vec<Transfer>,
     toast: Option<Toast>,
 }
 
 impl DrawerState {
-    fn go_to(&mut self, path: Vec<String>) {
-        self.path = path;
+    fn go_to(&mut self, path: String) {
+        if path != self.path {
+            self.parent = Some(std::mem::replace(&mut self.path, path));
+        }
         self.entries = None;
         self.selected = None;
     }
@@ -134,20 +181,37 @@ impl DrawerState {
         match event {
             // A late answer for a folder the user already left.
             FileTransferEvent::Listed { path, .. } if path != self.path => {}
-            FileTransferEvent::Listed { entries, .. } => self.entries = Some(entries),
+            FileTransferEvent::Listed {
+                listing: Err(error),
+                ..
+            } => self.entries = Some(Err(error)),
+            FileTransferEvent::Listed {
+                listing: Ok(listing),
+                ..
+            } => {
+                self.path = listing.current_path;
+                self.parent = listing.parent_path;
+                self.shortcuts = listing.shortcuts;
+                self.entries = Some(Ok(listing.entries));
+                if !std::mem::replace(&mut self.started, true) {
+                    let home = self.shortcuts.iter().find(|place| place.label == "Home");
+                    if let Some(home) = home.map(|place| place.path.clone()) {
+                        self.go_to(home);
+                        return true;
+                    }
+                }
+            }
             FileTransferEvent::Started {
                 id,
                 name,
                 direction,
                 total_bytes,
-                destination,
             } => self.transfers.push(Transfer {
                 id,
                 name,
                 direction,
                 done_bytes: 0,
                 total_bytes,
-                destination,
                 result: None,
             }),
             FileTransferEvent::Progress { id, done_bytes } => {
@@ -217,7 +281,7 @@ impl FilesDrawer {
                 }
             }),
         };
-        drawer.request(FileTransferRequest::List(Vec::new()));
+        drawer.request(FileTransferRequest::List(String::new()));
         drawer
     }
 
@@ -227,7 +291,7 @@ impl FilesDrawer {
         }
     }
 
-    fn open_folder(&mut self, path: Vec<String>, cx: &mut Context<Self>) {
+    fn open_folder(&mut self, path: String, cx: &mut Context<Self>) {
         self.state.go_to(path.clone());
         self.request(FileTransferRequest::List(path));
         cx.notify();
@@ -270,7 +334,7 @@ impl FilesDrawer {
         self.upload_all(dropped.paths().to_vec(), self.state.path.clone(), cx);
     }
 
-    fn upload_all(&mut self, files: Vec<PathBuf>, to: Vec<String>, cx: &mut Context<Self>) {
+    fn upload_all(&mut self, files: Vec<PathBuf>, to: String, cx: &mut Context<Self>) {
         self.dismiss_toast(cx);
         for from in files {
             let to_folder = to.clone();
@@ -297,23 +361,12 @@ impl FilesDrawer {
         .detach();
     }
 
-    fn download(&mut self, name: String, cx: &mut Context<Self>) {
-        let mut from = self.state.path.clone();
-        from.push(name.clone());
-        let folder = dirs::download_dir().unwrap_or_default();
-        let picked = cx.prompt_for_new_path(&folder, Some(&name));
-        cx.spawn(async move |this, cx| {
-            let Ok(picked) = picked.await else { return };
-            let _ = this.update(cx, |this, cx| match picked {
-                Ok(Some(to)) => {
-                    this.dismiss_toast(cx);
-                    this.request(FileTransferRequest::Download { from, to });
-                }
-                Ok(None) => {}
-                Err(error) => this.fail(error.to_string(), cx),
-            });
-        })
-        .detach();
+    fn download(&mut self, from: FileEntry, cx: &mut Context<Self>) {
+        let Some(to_folder) = dirs::download_dir() else {
+            return self.fail("This computer has no Downloads folder".into(), cx);
+        };
+        self.dismiss_toast(cx);
+        self.request(FileTransferRequest::Download { from, to_folder });
     }
 
     fn fail(&mut self, error: String, cx: &mut Context<Self>) {
@@ -325,46 +378,56 @@ impl FilesDrawer {
         cx.notify();
     }
 
-    fn breadcrumbs(&self, cx: &mut Context<Self>) -> Div {
-        let names = std::iter::once("Host").chain(self.state.path.iter().map(String::as_str));
+    /// Where the drawer is, and the ways out of there.
+    fn places(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.state;
+        let shortcuts = state.shortcuts.iter().enumerate().map(|(index, place)| {
+            let kind = if place.path == state.path {
+                ButtonKind::On
+            } else {
+                ButtonKind::Secondary
+            };
+            let path = place.path.clone();
+            button(("shortcut", index), place.label.clone(), kind, true)
+                .h(px(24.))
+                .px_2()
+                .text_size(px(12.))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_folder(path.clone(), cx)))
+        });
+        let up = state.parent.clone();
         div()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .children(names.enumerate().map(|(depth, name)| {
-                let path = self.state.path[..depth].to_vec();
-                let here = depth == self.state.path.len();
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .child(div().flex().flex_wrap().gap_1().children(shortcuts))
+            .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .when(depth > 0, |crumb| crumb.child(ui::muted("/")))
+                    .gap_2()
+                    .child(
+                        button("up", "Up (..)", ButtonKind::Secondary, up.is_some()).when_some(
+                            up,
+                            |button, path| {
+                                button.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_folder(path.clone(), cx);
+                                }))
+                            },
+                        ),
+                    )
                     .child(
                         div()
-                            .id(("crumb", depth))
-                            .role(Role::Link)
-                            .aria_label(name.to_owned())
-                            .tab_index(0)
-                            .px_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(theme::SURFACE))
-                            .cursor_pointer()
-                            .text_color(rgb(if here { theme::TEXT } else { theme::MUTED }))
-                            .hover(|style| style.bg(rgb(theme::RAISED)))
-                            .focus_visible(|style| style.border_color(rgb(theme::ACCENT)))
-                            .child(name.to_owned())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_folder(path.clone(), cx);
-                            })),
-                    )
-            }))
+                            .flex_1()
+                            .min_w_0()
+                            .child(folder_label(&state.path).to_owned()),
+                    ),
+            )
     }
 
     fn entries(&self, entries: &[FileEntry], cx: &mut Context<Self>) -> Div {
         div().children(entries.iter().enumerate().map(|(index, entry)| {
-            let selected = self.state.selected.as_ref() == Some(&entry.name);
+            let selected = self.state.selected.as_ref() == Some(entry);
             let clicked = entry.clone();
             row(index == 0)
                 .id(("entry", index))
@@ -391,11 +454,9 @@ impl FilesDrawer {
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if clicked.is_dir {
-                        let mut path = this.state.path.clone();
-                        path.push(clicked.name.clone());
-                        this.open_folder(path, cx);
+                        this.open_folder(clicked.path.clone(), cx);
                     } else {
-                        this.state.selected = Some(clicked.name.clone());
+                        this.state.selected = Some(clicked.clone());
                         cx.notify();
                     }
                 }))
@@ -423,7 +484,7 @@ impl FilesDrawer {
                             ),
                             theme::ACCENT,
                         ),
-                        Some(Ok(())) => ("Done".into(), theme::ONLINE),
+                        Some(Ok(_)) => ("Done".into(), theme::ONLINE),
                         Some(Err(error)) => (error.clone(), theme::DANGER),
                     };
                     row(index == 0)
@@ -454,11 +515,28 @@ impl FilesDrawer {
 impl Render for FilesDrawer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let available = self.available();
+        let can_upload = available && !self.state.path.is_empty();
+        let hint = if can_upload {
+            let folder = folder_label(&self.state.path);
+            format!("Drop files here or click Upload → {folder}")
+        } else {
+            "Open a drive or folder to upload files to it.".into()
+        };
         let selected = self.state.selected.clone();
         let list = match &self.state.entries {
             _ if !available => ui::muted("File transfer is not available with this host.").p_4(),
             None => ui::muted("Loading…").p_4(),
-            Some(Err(error)) => ui::muted(error.clone()).p_4(),
+            Some(Err(error)) => ui::muted(error.clone())
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_3()
+                .p_4()
+                .child(
+                    button("retry", "Try again", ButtonKind::Secondary, true).on_click(
+                        cx.listener(|this, _, _, cx| this.open_folder(this.state.path.clone(), cx)),
+                    ),
+                ),
             Some(Ok(entries)) if entries.is_empty() => ui::muted("This folder is empty.").p_4(),
             Some(Ok(entries)) => self.entries(entries, cx),
         };
@@ -473,16 +551,18 @@ impl Render for FilesDrawer {
             .bg(rgb(theme::SURFACE))
             .border_l_1()
             .border_color(rgb(theme::BORDER))
+            .when(can_upload, |drawer| {
+                drawer.drag_over::<ExternalPaths>(|style, _, _, _| {
+                    style
+                        .bg(rgb(theme::RAISED))
+                        .border_color(rgb(theme::ACCENT))
+                })
+            })
             .when(available, |drawer| {
                 drawer
-                    .drag_over::<ExternalPaths>(|style, _, _, _| {
-                        style
-                            .bg(rgb(theme::RAISED))
-                            .border_color(rgb(theme::ACCENT))
-                    })
                     .on_drop(cx.listener(|this, dropped, _, cx| this.drop_files(dropped, cx)))
+                    .child(self.places(cx))
             })
-            .child(div().p_3().child(self.breadcrumbs(cx)))
             .child(
                 div()
                     .id("entries")
@@ -501,9 +581,7 @@ impl Render for FilesDrawer {
                     .overflow_y_scroll()
                     .child(self.transfers()),
             )
-            .when(available, |drawer| {
-                drawer.child(ui::muted("Drop files here to upload them to this folder.").px_3())
-            })
+            .when(available, |drawer| drawer.child(ui::muted(hint).px_3()))
             .child(
                 div()
                     .flex()
@@ -517,15 +595,15 @@ impl Render for FilesDrawer {
                             ButtonKind::Secondary,
                             selected.is_some(),
                         )
-                        .when_some(selected, |button, name| {
+                        .when_some(selected, |button, file| {
                             button.on_click(cx.listener(move |this, _, _, cx| {
-                                this.download(name.clone(), cx);
+                                this.download(file.clone(), cx);
                             }))
                         }),
                     )
                     .child(
-                        button("upload", "Upload", ButtonKind::Primary, available)
-                            .when(available, |button| {
+                        button("upload", "Upload", ButtonKind::Primary, can_upload)
+                            .when(can_upload, |button| {
                                 button.on_click(cx.listener(|this, _, _, cx| this.upload(cx)))
                             }),
                     ),
@@ -552,22 +630,125 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui::TestAppContext;
+
     use super::*;
+
+    fn listing(current: &str, parent: Option<&str>) -> Listing {
+        let place = |label: &str, path: &str| Shortcut {
+            label: label.into(),
+            path: path.into(),
+        };
+        Listing {
+            current_path: current.into(),
+            parent_path: parent.map(String::from),
+            shortcuts: vec![place("Drives", ""), place("Home", r"C:\Users\me")],
+            entries: vec![],
+        }
+    }
+
+    #[test]
+    fn remote_paths_follow_the_style_of_the_host() {
+        for (folder, joined) in [
+            (r"C:\Users\Trotta", r"C:\Users\Trotta\pic.png"),
+            (r"C:\", r"C:\pic.png"),
+            (r"\\nas\share\", r"\\nas\share\pic.png"),
+            ("/Users/foo", "/Users/foo/pic.png"),
+            ("/", "/pic.png"),
+            (".", "./pic.png"),
+        ] {
+            assert_eq!(join_remote(folder, "pic.png"), Ok(joined.into()));
+        }
+        let refused = join_remote("", "pic.png").unwrap_err();
+        assert_eq!(refused, "Open a drive or folder on the host first");
+        assert!(join_remote(r"C:\", r"a\b").is_err());
+        assert_eq!(join_remote("/", r"a\b"), Ok(r"/a\b".into()));
+    }
 
     #[test]
     fn late_listings_are_ignored() {
         let mut state = DrawerState::default();
-        state.go_to(vec!["Documents".into()]);
+        state.go_to("/Documents".into());
         state.apply(FileTransferEvent::Listed {
-            path: vec![],
-            entries: Ok(vec![]),
+            path: "".into(),
+            listing: Ok(listing("/", None)),
         });
         assert_eq!(state.entries, None);
         state.apply(FileTransferEvent::Listed {
-            path: vec!["Documents".into()],
-            entries: Err("Access denied".into()),
+            path: "/Documents".into(),
+            listing: Err("Access denied".into()),
         });
         assert_eq!(state.entries, Some(Err("Access denied".into())));
+    }
+
+    /// Stands in for a host that answers when told to.
+    #[derive(Clone, Default)]
+    struct FakeHost {
+        requests: Rc<RefCell<Vec<FileTransferRequest>>>,
+        events: Rc<RefCell<Option<mpsc::UnboundedSender<FileTransferEvent>>>>,
+    }
+
+    impl FileTransferBridge for FakeHost {
+        fn open(
+            &self,
+            _: FileSession,
+            events: mpsc::UnboundedSender<FileTransferEvent>,
+        ) -> FileRequests {
+            *self.events.borrow_mut() = Some(events);
+            let requests = self.requests.clone();
+            Box::new(move |request| requests.borrow_mut().push(request))
+        }
+    }
+
+    #[gpui::test]
+    fn browsing_starts_at_home_and_goes_up_to_the_drives(cx: &mut TestAppContext) {
+        let host = FakeHost::default();
+        let session = FileSession {
+            address: "desk:7890".into(),
+            cert_sha256: [0; 32],
+            token: "t0k".into(),
+        };
+        let drawer = cx.new(|cx| FilesDrawer::new(Some((&host, session)), cx));
+        // Checks what was asked for, and answers.
+        let answer = |cx: &mut TestAppContext, path: &str, listing: Result<Listing, String>| {
+            let asked = std::mem::take(&mut *host.requests.borrow_mut());
+            assert_eq!(asked, [FileTransferRequest::List(path.into())]);
+            let path = path.into();
+            let event = FileTransferEvent::Listed { path, listing };
+            host.events.borrow().as_ref().unwrap().send(event).unwrap();
+            cx.run_until_parked();
+        };
+        let up = |cx: &mut TestAppContext| {
+            drawer.update(cx, |drawer, cx| {
+                let parent = drawer.state.parent.clone().expect("a way up");
+                drawer.open_folder(parent, cx);
+            });
+        };
+
+        let home = r"C:\Users\me";
+        answer(cx, "", Ok(listing("", None)));
+        answer(cx, home, Ok(listing(home, Some(r"C:\Users"))));
+        up(cx);
+        answer(cx, r"C:\Users", Ok(listing(r"C:\Users", Some(r"C:\"))));
+        up(cx);
+        answer(cx, r"C:\", Ok(listing(r"C:\", Some(""))));
+        up(cx);
+        answer(cx, "", Ok(listing("", None)));
+        drawer.read_with(cx, |drawer, _| {
+            assert_eq!(drawer.state.parent, None);
+            assert_eq!(folder_label(&drawer.state.path), "Drives");
+        });
+
+        // A folder that cannot be read leads back.
+        drawer.update(cx, |drawer, cx| {
+            let home = drawer.state.shortcuts[1].path.clone();
+            drawer.open_folder(home, cx);
+        });
+        answer(cx, home, Err("access denied".into()));
+        up(cx);
+        answer(cx, "", Ok(listing("", None)));
     }
 
     #[test]
@@ -579,7 +760,6 @@ mod tests {
                 name: "a.txt".into(),
                 direction,
                 total_bytes: 200,
-                destination: "Documents".into(),
             });
         }
         state.apply(FileTransferEvent::Progress {
@@ -590,23 +770,22 @@ mod tests {
         assert_eq!(state.transfers[1].fraction(), 0.0);
 
         let ended = |id, result| FileTransferEvent::Ended { id, result };
-        assert!(state.apply(ended(1, Ok(()))));
+        assert!(state.apply(ended(1, Ok("Documents".into()))));
         assert_eq!(state.transfers[0].fraction(), 1.0);
-        assert!(!state.apply(ended(2, Ok(()))));
+        assert!(!state.apply(ended(2, Ok("a.txt".into()))));
     }
 
     #[test]
     fn toasts_tell_how_transfers_ended() {
         let mut state = DrawerState::default();
-        let mut end = |id, direction, destination: &str, result: Result<(), &str>| {
+        let mut end = |id, direction, result: Result<&str, &str>| {
             state.apply(FileTransferEvent::Started {
                 id,
                 name: "a.txt".into(),
                 direction,
                 total_bytes: 1,
-                destination: destination.into(),
             });
-            let result = result.map_err(String::from);
+            let result = result.map(String::from).map_err(String::from);
             state.apply(FileTransferEvent::Ended { id, result });
             state.toast.clone().unwrap()
         };
@@ -615,21 +794,18 @@ mod tests {
             failed,
         };
         assert_eq!(
-            end(1, Direction::Download, "C:/Downloads/a.txt", Ok(())),
+            end(1, Direction::Download, Ok("C:/Downloads/a.txt")),
             toast("Downloaded to C:/Downloads/a.txt", false)
         );
         assert_eq!(
-            end(2, Direction::Upload, "Documents", Ok(())),
+            end(2, Direction::Upload, Ok("Documents")),
             toast("Uploaded a.txt to Documents", false)
         );
         let failure = toast("Could not upload a.txt: it exists", true);
-        assert_eq!(
-            end(3, Direction::Upload, "Documents", Err("it exists")),
-            failure
-        );
-        assert_eq!(end(4, Direction::Upload, "Documents", Ok(())), failure);
+        assert_eq!(end(3, Direction::Upload, Err("it exists")), failure);
+        assert_eq!(end(4, Direction::Upload, Ok("Documents")), failure);
         let newer = toast("Could not download a.txt: gone", true);
-        assert_eq!(end(5, Direction::Download, "", Err("gone")), newer);
+        assert_eq!(end(5, Direction::Download, Err("gone")), newer);
     }
 
     #[test]

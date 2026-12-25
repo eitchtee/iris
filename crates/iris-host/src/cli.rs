@@ -7,7 +7,7 @@ Usage: iris-host [options]
   --port <port>            TCP port to listen on (default: 7890)
   --name <name>            Name shown to clients (default: the computer's)
   --data-dir <dir>         Where the identity, certificate and pairings are kept
-  --files-root <dir>       Folder shared with clients (default: files in the data directory)
+  --files-root <dir>       Limit file transfer to this folder (default: the whole system)
   --auto-approve-pairing   Pair with every client that asks. Anyone who can reach the
                            port then controls this computer: use it for testing only.
 

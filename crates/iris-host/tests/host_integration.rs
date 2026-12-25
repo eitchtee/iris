@@ -10,8 +10,8 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use iris_host::{
-    tls::certificate_fingerprint, CapturedFrame, CapturedPlane, FrameSource, HostBackend,
-    HostConfig, HostError, HostHandle, HostServer, LiveHostBackend, PairingPrompt,
+    tls::certificate_fingerprint, CapturedFrame, CapturedPlane, FileAccess, FrameSource,
+    HostBackend, HostConfig, HostError, HostHandle, HostServer, LiveHostBackend, PairingPrompt,
 };
 use iris_proto::{
     auth::{content_sha256, DeviceIdentity},
@@ -158,12 +158,18 @@ struct Fixture {
 }
 
 async fn start_in(dir: tempfile::TempDir) -> Fixture {
+    let files = FileAccess::Jailed(dir.path().join("files"));
+    start_with(dir, files).await
+}
+
+async fn start_with(dir: tempfile::TempDir, files: FileAccess) -> Fixture {
     let (pairing, prompts) = mpsc::channel(4);
     let backend = Arc::new(TestBackend::default());
     let mut config = HostConfig::new(dir.path().into(), pairing);
     config.bind_addr = ([127, 0, 0, 1], 0).into();
     config.device_name = "Desk".into();
     config.backend = backend.clone();
+    config.files = files;
     Fixture {
         host: HostServer::start(config).await.unwrap(),
         backend,
@@ -1033,6 +1039,10 @@ async fn files_need_a_token_and_stay_in_the_shared_folder() {
     assert_eq!(entries[0]["name"], "a b.txt");
     assert_eq!(entries[0]["size"], 5);
     assert_eq!(entries[0]["is_dir"], false);
+    assert_eq!(entries[0]["path"], "sub/a b.txt");
+    assert_eq!(list["current_path"], "sub");
+    assert_eq!(list["parent_path"], ".");
+    assert_eq!(list["shortcuts"], serde_json::json!([]));
 
     for (request, status) in [
         ("GET /files/download?path=../../etc/passwd", 403),
@@ -1060,6 +1070,72 @@ async fn files_need_a_token_and_stay_in_the_shared_folder() {
     }
     let (_, list) = http(host, "GET /files/list", token, "").await;
     assert!(!list.contains("out"), "{list}");
+}
+
+#[tokio::test]
+async fn full_access_reaches_the_whole_system() {
+    let f = start_with(tempfile::tempdir().unwrap(), FileAccess::FullSystem).await;
+    let (_client, token) = Client::paired(&f).await;
+    let token = Some(token.as_str());
+    let host = &f.host;
+    let outside = tempfile::tempdir().unwrap();
+    let text = |path: &Path| path.display().to_string();
+    let url = |action: &str, path: &str| {
+        let path: String = path.bytes().map(|b| format!("%{b:02x}")).collect();
+        format!("{action}?path={path}")
+    };
+    let list = async |path: &str| {
+        let request = url("GET /files/list", path);
+        let (status, listing) = http(host, &request, token, "").await;
+        assert_eq!(status, 200, "{path}: {listing}");
+        serde_json::from_str::<Value>(&listing).unwrap()
+    };
+
+    for folder in ["b", "C"] {
+        std::fs::create_dir(outside.path().join(folder)).unwrap();
+    }
+    let gone = tempfile::tempdir().unwrap();
+    link(gone.path(), &outside.path().join("broken"));
+    drop(gone);
+    for name in ["Z.txt", "a.txt"] {
+        let request = url("PUT /files/upload", &text(&outside.path().join(name)));
+        assert_eq!(http(host, &request, token, "hello").await.0, 201);
+        assert_eq!(http(host, &request, token, "other").await.0, 409);
+        let request = url("GET /files/download", &text(&outside.path().join(name)));
+        let kept = http(host, &request, token, "").await;
+        assert_eq!(kept, (200, "hello".into()));
+    }
+
+    let here = list(&text(outside.path())).await;
+    assert_eq!(here["current_path"], text(outside.path()));
+    assert_eq!(here["parent_path"], text(outside.path().parent().unwrap()));
+    let entries = here["entries"].as_array().unwrap();
+    let names: Vec<_> = entries
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["b", "C", "a.txt", "Z.txt"]);
+    assert_eq!(entries[0]["path"], text(&outside.path().join("b")));
+
+    let top = list("").await;
+    assert_eq!(top["parent_path"], Value::Null);
+    let top_path = if cfg!(windows) { "" } else { "/" };
+    assert_eq!(top["current_path"], top_path);
+    assert_eq!(top["shortcuts"][0]["label"], "Drives");
+    assert_eq!(top["shortcuts"][1]["label"], "Home");
+    assert!(!top["entries"].as_array().unwrap().is_empty());
+
+    for (action, path, status) in [
+        ("GET /files/download", text(outside.path()), 400),
+        ("GET /files/download", text(&outside.path().join("no")), 404),
+        ("GET /files/list", text(&outside.path().join("no")), 404),
+        ("PUT /files/upload", text(&outside.path().join("no/x")), 404),
+        ("GET /files/list", "relative".into(), 400),
+        ("PUT /files/upload", String::new(), 400),
+    ] {
+        let answer = http(host, &url(action, &path), token, "x").await;
+        assert_eq!(answer.0, status, "{action} {path}");
+    }
 }
 
 #[tokio::test]

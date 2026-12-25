@@ -15,7 +15,7 @@ account or a relay server.
 | **Game mode** | Pointer lock, raw mouse movement and physical keys (HID scancodes) |
 | **Hotkey capture** | Alt+Tab, Cmd+Space and other OS shortcuts go to the host; Ctrl+Alt+Shift+G gives them back |
 | **Clipboard** | Text and images, in both directions |
-| **File transfer** | Browse, upload to and download from the host's shared folder |
+| **File transfer** | Browse all drives and folders of the host, and upload and download anywhere on it |
 | **Remote unlock** | Wake the display and unlock [Windows](docs/WINDOWS_UNLOCK.md) and [macOS](docs/MACOS_UNLOCK.md) hosts, with an optional service |
 | **Discovery and pairing** | Finds hosts on the LAN over mDNS; each device proves an Ed25519 identity that the host approves once |
 | **Hardware video** | H.264 through Media Foundation on Windows and VideoToolbox on macOS |

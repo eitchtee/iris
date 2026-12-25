@@ -3052,6 +3052,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
+ "dirs",
  "env_logger",
  "futures-util",
  "gethostname",

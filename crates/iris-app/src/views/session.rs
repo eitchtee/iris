@@ -1798,12 +1798,12 @@ mod tests {
         for x in [100., 700.] {
             drop_at(cx, x);
         }
-        let list = FileTransferRequest::List(vec![]);
+        let list = FileTransferRequest::List(String::new());
         assert_eq!(requests.try_recv(), Ok(list));
         for from in ["a.txt", "b.txt", "a.txt", "b.txt"] {
             let upload = FileTransferRequest::Upload {
                 from: from.into(),
-                to_folder: vec![],
+                to_folder: String::new(),
             };
             assert_eq!(requests.try_recv(), Ok(upload));
         }

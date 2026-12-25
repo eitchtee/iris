@@ -71,8 +71,9 @@ Only the console session is shared, not Remote Desktop sessions.
   normal users can write to: whoever replaces the file becomes `LocalSystem`.
 - `%ProgramData%\Iris` holds the private key and the pairings. The script gives access only to
   `LocalSystem` and administrators, and refuses a folder it did not make. The service does not
-  start without the folder. Files that clients upload are in `files` there, so opening them needs
-  administrator rights too.
+  start without the folder.
+- Clients can read and add files as `LocalSystem`, also while nobody is signed in. `--files-root`
+  limits them to one folder.
 - Never install the service with `--auto-approve-pairing`.
 - The script sets `SoftwareSASGeneration` to 3, which lets every service and accessibility program
   send Ctrl+Alt+Del, not only Iris. A group policy from your organization can override it.

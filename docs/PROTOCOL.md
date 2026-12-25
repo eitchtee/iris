@@ -182,16 +182,25 @@ one from the peer.
 
 ## File transfer
 
-Files move over HTTPS on the same port as the session, below the host's shared folder. Each request
-needs `Authorization: Bearer <session_token>`, with the token from `accepted`. The token stops
-working when its session ends. `path` is relative to the shared folder, separated by `/` and
-URL-encoded.
+Files move over HTTPS on the same port as the session. Each request needs
+`Authorization: Bearer <session_token>`, with the token from `accepted`. The token stops working
+when its session ends.
+
+`path` is URL-encoded. It is an absolute path in the host's own style, such as `C:\Users\me` or
+`/Users/me`, without `..`. An empty path lists the drives on Windows and `/` elsewhere. A host
+started with `--files-root` gives access to that folder only. Paths are then relative to it and
+separated by `/`; `.` or an empty path is the folder itself.
 
 | Request | Answer |
 | --- | --- |
-| `GET /files/list?path=` | `{"entries": [{"name", "is_dir", "size", "modified_unix"}]}` |
+| `GET /files/list?path=` | `{"current_path", "parent_path", "shortcuts": [{"label", "path"}], "entries": [{"name", "path", "is_dir", "size", "modified_unix"}]}` |
 | `GET /files/download?path=` | The file |
 | `PUT /files/upload?path=` | `201`. The body becomes a new file; an existing one gives `409`. |
+
+Folders come before files. Entries that the host cannot read are left out. `parent_path` is `null` at
+the top. `shortcuts` has those of `Drives`, `Home`, `Desktop`, `Downloads` and `Documents` that exist,
+and is empty for a single folder. Version 0.1.1 and older hosts always share a single folder, and
+send only `entries`, without `path`.
 
 Errors are `{"error": "<reason>"}` with a matching status code.
 

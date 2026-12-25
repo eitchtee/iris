@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use iris_host::trust::TrustStore;
-use iris_host::{HostConfig, HostError, HostHandle, HostServer, PairingPrompt};
+use iris_host::{FileAccess, HostConfig, HostError, HostHandle, HostServer, PairingPrompt};
 use iris_proto::auth::DeviceId;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -22,7 +22,7 @@ const TICK: Duration = Duration::from_millis(500);
 pub struct HostSettings {
     /// The app's own directory, so that the host has the identity the UI shows.
     pub data_dir: PathBuf,
-    pub files_root: PathBuf,
+    pub files: FileAccess,
     /// Hosts on a loopback address are not announced on the network.
     pub ip: IpAddr,
 }
@@ -38,18 +38,15 @@ enum Command {
 /// Hands every call to a task that owns the host.
 pub struct HostBridge {
     commands: UnboundedSender<Command>,
-    files_root: PathBuf,
+    files: FileAccess,
 }
 
 impl HostBridge {
     pub fn new(runtime: &Handle, settings: HostSettings) -> Self {
         let (commands, receiver) = mpsc::unbounded_channel();
-        let files_root = settings.files_root.clone();
+        let files = settings.files.clone();
         runtime.spawn(run(settings, receiver));
-        Self {
-            commands,
-            files_root,
-        }
+        Self { commands, files }
     }
 
     fn send(&self, command: Command) {
@@ -58,8 +55,8 @@ impl HostBridge {
 }
 
 impl HostBackendBridge for HostBridge {
-    fn shared_folder(&self) -> &Path {
-        &self.files_root
+    fn file_access(&self) -> &FileAccess {
+        &self.files
     }
 
     fn subscribe(&self, events: UnboundedSender<HostEvent>) {
@@ -245,7 +242,7 @@ impl Sharing {
     async fn start(&mut self, port: u16) {
         let settings = &self.settings;
         let mut config = HostConfig::new(settings.data_dir.clone(), self.pairing.clone());
-        config.files_root = settings.files_root.clone();
+        config.files = settings.files.clone();
         config.bind_addr = (settings.ip, port).into();
         match HostServer::start(config).await {
             Ok(host) => {

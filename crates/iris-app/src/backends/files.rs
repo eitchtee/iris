@@ -1,5 +1,6 @@
 //! File transfer over HTTPS with the host of a session.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
+use tempfile::NamedTempFile;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -27,7 +29,10 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::{tls_config, PinnedCert, STEP_TIMEOUT};
 use crate::integration::{FileRequests, FileSession, FileTransferBridge};
-use crate::views::files_drawer::{Direction, FileEntry, FileTransferEvent, FileTransferRequest};
+use crate::views::files_drawer::{
+    folder_label, join_remote, Direction, FileEntry, FileTransferEvent, FileTransferRequest,
+    Listing, Shortcut,
+};
 
 const PARALLEL_TRANSFERS: usize = 3;
 const CHUNK: usize = 256 << 10;
@@ -96,14 +101,16 @@ async fn handle(session: &FileSession, request: FileTransferRequest, progress: P
     let events = progress.events.clone();
     let result = match request {
         FileTransferRequest::List(path) => {
-            let entries = list(session, &path).await;
-            let _ = events.send(FileTransferEvent::Listed { path, entries });
+            let listing = list(session, &path).await;
+            let _ = events.send(FileTransferEvent::Listed { path, listing });
             return;
         }
         FileTransferRequest::Upload { from, to_folder } => {
-            upload(session, from, to_folder, progress).await
+            upload(session, from, &to_folder, progress).await
         }
-        FileTransferRequest::Download { from, to } => download(session, &from, &to, progress).await,
+        FileTransferRequest::Download { from, to_folder } => {
+            download(session, &from, &to_folder, progress).await
+        }
     };
     let _ = events.send(FileTransferEvent::Ended { id, result });
 }
@@ -116,13 +123,12 @@ struct Progress {
 }
 
 impl Progress {
-    fn start(&self, name: &str, direction: Direction, total_bytes: u64, destination: String) {
+    fn start(&self, name: &str, direction: Direction, total_bytes: u64) {
         let _ = self.events.send(FileTransferEvent::Started {
             id: self.id,
             name: name.into(),
             direction,
             total_bytes,
-            destination,
         });
     }
 
@@ -138,34 +144,71 @@ impl Progress {
     }
 }
 
-async fn list(session: &FileSession, path: &[String]) -> Result<Vec<FileEntry>, String> {
+async fn list(session: &FileSession, path: &str) -> Result<Listing, String> {
+    let answer = send(session, Method::GET, "list", path, None).await?;
+    read_listing(&read_json(answer.response).await?, path)
+}
+
+fn read_listing(json: &[u8], asked: &str) -> Result<Listing, String> {
     #[derive(Deserialize)]
-    struct Listing {
+    struct Answer {
+        current_path: Option<String>,
+        parent_path: Option<String>,
+        #[serde(default)]
+        shortcuts: Vec<Place>,
         entries: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Place {
+        label: String,
+        path: String,
     }
     #[derive(Deserialize)]
     struct Entry {
         name: String,
+        path: Option<String>,
         is_dir: bool,
         size: u64,
     }
-    let answer = send(session, Method::GET, "list", path, None).await?;
-    let json = read_json(answer.response).await?;
-    let listing: Listing = serde_json::from_slice(&json).map_err(message)?;
-    let entries = listing.entries.into_iter().map(|entry| FileEntry {
-        name: entry.name,
-        is_dir: entry.is_dir,
-        size: entry.size,
+    let answer: Answer = serde_json::from_slice(json).map_err(message)?;
+    let (current_path, parent_path) = match answer.current_path {
+        Some(current) => (current, answer.parent_path),
+        // Hosts up to version 0.1.1 share a single folder and do not tell where in it this is.
+        None if matches!(asked, "" | ".") => (".".into(), None),
+        None => {
+            let parent = asked.rsplit_once('/').map_or(".", |(parent, _)| parent);
+            (asked.into(), Some(parent.into()))
+        }
+    };
+    let entries = answer.entries.into_iter().map(|entry| {
+        Ok(FileEntry {
+            path: match entry.path {
+                Some(path) => path,
+                None => join_remote(&current_path, &entry.name)?,
+            },
+            name: entry.name,
+            is_dir: entry.is_dir,
+            size: entry.size,
+        })
     });
-    Ok(entries.collect())
+    let shortcuts = answer.shortcuts.into_iter().map(|place| Shortcut {
+        label: place.label,
+        path: place.path,
+    });
+    Ok(Listing {
+        entries: entries.collect::<Result<_, String>>()?,
+        shortcuts: shortcuts.collect(),
+        current_path,
+        parent_path,
+    })
 }
 
 async fn upload(
     session: &FileSession,
     from: PathBuf,
-    mut to: Vec<String>,
+    to_folder: &str,
     mut progress: Progress,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let name = from
         .file_name()
         .unwrap_or_default()
@@ -182,11 +225,10 @@ async fn upload(
     }
     .await;
     let size = opened.as_ref().map_or(0, |(_, size)| *size);
-    let destination = to.last().map_or("the host", String::as_str).to_owned();
-    progress.start(&name, Direction::Upload, size, destination);
+    progress.start(&name, Direction::Upload, size);
     let (file, size) = opened.map_err(message)?;
 
-    to.push(name);
+    let to = join_remote(to_folder, &name)?;
     // A file that grows meanwhile must not outrun its announced length.
     let chunks = ReaderStream::with_capacity(file.take(size), CHUNK).map(move |chunk| {
         let chunk = chunk?;
@@ -195,32 +237,54 @@ async fn upload(
     });
     let body = StreamBody::new(chunks).boxed_unsync();
     send(session, Method::PUT, "upload", &to, Some((body, size))).await?;
-    Ok(())
+    Ok(folder_label(to_folder).into())
 }
 
-/// Replaces `to` only once the whole file is here.
+/// `name` as a file name for this computer. The host chose it, so it must not lead elsewhere.
+fn local_name(name: &str) -> String {
+    let unsafe_char = |c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c);
+    let name = name.replace(unsafe_char, "_");
+    match name.trim_end_matches(['.', ' ']) {
+        "" => "download".into(),
+        name => name.into(),
+    }
+}
+
+/// Moves a finished download to `folder`, numbering its name if that is taken.
+fn save(mut temp: NamedTempFile, folder: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = local_name(name);
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name.as_str(), String::new()),
+    };
+    let mut to = folder.join(&name);
+    for number in 1.. {
+        match temp.persist_noclobber(&to) {
+            Ok(_) => break,
+            Err(taken) if taken.error.kind() == ErrorKind::AlreadyExists => temp = taken.file,
+            Err(failed) => return Err(message(failed)),
+        }
+        to = folder.join(format!("{stem} ({number}){extension}"));
+    }
+    Ok(to)
+}
+
+/// The file gets its name only once all of it is here.
 async fn download(
     session: &FileSession,
-    from: &[String],
-    to: &Path,
+    from: &FileEntry,
+    to_folder: &Path,
     mut progress: Progress,
-) -> Result<(), String> {
-    let answer = send(session, Method::GET, "download", from, None).await;
+) -> Result<String, String> {
+    let answer = send(session, Method::GET, "download", &from.path, None).await;
     let length = answer.as_ref().ok().and_then(|answer| {
         let length = answer.response.headers().get(CONTENT_LENGTH)?;
         length.to_str().ok()?.parse().ok()
     });
-    let name = from.last().map_or("", String::as_str);
-    progress.start(
-        name,
-        Direction::Download,
-        length.unwrap_or(0),
-        to.display().to_string(),
-    );
+    progress.start(&from.name, Direction::Download, length.unwrap_or(0));
     let mut answer = answer?;
 
-    let folder = to.parent().ok_or("Choose a file name")?;
-    let temp = tempfile::NamedTempFile::new_in(folder).map_err(message)?;
+    let temp = NamedTempFile::new_in(to_folder).map_err(message)?;
     let mut file = File::from_std(temp.reopen().map_err(message)?);
     while let Some(frame) = answer.response.frame().await {
         if let Ok(data) = frame.map_err(message)?.into_data() {
@@ -230,8 +294,8 @@ async fn download(
     }
     file.sync_all().await.map_err(message)?;
     drop(file);
-    temp.persist(to).map_err(message)?;
-    Ok(())
+    let saved = save(temp, to_folder, &from.name)?;
+    Ok(saved.display().to_string())
 }
 
 struct Answer {
@@ -245,10 +309,10 @@ async fn send(
     session: &FileSession,
     method: Method,
     action: &str,
-    path: &[String],
+    path: &str,
     body: Option<(Body, u64)>,
 ) -> Result<Answer, String> {
-    let path: String = form_urlencoded::byte_serialize(path.join("/").as_bytes()).collect();
+    let path: String = form_urlencoded::byte_serialize(path.as_bytes()).collect();
     let (body, length) = body.unwrap_or_else(|| {
         let empty = Empty::new().map_err(|never| match never {});
         (empty.boxed_unsync(), 0)
@@ -340,4 +404,44 @@ async fn read_json(response: Response<Incoming>) -> Result<Bytes, String> {
 
 fn message(error: impl ToString) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_hosts_can_still_be_browsed() {
+        let json = br#"{"entries": [{"name": "b", "is_dir": true, "size": 0}]}"#;
+        for (asked, current, parent, entry) in [
+            ("", ".", None, "./b"),
+            (".", ".", None, "./b"),
+            ("./a", "./a", Some("."), "./a/b"),
+        ] {
+            let listing = read_listing(json, asked).unwrap();
+            assert_eq!(listing.current_path, current);
+            assert_eq!(listing.parent_path.as_deref(), parent);
+            assert_eq!(listing.entries[0].path, entry);
+        }
+    }
+
+    #[test]
+    fn downloads_stay_in_their_folder_and_replace_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, expected) in [
+            ("a.tar", "a.tar"),
+            ("a.tar", "a (1).tar"),
+            ("a.tar", "a (2).tar"),
+            (".env", ".env"),
+            (".env", ".env (1)"),
+            (r"..\..\x", ".._.._x"),
+            ("../c:d", ".._c_d"),
+            ("..", "download"),
+        ] {
+            let temp = NamedTempFile::new_in(dir.path()).unwrap();
+            let saved = save(temp, dir.path(), name).unwrap();
+            assert_eq!(saved, dir.path().join(expected));
+            assert!(saved.is_file());
+        }
+    }
 }
