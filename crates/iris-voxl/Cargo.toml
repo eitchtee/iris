@@ -97,6 +97,7 @@ dispatch2 = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
+	"Wdk_Graphics_Direct3D",
 	"Win32_Devices_FunctionDiscovery",
 	"Win32_Foundation",
 	"Win32_Graphics_Direct3D",
@@ -129,6 +130,10 @@ windows-core = "0.61"
 [dev-dependencies]
 # Proves that what the encoders make can be shown.
 iris-decode = { path = "../iris-decode" }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Shaders that keep the GPU busy.
+windows = { version = "0.61", features = ["Win32_Graphics_Direct3D_Fxc"] }
 
 [build-dependencies]
 bindgen = "0.72"

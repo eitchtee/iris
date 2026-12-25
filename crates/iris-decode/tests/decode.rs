@@ -5,7 +5,7 @@
 //! cropped. Made with ffmpeg and x264 (`-tune zerolatency`, `aud=1`, BT.601 limited range).
 #![cfg(any(target_os = "windows", target_os = "macos"))]
 
-use iris_decode::{create_default_decoder, DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
+use iris_decode::{create_default_decoder, DecodeError, DecodedFrame, VideoDecoder};
 
 const SMALL: &[u8] = include_bytes!("fixtures/320x180.h264");
 const LARGE: &[u8] = include_bytes!("fixtures/640x360.h264");
@@ -23,21 +23,16 @@ fn frames(clip: &[u8]) -> Vec<&[u8]> {
 }
 
 fn assert_halves(frame: &DecodedFrame, left: [u8; 3], right: [u8; 3]) {
-    match &frame.buffer {
-        FrameBuffer::BgraCpu { data, stride } => {
-            let (w, h) = (frame.width as usize, frame.height as usize);
-            assert_eq!(data.len(), *stride as usize * h);
-            for y in [0, h / 2, h - 1] {
-                for (x, want) in [(0, left), (w / 4, left), (w * 3 / 4, right), (w - 1, right)] {
-                    let pixel = &data[y * *stride as usize + x * 4..][..4];
-                    let close = pixel.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 12);
-                    assert!(close, "({x}, {y}) is {pixel:?}, want {want:?}");
-                }
-            }
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let bgra = frame.buffer.clone().into_packed_bgra(frame.width);
+    let bgra = bgra.expect("can be copied");
+    assert_eq!(bgra.len(), w * h * 4);
+    for y in [0, h / 2, h - 1] {
+        for (x, want) in [(0, left), (w / 4, left), (w * 3 / 4, right), (w - 1, right)] {
+            let pixel = &bgra[(y * w + x) * 4..][..4];
+            let close = pixel.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 12);
+            assert!(close, "({x}, {y}) is {pixel:?}, want {want:?}");
         }
-        // Its size came from the picture itself.
-        #[cfg(target_os = "macos")]
-        FrameBuffer::CvPixelBuffer(_) => {}
     }
 }
 

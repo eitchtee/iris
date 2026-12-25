@@ -9,7 +9,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 /// How long [`ScreenCapturer::next_frame`] waits for the picture to change.
-const WAIT: Duration = Duration::from_millis(16);
+const WAIT: Duration = Duration::from_millis(8);
 
 /// The pixels of a picture. Their memory goes back to the capturer after the last clone, because
 /// allocating megabytes for every frame takes longer than copying them.
@@ -207,6 +207,7 @@ mod platform {
 
     use super::{copy_turned, fit, Picture, Pixels, Pool, WAIT};
     use crate::displays::{list_displays, PhysicalPixels};
+    use crate::hw_encoder::prioritize;
     use crate::win::capture::{open_dup, Dup};
     use crate::win::{cast, follow_input_desktop, from_wide, outputs};
     use crate::win_desktop::{self, is_running_as_system};
@@ -268,6 +269,10 @@ mod platform {
             self.turns = output.desc.Rotation.0.saturating_sub(1) as usize;
             if self.turns % 2 == 1 {
                 unturn(&mut dup).map_err(|e| format!("a staging texture: {e}"))?;
+            }
+            // Or the copy of each image waits until a game has drawn its frame.
+            if let Err(e) = unsafe { dup.ctx.GetDevice() }.and_then(|d| prioritize(&d)) {
+                log::debug!("capturing gets no GPU priority: {e}");
             }
             self.dup = Some(dup);
             self.first = true;
@@ -476,7 +481,29 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
+        use std::collections::VecDeque;
+        use std::ffi::CString;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+        use windows::core::{w, PCSTR};
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::{
+            D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE_UNKNOWN,
+        };
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Gdi::{PatBlt, BLACKNESS, WHITENESS};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_POPUP, WS_VISIBLE,
+        };
+
         use super::*;
+        use crate::encoder_trait::{EncoderConfig, Frame, FrameFormat, Plane, VideoEncoder};
+        use crate::hw_encoder::MediaFoundationEncoder;
 
         #[test]
         #[ignore = "needs a desktop that is not locked, on which something moves"]
@@ -505,6 +532,278 @@ mod platform {
                     assert!(same > 0.8, "{id}, {what}: only {same} of the pixels match");
                 }
                 assert!(source.dup.is_some(), "{id}");
+            }
+        }
+
+        /// Flickers a small window on `display` until `stop`, so that every refresh is new.
+        fn flicker(display: &DisplayInfo, stop: &AtomicBool) {
+            unsafe {
+                let window = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP | WS_VISIBLE,
+                    display.x,
+                    display.y,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let dc = GetDC(Some(window));
+                for colour in [BLACKNESS, WHITENESS].into_iter().cycle() {
+                    if stop.load(Relaxed) {
+                        break;
+                    }
+                    let _ = PatBlt(dc, 0, 0, 64, 64, colour);
+                    let _ = GdiFlush();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                ReleaseDC(Some(window), dc);
+                let _ = DestroyWindow(window);
+            }
+        }
+
+        fn compile(entry: &str, model: &str) -> Vec<u8> {
+            const SOURCE: &str = "
+                float4 corner(uint id : SV_VertexID) : SV_Position {
+                    return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0, 1);
+                }
+                float4 shade(float4 at : SV_Position) : SV_Target {
+                    float4 c = at / 4096;
+                    for (int i = 0; i < 200; i++) c = sin(c.yzwx * 3.1 + c);
+                    return c;
+                }";
+            let (entry, model) = (CString::new(entry).unwrap(), CString::new(model).unwrap());
+            let mut code = None;
+            unsafe {
+                D3DCompile(
+                    SOURCE.as_ptr().cast(),
+                    SOURCE.len(),
+                    None,
+                    None,
+                    None,
+                    PCSTR(entry.as_ptr().cast()),
+                    PCSTR(model.as_ptr().cast()),
+                    0,
+                    0,
+                    &mut code,
+                    None,
+                )
+                .unwrap();
+                let code = code.unwrap();
+                std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize())
+                    .to_vec()
+            }
+        }
+
+        /// Keeps the GPU of the first display as busy as a game that renders without a limit: with
+        /// frames of about 20 ms, queued three deep. Ends by itself if nobody stops it.
+        #[test]
+        #[ignore = "`keeps_up_while_games_play` runs it"]
+        fn game() {
+            let end = Instant::now() + Duration::from_secs(15);
+            let display = list_displays().unwrap().remove(0);
+            let output = outputs()
+                .into_iter()
+                .find(|o| from_wide(&o.desc.DeviceName) == display.id)
+                .unwrap();
+            let (mut device, mut ctx) = (None, None);
+            unsafe {
+                D3D11CreateDevice(
+                    &output.adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_FLAG(0),
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                )
+                .unwrap();
+                let (device, ctx) = (device.unwrap(), ctx.unwrap());
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: 4096,
+                    Height: 4096,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                };
+                let mut target = None;
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut target))
+                    .unwrap();
+                let mut view = None;
+                device
+                    .CreateRenderTargetView(&target.unwrap(), None, Some(&mut view))
+                    .unwrap();
+                let (vertex, pixel) = (compile("corner", "vs_5_0"), compile("shade", "ps_5_0"));
+                let (mut vs, mut ps) = (None, None);
+                device
+                    .CreateVertexShader(&vertex, None, Some(&mut vs))
+                    .unwrap();
+                device
+                    .CreatePixelShader(&pixel, None, Some(&mut ps))
+                    .unwrap();
+                ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx.VSSetShader(&vs.unwrap(), None);
+                ctx.PSSetShader(&ps.unwrap(), None);
+                ctx.OMSetRenderTargets(Some(&[view]), None);
+                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: 4096.0,
+                    Height: 4096.0,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                let query = D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                };
+                let frame = |draws: usize| {
+                    for _ in 0..draws {
+                        ctx.Draw(3, 0);
+                    }
+                    let mut end = None;
+                    device.CreateQuery(&query, Some(&mut end)).unwrap();
+                    let end = end.unwrap();
+                    ctx.End(&end);
+                    ctx.Flush();
+                    end
+                };
+                let finish = |end: &ID3D11Query| {
+                    let mut done = 0i32;
+                    while done == 0 {
+                        let _ = ctx.GetData(end, Some((&raw mut done).cast()), 4, 0);
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                };
+                finish(&frame(20));
+                let began = Instant::now();
+                finish(&frame(20));
+                let draws = 20.0 * 0.020 / began.elapsed().as_secs_f64();
+                let mut queued = VecDeque::new();
+                while Instant::now() < end {
+                    queued.push_back(frame(draws.max(1.0) as usize));
+                    if queued.len() == 3 {
+                        finish(&queued.pop_front().unwrap());
+                    }
+                }
+                queued.iter().for_each(finish);
+            }
+        }
+
+        /// Captures at 60 fps as a host does, and encodes on another thread.
+        #[test]
+        #[ignore = "measures this machine: run alone, with --release and --nocapture"]
+        fn keeps_up_while_games_play() {
+            const LENGTH: Duration = Duration::from_secs(5);
+            const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+            let display = list_displays().unwrap().remove(0);
+            // A game on its own lets others use the GPU only between its frames, about 50 times a
+            // second. Several of them are switched between more often.
+            for (games, at_least) in [(0, 55.0), (1, 46.0), (4, 55.0)] {
+                // Of their own, since GPU priority is also given to whole processes.
+                let mut playing: Vec<_> = (0..games)
+                    .map(|_| {
+                        std::process::Command::new(std::env::current_exe().unwrap())
+                            .args(["platform::tests::game", "--ignored"])
+                            .stdout(std::process::Stdio::null())
+                            .spawn()
+                            .unwrap()
+                    })
+                    .collect();
+                let stop = AtomicBool::new(false);
+                let (pictures, encode) = std::sync::mpsc::sync_channel::<Picture>(1);
+                let fps = std::thread::scope(|scope| {
+                    scope.spawn(|| flicker(&display, &stop));
+                    let encoder = scope.spawn(move || {
+                        let first = encode.recv().unwrap();
+                        let mut encoder = MediaFoundationEncoder::new(&EncoderConfig {
+                            width: first.width as u32,
+                            height: first.height as u32,
+                            fps: 60,
+                            max_kbps: 35_000,
+                            min_kbps: 500,
+                        })
+                        .unwrap();
+                        let mut took = Vec::new();
+                        for picture in encode {
+                            let began = Instant::now();
+                            let planes = [Plane {
+                                data: &picture.bgra,
+                                stride: picture.stride,
+                            }];
+                            encoder
+                                .encode(&Frame {
+                                    format: FrameFormat::Bgra,
+                                    planes: &planes,
+                                    timestamp_us: took.len() as u64,
+                                })
+                                .unwrap();
+                            took.push(began.elapsed());
+                        }
+                        took
+                    });
+                    let mut source = Source::open(&display.id).unwrap();
+                    // Lets everything get up to speed.
+                    let warm = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < warm {
+                        if let Some(picture) = source.next().unwrap() {
+                            let _ = pictures.try_send(picture);
+                        }
+                    }
+                    let (mut taking, mut count) = (Vec::new(), 0);
+                    let began = Instant::now();
+                    let mut due = began;
+                    let mut asked = began;
+                    while began.elapsed() < LENGTH {
+                        let Some(picture) = source.next().unwrap() else {
+                            continue;
+                        };
+                        count += 1;
+                        taking.push(asked.elapsed());
+                        let _ = pictures.try_send(picture);
+                        let now = Instant::now();
+                        due = (due + FRAME_TIME).max(now);
+                        std::thread::sleep(due - now);
+                        asked = Instant::now();
+                    }
+                    let fps = count as f64 / began.elapsed().as_secs_f64();
+                    drop(pictures);
+                    stop.store(true, Relaxed);
+                    let encoding = encoder.join().unwrap();
+                    let ms = |mut times: Vec<Duration>| {
+                        times.sort();
+                        let at = |share: usize| times[(times.len() - 1) * share / 100];
+                        format!("{:.1?} (99%: {:.1?})", at(50), at(99))
+                    };
+                    println!(
+                        "{}x{} with {games} games: {fps:.1} fps, capturing {}, encoding {} of {}",
+                        display.width,
+                        display.height,
+                        ms(taking),
+                        encoding.len(),
+                        ms(encoding),
+                    );
+                    assert!(source.dup.is_some(), "GDI took over");
+                    fps
+                });
+                for game in &mut playing {
+                    game.kill().unwrap();
+                    game.wait().unwrap();
+                }
+                assert!(fps >= at_least, "{fps:.1} fps");
             }
         }
     }
