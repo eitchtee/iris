@@ -1,0 +1,17 @@
+//! Client-side media for Iris: H.264 decoding on the platform's own decoder, and low-latency
+//! audio output.
+
+pub mod audio;
+pub mod h264;
+#[cfg(target_os = "macos")]
+pub mod mac_vt;
+pub mod video;
+#[cfg(target_os = "windows")]
+pub mod win_mf;
+
+pub use audio::{AudioError, AudioPlayer, AudioRingBuffer};
+#[cfg(target_os = "macos")]
+pub use mac_vt::RetainedCvPixelBuffer;
+pub use video::{
+    create_default_decoder, DecodeError, DecodedFrame, FrameBuffer, StubDecoder, VideoDecoder,
+};
