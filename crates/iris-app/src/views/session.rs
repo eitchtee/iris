@@ -16,7 +16,7 @@ use gpui::{
 use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
-use iris_proto::protocol::{Capabilities, DesktopState, InputEvent, MouseButton, VideoCodec};
+use iris_proto::protocol::{Capabilities, InputEvent, MouseButton, VideoCodec};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 
@@ -750,6 +750,17 @@ impl SessionView {
         )
     }
 
+    fn desktop_badge(&self) -> Option<Div> {
+        let text = self.hud.secure_desktop()?;
+        Some(
+            badge(text)
+                .debug_selector(|| "desktop-badge".into())
+                .bg(rgb(theme::WARNING))
+                .text_color(rgb(theme::BACKGROUND))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+    }
+
     fn hud_bar(&self, cx: &mut Context<Self>) -> Div {
         let bar = div()
             .occlude()
@@ -766,7 +777,10 @@ impl SessionView {
             .shadow_lg();
         if self.hud.game_mode {
             // The pointer is locked, so nothing here can be clicked.
-            return bar.child(self.stats()).children(self.escape_pill());
+            return bar
+                .child(self.stats())
+                .children(self.desktop_badge())
+                .children(self.escape_pill());
         }
         let toggle_bar = hud_button(
             "toggle-bar",
@@ -786,6 +800,7 @@ impl SessionView {
         if self.hud.collapsed {
             return bar
                 .child(self.stats())
+                .children(self.desktop_badge())
                 .children(self.escape_pill())
                 .child(toggle_bar);
         }
@@ -829,9 +844,15 @@ impl SessionView {
             )
         })
         .children(self.escape_pill())
+        .children(self.desktop_badge())
         .when(has(Capabilities::REMOTE_UNLOCK_SAS), |bar| {
+            let kind = if self.hud.secure_desktop().is_some() {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            };
             bar.child(
-                hud_button("sas", "Ctrl+Alt+Del", ButtonKind::Secondary).on_click(cx.listener(
+                hud_button("sas", "Ctrl+Alt+Del", kind).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.client.send(ClientCommand::SendSas);
                         this.back_to_screen(window, cx);
@@ -839,6 +860,14 @@ impl SessionView {
                 )),
             )
         })
+        .child(
+            hud_button("wake", "Wake Display", ButtonKind::Secondary).on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.client.send(ClientCommand::WakeDisplay);
+                    this.back_to_screen(window, cx);
+                },
+            )),
+        )
         .when(has(Capabilities::CLIPBOARD), |bar| {
             bar.child(
                 toggle("clipboard", "Clipboard sync", self.clipboard_enabled())
@@ -919,11 +948,6 @@ impl SessionView {
     }
 
     fn overlay(&self, cx: &mut Context<Self>) -> Div {
-        let locked = match self.hud.desktop_state {
-            DesktopState::LockScreen => Some("The host is locked"),
-            DesktopState::SecureUac => Some("The host is showing an administrator prompt"),
-            DesktopState::UserDesktop | DesktopState::Unknown => None,
-        };
         div()
             .absolute()
             .top(px(12.))
@@ -942,7 +966,6 @@ impl SessionView {
             .when(self.hud.monitor_menu_open, |overlay| {
                 overlay.child(self.monitor_menu(cx))
             })
-            .children(locked.map(|text| notice(text, theme::WARNING)))
             .children(
                 self.release_toast
                     .as_ref()
@@ -1243,6 +1266,7 @@ fn hud_button(
     kind: ButtonKind,
 ) -> Stateful<Div> {
     button(id, label, kind, true)
+        .debug_selector(|| id.into())
         .h(px(28.))
         .px_2()
         .text_size(px(12.))
@@ -1512,6 +1536,39 @@ mod tests {
             view.toggle_clipboard(cx);
         });
         assert_eq!(state(), (false, true));
+    }
+
+    #[gpui::test]
+    fn the_toolbar_wakes_and_unlocks_the_host(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            view.hud.capabilities = Capabilities::REMOTE_UNLOCK_SAS;
+            cx.notify();
+        });
+        for (state, marked) in [
+            (DesktopState::UserDesktop, false),
+            (DesktopState::LockScreen, true),
+            (DesktopState::SecureUac, true),
+            (DesktopState::UserDesktop, false),
+        ] {
+            view.update_in(cx, |view, window, cx| {
+                let event = ClientEvent::DesktopStateChanged(state);
+                view.handle_update(Update::Client(event), window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("desktop-badge").is_some(), marked);
+        }
+        for (button, command) in [
+            ("wake", ClientCommand::WakeDisplay),
+            ("sas", ClientCommand::SendSas),
+        ] {
+            commands(&mut receiver);
+            let bounds = cx.debug_bounds(button).unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            // Focus moves on the way, which releases held keys.
+            assert!(commands(&mut receiver).contains(&command));
+        }
     }
 
     struct FakeFiles(mpsc::UnboundedSender<FileTransferRequest>);

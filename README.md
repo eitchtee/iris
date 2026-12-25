@@ -1,0 +1,68 @@
+# Iris
+
+Iris is a native remote desktop for macOS and Windows: an alternative to RustDesk for work and to
+Moonlight for games, in one app. It is written in Rust, with a [`gpui`](https://www.gpui.rs)
+interface and a capture and encoding engine vendored from
+[`tembo/voxl`](https://github.com/tembo/voxl). Devices connect directly to each other, without an
+account or a relay server.
+
+## Features
+
+| | |
+| --- | --- |
+| **Multiple monitors** | Switch between the host's displays without reconnecting |
+| **Follow mode** | The stream moves to the display with the cursor, the active window, or whichever changed last |
+| **Game mode** | Pointer lock, raw mouse movement and physical keys (HID scancodes) |
+| **Hotkey capture** | Alt+Tab, Cmd+Space and other OS shortcuts go to the host; Ctrl+Alt+Shift+G gives them back |
+| **Clipboard** | Text and images, in both directions |
+| **File transfer** | Browse, upload to and download from the host's shared folder |
+| **Remote unlock** | Wake the display and unlock [Windows](docs/WINDOWS_UNLOCK.md) and [macOS](docs/MACOS_UNLOCK.md) hosts, with an optional service |
+| **Discovery and pairing** | Finds hosts on the LAN over mDNS; each device proves an Ed25519 identity that the host approves once |
+| **Hardware video** | H.264 through Media Foundation on Windows and VideoToolbox on macOS |
+
+Connections use TLS, and clients pin the host's certificate the first time they connect.
+
+## Build and run
+
+Iris needs Rust 1.101 or newer.
+
+**Windows:** install the Visual Studio Build Tools with "Desktop development with C++". GPU H.264
+needs no other C libraries: no vcpkg, LLVM or x264.
+
+**macOS:** install Xcode, and open it once so that it can finish setting up.
+
+Then, on either:
+
+```sh
+cargo run --release -p iris-app
+```
+
+1. On the computer to control, open **Share this device** and click **Start sharing**. On
+   macOS, allow Iris under Screen Recording and Accessibility first; the page shows what is missing.
+2. On the other one, pick it from the list, or enter its address. The default port is 7890.
+3. Compare the device ID, then approve the request on the first computer.
+
+## Crates
+
+| Crate | What it does |
+| --- | --- |
+| [`iris-app`](crates/iris-app) | The desktop app: connect to devices and share this one |
+| [`iris-host`](crates/iris-host) | Pairing, discovery, and the session and file server. Also a program without a window |
+| [`iris-voxl`](crates/iris-voxl) | Screen capture, input injection, clipboard and encoding |
+| [`iris-decode`](crates/iris-decode) | Video and audio decoding |
+| [`iris-input-capture`](crates/iris-input-capture) | Pointer lock, raw input and hotkey capture on the client |
+| [`iris-proto`](crates/iris-proto) | Messages, binary frames, device identity and key codes |
+
+Before sending a change:
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --check
+```
+
+## Documentation
+
+- [Protocol](docs/PROTOCOL.md)
+- [Remote unlock on Windows](docs/WINDOWS_UNLOCK.md)
+- [Remote unlock on macOS](docs/MACOS_UNLOCK.md)

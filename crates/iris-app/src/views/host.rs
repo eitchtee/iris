@@ -1,6 +1,7 @@
 //! Sharing this device: status, pairing requests, trusted clients and what the OS still blocks.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, Task, Window};
 use iris_proto::auth::DeviceId;
@@ -11,6 +12,8 @@ use crate::state::{AppConfig, HostPanelState, HostStatus, PeerInfo, Store};
 use crate::text_input::TextInput;
 use crate::ui::{self, button, card, dot, notice, row, theme, title_and_detail, ButtonKind};
 
+const PERMISSION_CHECK: Duration = Duration::from_secs(5);
+
 pub struct HostView {
     store: Store,
     /// `None` when this build cannot host.
@@ -20,6 +23,7 @@ pub struct HostView {
     device_name: String,
     port: Entity<TextInput>,
     _events: Task<()>,
+    _permissions: Task<()>,
 }
 
 impl HostView {
@@ -49,6 +53,15 @@ impl HostView {
                         cx.notify();
                     });
                     if update.is_err() {
+                        return;
+                    }
+                }
+            }),
+            // macOS does not announce permission changes, so look again now and then.
+            _permissions: cx.spawn(async move |this, cx| {
+                while cfg!(target_os = "macos") {
+                    cx.background_executor().timer(PERMISSION_CHECK).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
                         return;
                     }
                 }
@@ -200,7 +213,7 @@ impl HostView {
             };
             row(index == 0)
                 .child(dot(color))
-                .child(title_and_detail(check.name, check.purpose))
+                .child(title_and_detail(check.name, check.detail))
                 .child(ui::muted(status))
         }))
     }
@@ -234,26 +247,28 @@ fn peer_name(peer: &PeerInfo) -> Div {
 
 struct Check {
     name: &'static str,
-    purpose: &'static str,
+    detail: &'static str,
     /// `None` when nothing can tell.
     ready: Option<bool>,
 }
 
 #[cfg(not(target_os = "macos"))]
 fn platform_checks(state: &HostPanelState) -> Vec<Check> {
-    let readiness = state.windows_readiness;
-    vec![
-        Check {
-            name: "Iris service",
-            purpose: "Keeps this device reachable before anyone signs in",
-            ready: readiness.map(|r| r.service_running),
-        },
-        Check {
-            name: "Remote unlock",
-            purpose: "Lets viewers send Ctrl+Alt+Del to the lock screen",
-            ready: readiness.map(|r| r.remote_unlock),
-        },
-    ]
+    use crate::state::ServiceState;
+
+    let detail = match state.windows_service {
+        Some(ServiceState::Running) => "Active — Lock Screen & UAC enabled",
+        Some(ServiceState::Stopped) => "IrisHostService is installed but not running",
+        Some(ServiceState::NotInstalled) => {
+            "User Mode — run scripts/windows/install-service.ps1 as Admin for Remote Unlock"
+        }
+        None => "Could not ask Windows about IrisHostService",
+    };
+    vec![Check {
+        name: "Remote unlock",
+        detail,
+        ready: state.windows_service.map(|s| s == ServiceState::Running),
+    }]
 }
 
 #[cfg(target_os = "macos")]
@@ -262,17 +277,30 @@ fn platform_checks(_: &HostPanelState) -> Vec<Check> {
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
     }
+    // From scripts/macos/install-macos-service.sh.
+    let plist = "/Library/LaunchAgents/com.iris.host.daemon.plist";
+    let installed = std::path::Path::new(plist).exists();
     vec![
         Check {
             name: "Screen Recording",
-            purpose: "Lets viewers see this screen",
+            detail: "Lets viewers see this screen",
             // SAFETY: no preconditions.
             ready: Some(unsafe { CGPreflightScreenCaptureAccess() }),
         },
         Check {
             name: "Accessibility",
-            purpose: "Lets viewers use the keyboard and pointer",
+            detail: "Lets viewers use the keyboard and pointer",
             ready: Some(iris_input_capture::accessibility_permission_granted()),
+        },
+        Check {
+            name: "Remote unlock",
+            // The permissions above are this app's; nothing can tell those of another program.
+            detail: if installed {
+                "Installed — allow iris-host under Screen Recording and Accessibility too"
+            } else {
+                "User Mode — run scripts/macos/install-macos-service.sh with sudo"
+            },
+            ready: Some(installed),
         },
     ]
 }

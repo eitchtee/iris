@@ -42,8 +42,8 @@ pub type DecoderFactory = Arc<dyn Fn() -> Result<Box<dyn FrameReceiver>, String>
 pub trait HostBackendBridge {
     /// The folder that viewers browse, and where their uploads go.
     fn shared_folder(&self) -> &Path;
-    /// Called once at startup. Expected right away: `TrustedClients` and, on Windows,
-    /// `WindowsReadiness`.
+    /// Called once at startup. Expected right away: `TrustedClients`. On Windows,
+    /// `WindowsService` follows, and again whenever it changes.
     fn subscribe(&self, events: UnboundedSender<HostEvent>);
     /// Answered by `Listening` or `Failed`.
     fn start(&self, port: u16);

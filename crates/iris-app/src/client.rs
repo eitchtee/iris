@@ -96,6 +96,7 @@ pub enum ClientCommand {
     SendRawMouse { dx: i32, dy: i32 },
     SendRawKey { hid_usage: HidUsage, down: bool },
     SendSas,
+    WakeDisplay,
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -455,6 +456,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SetInputMode(mode) => ControlMessage::SetInputMode { mode },
         ClientCommand::SendInput(event) => ControlMessage::InputEvent { event },
         ClientCommand::SendSas => ControlMessage::SendSas,
+        ClientCommand::WakeDisplay => ControlMessage::WakeDisplay,
         ClientCommand::SendClipboard(update) => ControlMessage::ClipboardUpdate {
             sequence: update.sequence,
             content_hash: update.content_hash,
@@ -771,6 +773,11 @@ mod tests {
         assert_eq!(
             heard(&mut socket).await,
             text(&ControlMessage::SendSas).unwrap()
+        );
+        client.send(ClientCommand::WakeDisplay);
+        assert_eq!(
+            heard(&mut socket).await,
+            text(&ControlMessage::WakeDisplay).unwrap()
         );
         client.send(ClientCommand::Disconnect);
         assert!(matches!(heard(&mut socket).await, Message::Close(_)));

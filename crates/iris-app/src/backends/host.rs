@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use tokio::time::interval;
 
 use crate::integration::HostBackendBridge;
-use crate::state::{HostEvent, PeerInfo, WindowsReadiness};
+use crate::state::{HostEvent, PeerInfo};
 
 /// How often viewers, pairings and withdrawn requests are checked.
 const TICK: Duration = Duration::from_millis(500);
@@ -83,6 +83,87 @@ impl HostBackendBridge for HostBridge {
     }
 }
 
+/// Follows the service that `scripts/windows/install-service.ps1` installs.
+#[cfg(windows)]
+mod service {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use tokio::sync::mpsc::UnboundedSender;
+    use tokio::time::interval;
+
+    use crate::state::{HostEvent, ServiceState};
+
+    const CHECK: Duration = Duration::from_secs(10);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+    pub async fn watch(events: UnboundedSender<HostEvent>) {
+        let mut last = None;
+        let mut checks = interval(CHECK);
+        loop {
+            tokio::select! {
+                _ = checks.tick() => {}
+                () = events.closed() => return,
+            }
+            let state = tokio::task::spawn_blocking(query).await.ok().flatten();
+            if let Some(state) = state.filter(|_| state != last) {
+                last = Some(state);
+                let _ = events.send(HostEvent::WindowsService(state));
+            }
+        }
+    }
+
+    fn query() -> Option<ServiceState> {
+        let output = Command::new("sc.exe")
+            .args(["query", "IrisHostService"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        parse(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stdout),
+        )
+    }
+
+    /// `None` when Windows would not say.
+    fn parse(code: Option<i32>, output: &str) -> Option<ServiceState> {
+        match code {
+            // Windows translates the labels, but not the names of the states.
+            Some(0) if output.contains("RUNNING") => Some(ServiceState::Running),
+            Some(0) => Some(ServiceState::Stopped),
+            Some(ERROR_SERVICE_DOES_NOT_EXIST) => Some(ServiceState::NotInstalled),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn service_state_comes_from_sc() {
+            let output = |state| {
+                format!(
+                    "SERVICE_NAME: IrisHostService\r\n        TYPE  : 10  WIN32_OWN_PROCESS\r\n        \
+                     ESTADO  : {state}\r\n        WIN32_EXIT_CODE  : 0  (0x0)\r\n"
+                )
+            };
+            assert_eq!(
+                parse(Some(0), &output("4  RUNNING")),
+                Some(ServiceState::Running)
+            );
+            for state in ["1  STOPPED", "2  START_PENDING"] {
+                assert_eq!(parse(Some(0), &output(state)), Some(ServiceState::Stopped));
+            }
+            assert_eq!(parse(Some(1060), ""), Some(ServiceState::NotInstalled));
+            // Access denied.
+            assert_eq!(parse(Some(5), ""), None);
+        }
+    }
+}
+
 struct Sharing {
     settings: HostSettings,
     pairing: mpsc::Sender<PairingPrompt>,
@@ -129,16 +210,11 @@ impl Sharing {
     async fn command(&mut self, command: Command) {
         match command {
             Command::Subscribe(events) => {
+                #[cfg(windows)]
+                tokio::spawn(service::watch(events.clone()));
                 self.events = Some(events);
                 self.trusted = None;
                 self.report_trusted();
-                if cfg!(windows) {
-                    // This host runs inside the app, which can do neither.
-                    self.emit(HostEvent::WindowsReadiness(WindowsReadiness {
-                        service_running: false,
-                        remote_unlock: false,
-                    }));
-                }
             }
             Command::Start(port) => {
                 self.stop().await;
