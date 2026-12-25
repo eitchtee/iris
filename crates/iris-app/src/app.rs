@@ -194,9 +194,12 @@ impl IrisApp {
         self.tab = tab;
         // Also takes the keyboard away from a session that is no longer visible.
         self.focus.focus(window, cx);
-        if let (Tab::Session, Some(session)) = (tab, &self.session) {
+        if let Some(session) = &self.session {
             let view = session.view.clone();
-            view.update(cx, |session, cx| session.back_to_screen(window, cx));
+            view.update(cx, |session, cx| match tab {
+                Tab::Session => session.back_to_screen(window, cx),
+                Tab::Devices | Tab::Host => session.leave(window, cx),
+            });
         }
         cx.notify();
     }

@@ -13,15 +13,15 @@ use gpui::{
     NavigationDirection, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, Stateful,
     Subscription, Task, Toggled, UTF16Selection, Window,
 };
-use iris_input_capture::{CaptureConfig, CaptureMode, CapturedEvent, InputCapture, WindowHandle};
+use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
 use iris_proto::protocol::{Capabilities, DesktopState, InputEvent, MouseButton, VideoCodec};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 
 use crate::audio::Sound;
+use crate::capture_bridge::{native_window, CaptureFailure, SessionCaptureBridge};
 use crate::client::{ClientCommand, ClientEvent, ConnectOptions, ConnectedHost, IrisClient};
 use crate::clipboard::{self, ClipboardSync, ClipboardSyncGuard, SharedGuard};
 use crate::integration::{
@@ -29,7 +29,7 @@ use crate::integration::{
 };
 use crate::keys::KeyForwarder;
 use crate::state::{follow_mode_label, Rect, SessionHudState};
-use crate::ui::{banner, button, dot, muted, notice, theme, ButtonKind};
+use crate::ui::{badge, banner, button, dot, muted, notice, theme, ButtonKind};
 use crate::views::devices::SessionTarget;
 use crate::views::files_drawer::{self, FilesDrawer};
 
@@ -39,6 +39,7 @@ const EVENT_BUFFER: usize = 64;
 /// Between keyframe requests. The wait doubles until a picture arrives.
 const KEYFRAME_WAIT: Duration = Duration::from_secs(1);
 const MAX_KEYFRAME_WAIT: Duration = Duration::from_secs(30);
+const TOAST_TIME: Duration = Duration::from_secs(4);
 const LINES_PER_NOTCH: f32 = 3.0;
 const PIXELS_PER_NOTCH: f32 = 40.0;
 
@@ -82,7 +83,8 @@ enum Update {
     Client(ClientEvent),
     /// Video or sound that cannot be played.
     MediaError(String),
-    EscapeChord,
+    /// The escape chord or focus loss. Captured input goes straight to the client.
+    Capture(CapturedEvent),
 }
 
 #[derive(Clone)]
@@ -109,7 +111,10 @@ pub struct SessionView {
     phase: Phase,
     client: IrisClient,
     hud: SessionHudState,
-    capture: Option<InputCapture>,
+    capture: SessionCaptureBridge,
+    capture_failure: Option<CaptureFailure>,
+    /// Says what the escape chord released, until its timer ends.
+    release_toast: Option<(String, Task<()>)>,
     keys: KeyForwarder,
     /// Text an IME or dead key is still composing.
     composing: String,
@@ -138,6 +143,7 @@ impl EventEmitter<SessionEvent> for SessionView {}
 
 struct Connection {
     client: IrisClient,
+    capture: SessionCaptureBridge,
     updates: Task<()>,
     pictures: Task<()>,
 }
@@ -175,7 +181,9 @@ impl SessionView {
             phase: Phase::Connecting,
             client: connection.client,
             hud: SessionHudState::default(),
-            capture: None,
+            capture: connection.capture,
+            capture_failure: None,
+            release_toast: None,
             keys: KeyForwarder::default(),
             composing: String::new(),
             pressed: Vec::new(),
@@ -217,6 +225,8 @@ impl SessionView {
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let connection = connect(&self.env, &self.target, &self.muted, window, cx);
         self.client = connection.client;
+        self.capture = connection.capture;
+        self.capture_failure = None;
         self._updates = connection.updates;
         self._pictures = connection.pictures;
         self.phase = Phase::Connecting;
@@ -226,13 +236,23 @@ impl SessionView {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.stop_capture();
         self.client.send(ClientCommand::Disconnect);
         cx.emit(SessionEvent::Closed);
     }
 
     fn handle_update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
-            Update::EscapeChord => self.release_input(window, cx),
+            Update::Capture(CapturedEvent::EscapeChordTriggered)
+                if self.hud.capture_mode() != CaptureMode::Disabled =>
+            {
+                self.release_input(window, cx);
+            }
+            // While active, this is a loss that `sync_focus` has handled and that is over.
+            Update::Capture(CapturedEvent::FocusLost) if !self.input_active => {
+                self.focus_lost(window, cx);
+            }
+            Update::Capture(_) => {}
             Update::MediaError(error) => self.notice = Some(error),
             Update::Client(event) => {
                 self.hud.apply(&event);
@@ -282,8 +302,7 @@ impl SessionView {
 
     fn ended(&mut self, reason: String, cx: &mut Context<Self>) {
         self.phase = Phase::Ended(reason);
-        self.hud.release_capture();
-        self.capture = None;
+        self.stop_capture();
         self.files = None;
         self.clipboard = None;
         self.input_active = false;
@@ -328,14 +347,43 @@ impl SessionView {
             return;
         }
         self.input_active = active;
+        if let Err(failure) = self.capture.set_focused(active) {
+            self.capture_failed(failure);
+        }
         if !active {
+            self.focus_lost(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ends game mode, so coming back to the window does not lock the pointer by surprise.
+    fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hud.game_mode {
+            self.hud.game_mode = false;
+            self.sync_capture(window, cx);
+        } else {
             self.forget_held();
             self.send_input(InputEvent::ReleaseAllKeys);
         }
-        if let Some(Err(error)) = self.capture.as_ref().map(|c| c.set_focused(active)) {
-            self.capture_failed(error.to_string());
-        }
+    }
+
+    /// For when the session is no longer visible. Call it after moving the focus away.
+    pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_focus(window, cx);
+        self.stop_capture();
         cx.notify();
+    }
+
+    fn stop_capture(&mut self) {
+        if self.hud.capture_mode() != CaptureMode::Disabled {
+            self.hud.release_capture();
+            self.forget_held();
+            self.send_input(InputEvent::ReleaseAllKeys);
+            self.client
+                .send(ClientCommand::SetInputMode(self.hud.input_mode()));
+        }
+        self.capture.detach();
+        self.release_toast = None;
     }
 
     /// Makes the capture and the host follow the toolbar's toggles.
@@ -344,70 +392,44 @@ impl SessionView {
         self.send_input(InputEvent::ReleaseAllKeys);
         self.client
             .send(ClientCommand::SetInputMode(self.hud.input_mode()));
-        if let Err(error) = self.apply_capture_mode(window, cx) {
-            self.capture_failed(error);
+        self.capture_failure = None;
+        let mode = self.hud.capture_mode();
+        if let Err(failure) = self.capture.set_mode(mode, native_window(window)) {
+            self.capture_failed(failure);
         }
         cx.notify();
     }
 
-    fn apply_capture_mode(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let mode = self.hud.capture_mode();
-        if self.capture.is_none() {
-            if mode == CaptureMode::Disabled {
-                return Ok(());
-            }
-            let commands = self.client.sender();
-            let (escapes, mut escaped) = mpsc::unbounded_channel();
-            let capture = InputCapture::new(CaptureConfig::default(), move |event| {
-                if event == CapturedEvent::EscapeChordTriggered {
-                    let _ = escapes.send(Update::EscapeChord);
-                } else if let Some(command) = captured_command(event) {
-                    let _ = commands.send(command);
-                }
-            })
-            .map_err(|error| error.to_string())?;
-            capture
-                .attach_window(native_window(window))
-                .map_err(|error| error.to_string())?;
-            capture
-                .set_focused(self.input_active)
-                .map_err(|error| error.to_string())?;
-            self.capture = Some(capture);
-            // Ends when the capture, which owns the sender, is dropped.
-            cx.spawn_in(window, async move |this, cx| {
-                while let Some(update) = escaped.recv().await {
-                    let handled = this.update_in(cx, |this, window, cx| {
-                        this.handle_update(update, window, cx);
-                    });
-                    if handled.is_err() {
-                        return;
-                    }
-                }
-            })
-            .detach();
-        }
-        match &self.capture {
-            Some(capture) => capture.set_mode(mode).map_err(|error| error.to_string()),
-            None => Ok(()),
-        }
-    }
-
-    fn capture_failed(&mut self, error: String) {
+    fn capture_failed(&mut self, failure: CaptureFailure) {
         self.hud.release_capture();
         self.client
             .send(ClientCommand::SetInputMode(self.hud.input_mode()));
-        self.notice = Some(format!("Input capture stopped: {error}"));
+        self.capture_failure = Some(failure);
     }
 
-    /// The escape chord: gives input back to this device and moves focus to the toolbar.
+    /// The escape chord: leaves game mode, or else gives all input back to this device and moves
+    /// focus to the toolbar.
     fn release_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hud.release_capture();
+        let released = match self.hud.capture_mode() {
+            CaptureMode::GameMode => Some("Pointer Lock released"),
+            CaptureMode::HotkeysOnly => Some("Hotkeys released"),
+            CaptureMode::Disabled => None,
+        };
+        self.hud.escape_capture();
         self.sync_capture(window, cx);
-        self.hud_focus.focus(window, cx);
+        if let Some(released) = released {
+            let hide = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(TOAST_TIME).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.release_toast = None;
+                    cx.notify();
+                });
+            });
+            self.release_toast = Some((format!("{released} — {ESCAPE_CHORD}"), hide));
+        }
+        if self.hud.capture_mode() == CaptureMode::Disabled {
+            self.hud_focus.focus(window, cx);
+        }
     }
 
     fn toggle_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -711,6 +733,23 @@ impl SessionView {
             })
     }
 
+    /// The way out of the current capture. It also shows while the toolbar has focus: a pill that
+    /// came and went would move the buttons under the pointer.
+    fn escape_pill(&self) -> Option<Div> {
+        let text = match self.hud.capture_mode() {
+            CaptureMode::GameMode => format!("🔒 Game Mode · {ESCAPE_CHORD} to release"),
+            CaptureMode::HotkeysOnly => format!("⌨ Hotkeys Captured · {ESCAPE_CHORD}"),
+            CaptureMode::Disabled => return None,
+        };
+        Some(
+            badge(text)
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(theme::ACCENT))
+                .text_color(rgb(theme::TEXT)),
+        )
+    }
+
     fn hud_bar(&self, cx: &mut Context<Self>) -> Div {
         let bar = div()
             .occlude()
@@ -727,9 +766,7 @@ impl SessionView {
             .shadow_lg();
         if self.hud.game_mode {
             // The pointer is locked, so nothing here can be clicked.
-            return bar
-                .child(self.stats())
-                .child(muted(format!("{ESCAPE_CHORD} releases input")));
+            return bar.child(self.stats()).children(self.escape_pill());
         }
         let toggle_bar = hud_button(
             "toggle-bar",
@@ -747,7 +784,10 @@ impl SessionView {
             cx.notify();
         }));
         if self.hud.collapsed {
-            return bar.child(self.stats()).child(toggle_bar);
+            return bar
+                .child(self.stats())
+                .children(self.escape_pill())
+                .child(toggle_bar);
         }
 
         let has = |capability| self.hud.capabilities.contains(capability);
@@ -788,7 +828,7 @@ impl SessionView {
                     .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx))),
             )
         })
-        .when(capturing, |bar| bar.child(muted(ESCAPE_CHORD).px_1()))
+        .children(self.escape_pill())
         .when(has(Capabilities::REMOTE_UNLOCK_SAS), |bar| {
             bar.child(
                 hud_button("sas", "Ctrl+Alt+Del", ButtonKind::Secondary).on_click(cx.listener(
@@ -903,6 +943,28 @@ impl SessionView {
                 overlay.child(self.monitor_menu(cx))
             })
             .children(locked.map(|text| notice(text, theme::WARNING)))
+            .children(
+                self.release_toast
+                    .as_ref()
+                    .map(|(text, _)| notice(text.clone(), theme::BORDER).py_2()),
+            )
+            .children(self.capture_failure.clone().map(|failure| {
+                let dismiss = cx.listener(|this, _, _, cx| {
+                    this.capture_failure = None;
+                    cx.notify();
+                });
+                let text = format!("Input capture stopped: {}", failure.message);
+                banner("dismiss-capture", text, theme::DANGER, dismiss).when(
+                    failure.needs_permission,
+                    |banner| {
+                        let label = "Allow in System Settings";
+                        banner.child(
+                            button("allow-capture", label, ButtonKind::Primary, true)
+                                .on_click(|_, _, _| request_capture_permission()),
+                        )
+                    },
+                )
+            }))
             .children(self.notice.clone().map(|text| {
                 let dismiss = cx.listener(|this, _, _, cx| {
                     this.notice = None;
@@ -1034,6 +1096,10 @@ fn connect(
     };
     let decoder = env.decoder.clone();
     let client = IrisClient::connect(&env.runtime, options, events);
+    let capture_updates = updates.clone();
+    let capture = SessionCaptureBridge::new(client.sender(), move |event| {
+        let _ = capture_updates.send(Update::Capture(event));
+    });
     // Weak, because a sender would keep the session open.
     let commands = client.sender().downgrade();
     let muted = muted.clone();
@@ -1044,6 +1110,7 @@ fn connect(
     });
     Connection {
         client,
+        capture,
         updates: cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = pending_updates.recv().await {
                 let handled = this.update_in(cx, |this, window, cx| {
@@ -1141,27 +1208,9 @@ fn decode(
     picture.map_err(VideoError::Failed)
 }
 
-fn captured_command(event: CapturedEvent) -> Option<ClientCommand> {
-    Some(match event {
-        CapturedEvent::RawMouseDelta { dx, dy } => ClientCommand::SendRawMouse { dx, dy },
-        CapturedEvent::RawKey { hid_usage, down } => ClientCommand::SendRawKey { hid_usage, down },
-        CapturedEvent::MouseButton { button, down } => {
-            let button = match button {
-                1 => MouseButton::Left,
-                2 => MouseButton::Right,
-                3 => MouseButton::Middle,
-                4 => MouseButton::Back,
-                5 => MouseButton::Forward,
-                _ => return None,
-            };
-            ClientCommand::SendInput(InputEvent::MouseButton { button, down })
-        }
-        CapturedEvent::MouseWheel { dx, dy } => {
-            ClientCommand::SendInput(InputEvent::MouseScroll { dx, dy })
-        }
-        CapturedEvent::ReleaseAllKeys => ClientCommand::SendInput(InputEvent::ReleaseAllKeys),
-        CapturedEvent::EscapeChordTriggered | CapturedEvent::FocusLost => return None,
-    })
+fn request_capture_permission() {
+    #[cfg(target_os = "macos")]
+    iris_input_capture::request_accessibility_permission();
 }
 
 fn remote_button(button: gpui::MouseButton) -> Option<MouseButton> {
@@ -1185,16 +1234,6 @@ fn scroll_notches(delta: ScrollDelta, shift: bool) -> (f32, f32) {
         return (0.0, x);
     }
     (-x, y)
-}
-
-fn native_window(window: &Window) -> WindowHandle {
-    match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-        Ok(RawWindowHandle::Win32(handle)) => WindowHandle::WindowsHwnd(handle.hwnd.get()),
-        Ok(RawWindowHandle::AppKit(handle)) => {
-            WindowHandle::MacOsNsView(handle.ns_view.as_ptr() as usize)
-        }
-        _ => WindowHandle::None,
-    }
 }
 
 /// Compact, so the whole toolbar fits one line at the default window size.
@@ -1236,10 +1275,15 @@ fn to_bounds(rect: Rect) -> Bounds<Pixels> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use gpui::{point, FileDropEvent, Modifiers, TestAppContext, VisualTestContext};
+    use iris_input_capture::{CaptureError, WindowHandle};
     use iris_proto::protocol::DesktopState;
+    use iris_proto::protocol::InputMode;
 
     use super::*;
+    use crate::capture_bridge::Capture;
     use crate::integration::FileRequests;
     use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest};
 
@@ -1342,7 +1386,59 @@ mod tests {
         InputEvent::KeySym { keysym, down }
     }
 
-    /// A live view of 800x600 without a connection.
+    #[derive(Debug, PartialEq)]
+    enum CaptureCall {
+        Attached(WindowHandle),
+        Focused(bool),
+        Mode(CaptureMode),
+        Dropped,
+    }
+
+    /// Stands in for the OS hooks of a session.
+    #[derive(Clone, Default)]
+    struct FakeCapture {
+        calls: Rc<RefCell<Vec<CaptureCall>>>,
+        broken: Rc<Cell<bool>>,
+    }
+
+    impl FakeCapture {
+        fn bridge(&self) -> SessionCaptureBridge {
+            let fake = self.clone();
+            SessionCaptureBridge::with_start(Box::new(move |window| {
+                fake.calls.borrow_mut().push(CaptureCall::Attached(window));
+                Ok(Box::new(StartedCapture(fake.clone())))
+            }))
+        }
+
+        fn take(&self) -> Vec<CaptureCall> {
+            self.calls.take()
+        }
+    }
+
+    struct StartedCapture(FakeCapture);
+
+    impl Capture for StartedCapture {
+        fn set_mode(&self, mode: CaptureMode) -> Result<(), CaptureError> {
+            self.0.calls.borrow_mut().push(CaptureCall::Mode(mode));
+            if self.0.broken.get() {
+                return Err(CaptureError::WorkerNotResponding);
+            }
+            Ok(())
+        }
+
+        fn set_focused(&self, focused: bool) -> Result<(), CaptureError> {
+            let mut calls = self.0.calls.borrow_mut();
+            calls.push(CaptureCall::Focused(focused));
+            Ok(())
+        }
+    }
+
+    impl Drop for StartedCapture {
+        fn drop(&mut self) {
+            self.0.calls.borrow_mut().push(CaptureCall::Dropped);
+        }
+    }
+
     fn live_view(
         files: Option<Box<dyn FileTransferBridge>>,
         cx: &mut TestAppContext,
@@ -1350,6 +1446,19 @@ mod tests {
         Entity<SessionView>,
         mpsc::UnboundedReceiver<ClientCommand>,
         &mut VisualTestContext,
+    ) {
+        live_view_with(files, &FakeCapture::default(), cx)
+    }
+
+    /// A live view of 800x600 without a connection.
+    fn live_view_with<'a>(
+        files: Option<Box<dyn FileTransferBridge>>,
+        capture: &FakeCapture,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<SessionView>,
+        mpsc::UnboundedReceiver<ClientCommand>,
+        &'a mut VisualTestContext,
     ) {
         // Nothing runs on it, because the view gets a connection.
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1364,6 +1473,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             let connection = Connection {
                 client,
+                capture: capture.bridge(),
                 updates: Task::ready(()),
                 pictures: Task::ready(()),
             };
@@ -1507,6 +1617,224 @@ mod tests {
         });
         press(cx, "x");
         assert_eq!(sent(&mut commands), []);
+    }
+
+    fn commands(receiver: &mut mpsc::UnboundedReceiver<ClientCommand>) -> Vec<ClientCommand> {
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+    }
+
+    fn released(mode: InputMode) -> [ClientCommand; 2] {
+        [
+            ClientCommand::SendInput(InputEvent::ReleaseAllKeys),
+            ClientCommand::SetInputMode(mode),
+        ]
+    }
+
+    fn captured(view: &Entity<SessionView>, event: CapturedEvent, cx: &mut VisualTestContext) {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_update(Update::Capture(event), window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn mode(view: &Entity<SessionView>, cx: &VisualTestContext) -> CaptureMode {
+        view.read_with(cx, |view, _| view.hud.capture_mode())
+    }
+
+    /// A focused live view with the given toggles on, and nothing recorded yet.
+    fn capturing_view<'a>(
+        hotkeys: bool,
+        game: bool,
+        capture: &FakeCapture,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<SessionView>,
+        mpsc::UnboundedReceiver<ClientCommand>,
+        &'a mut VisualTestContext,
+    ) {
+        let (view, mut receiver, cx) = live_view_with(None, capture, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.back_to_screen(window, cx);
+            if hotkeys {
+                view.toggle_hotkeys(window, cx);
+            }
+            if game {
+                view.start_game_mode(window, cx);
+            }
+        });
+        cx.run_until_parked();
+        capture.take();
+        commands(&mut receiver);
+        (view, receiver, cx)
+    }
+
+    #[gpui::test]
+    fn toggles_drive_the_capture_and_the_host(cx: &mut TestAppContext) {
+        use CaptureCall::{Attached, Focused, Mode};
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(false, false, &capture, cx);
+
+        view.update_in(cx, |view, window, cx| view.toggle_hotkeys(window, cx));
+        assert_eq!(
+            capture.take(),
+            [
+                Attached(WindowHandle::None),
+                Focused(true),
+                Mode(CaptureMode::HotkeysOnly)
+            ]
+        );
+        assert_eq!(commands(&mut receiver), released(InputMode::Desktop));
+
+        view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
+        assert_eq!(capture.take(), [Mode(CaptureMode::GameMode)]);
+        assert_eq!(commands(&mut receiver), released(InputMode::Game));
+
+        captured(&view, CapturedEvent::EscapeChordTriggered, cx);
+        assert_eq!(capture.take(), [Mode(CaptureMode::HotkeysOnly)]);
+        assert_eq!(commands(&mut receiver), released(InputMode::Desktop));
+
+        view.update_in(cx, |view, window, cx| view.toggle_hotkeys(window, cx));
+        assert_eq!(capture.take(), [Mode(CaptureMode::Disabled)]);
+        assert_eq!(commands(&mut receiver), released(InputMode::Desktop));
+    }
+
+    #[gpui::test]
+    fn the_escape_chord_releases_one_mode_at_a_time(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(true, true, &capture, cx);
+        let toast = |cx: &VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.release_toast.as_ref().map(|(text, _)| text.clone())
+            })
+        };
+
+        captured(&view, CapturedEvent::EscapeChordTriggered, cx);
+        assert_eq!(mode(&view, cx), CaptureMode::HotkeysOnly);
+        assert_eq!(
+            toast(cx).as_deref(),
+            Some("Pointer Lock released — Ctrl+Alt+Shift+G")
+        );
+        // The remote screen keeps the keyboard.
+        assert!(view.read_with(cx, |view, _| view.input_active));
+
+        captured(&view, CapturedEvent::EscapeChordTriggered, cx);
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+        assert!(!view.read_with(cx, |view, _| view.input_active));
+        assert!(toast(cx).is_some());
+        cx.executor().advance_clock(TOAST_TIME);
+        cx.run_until_parked();
+        assert_eq!(toast(cx), None);
+
+        // One that was still on its way when the capture ended.
+        commands(&mut receiver);
+        captured(&view, CapturedEvent::EscapeChordTriggered, cx);
+        assert_eq!(commands(&mut receiver), []);
+        assert_eq!(toast(cx), None);
+    }
+
+    #[gpui::test]
+    fn losing_focus_ends_game_mode_and_releases_keys(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(true, true, &capture, cx);
+        // A loss from before the window became active again.
+        captured(&view, CapturedEvent::FocusLost, cx);
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+
+        cx.deactivate_window();
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), CaptureMode::HotkeysOnly);
+        assert_eq!(
+            capture.take(),
+            [
+                CaptureCall::Focused(false),
+                CaptureCall::Mode(CaptureMode::HotkeysOnly)
+            ]
+        );
+        assert_eq!(commands(&mut receiver), released(InputMode::Desktop));
+
+        captured(&view, CapturedEvent::FocusLost, cx);
+        assert_eq!(sent(&mut receiver), [InputEvent::ReleaseAllKeys]);
+    }
+
+    #[gpui::test]
+    fn a_failed_capture_turns_the_toggles_off(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(false, false, &capture, cx);
+        capture.broken.set(true);
+        view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+        assert!(view.read_with(cx, |view, _| view.capture_failure.is_some()));
+        assert_eq!(
+            commands(&mut receiver).last(),
+            Some(&ClientCommand::SetInputMode(InputMode::Desktop))
+        );
+
+        capture.broken.set(false);
+        view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+        assert!(view.read_with(cx, |view, _| view.capture_failure.is_none()));
+    }
+
+    #[gpui::test]
+    fn leaving_or_ending_the_session_drops_the_capture(cx: &mut TestAppContext) {
+        type End = fn(&mut SessionView, &mut Window, &mut Context<SessionView>);
+        let ends: [End; 3] = [
+            |view, window, cx| {
+                // The app's navigation takes the focus first.
+                cx.focus_handle().focus(window, cx);
+                view.leave(window, cx);
+            },
+            |view, _, cx| view.close(cx),
+            |view, _, cx| view.ended("gone".into(), cx),
+        ];
+        for (end, game) in ends.into_iter().flat_map(|end| [(end, false), (end, true)]) {
+            let capture = FakeCapture::default();
+            let (view, mut receiver, cx) = capturing_view(true, game, &capture, cx);
+            view.update_in(cx, end);
+            assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+            assert_eq!(capture.take().last(), Some(&CaptureCall::Dropped));
+            let sent = commands(&mut receiver);
+            for command in released(InputMode::Desktop) {
+                assert!(sent.contains(&command), "{sent:?}");
+            }
+        }
+    }
+
+    /// On Windows the window still sees the clicks that the capture reports.
+    #[gpui::test]
+    fn the_viewport_sends_no_pointer_input_in_game_mode(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(true, false, &capture, cx);
+        view.update_in(cx, |view, window, cx| {
+            let frame = DecodedFrame {
+                width: 1600,
+                height: 900,
+                display_gen: 1,
+                bgra: vec![0; 1600 * 900 * 4],
+            };
+            view.show_picture(Picture::new(frame).unwrap(), window, cx);
+        });
+        let pointer_events =
+            |cx: &mut VisualTestContext, receiver: &mut mpsc::UnboundedReceiver<ClientCommand>| {
+                cx.run_until_parked();
+                commands(receiver);
+                let position = point(px(400.), px(300.));
+                cx.simulate_mouse_move(position, None, Modifiers::none());
+                cx.simulate_click(position, Modifiers::none());
+                cx.simulate_event(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Lines(point(0., 3.)),
+                    ..Default::default()
+                });
+                commands(receiver).len()
+            };
+        // Move, press and release with their positions, scroll with its position.
+        assert_eq!(pointer_events(cx, &mut receiver), 7);
+        view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
+        assert_eq!(pointer_events(cx, &mut receiver), 0);
+        captured(&view, CapturedEvent::EscapeChordTriggered, cx);
+        assert_eq!(pointer_events(cx, &mut receiver), 7);
     }
 
     #[test]
