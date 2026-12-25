@@ -79,7 +79,12 @@ pub(crate) struct Dup {
 }
 
 fn open_selected() -> Result<Dup, String> {
-    open_dup(&super::output().ok_or("no display attached to the desktop")?)
+    let dup = open_dup(&super::output().ok_or("no display attached to the desktop")?)?;
+    let rot = unsafe { dup.dup.GetDesc() }.Rotation;
+    if rot != DXGI_MODE_ROTATION_IDENTITY && rot != DXGI_MODE_ROTATION_UNSPECIFIED {
+        log::warn!("the display is rotated; it streams in its unrotated orientation");
+    }
+    Ok(dup)
 }
 
 pub(crate) fn open_dup(out: &super::Output) -> Result<Dup, String> {
@@ -108,10 +113,6 @@ pub(crate) fn open_dup(out: &super::Output) -> Result<Dup, String> {
         )
     })?;
     let desc = unsafe { dup.GetDesc() };
-    let rot = desc.Rotation;
-    if rot != DXGI_MODE_ROTATION_IDENTITY && rot != DXGI_MODE_ROTATION_UNSPECIFIED {
-        log::warn!("the display is rotated; it streams in its unrotated orientation");
-    }
     let (width, height) = (desc.ModeDesc.Width, desc.ModeDesc.Height);
     let tdesc = D3D11_TEXTURE2D_DESC {
         Width: width,
