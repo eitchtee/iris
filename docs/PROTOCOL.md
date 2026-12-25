@@ -94,6 +94,7 @@ Unknown bits are ignored.
 | 5 | `REMOTE_UNLOCK_SAS` |
 | 6 | `FULL_HOTKEY_CAPTURE` |
 | 7 | `HW_ENCODE` |
+| 8 | `AUTO_GAME_MODE` (see [Automatic game mode](#automatic-game-mode)) |
 
 ## Binary frames
 
@@ -135,6 +136,23 @@ Each `input_event` wraps an `event` object with its own `kind`.
 
 Clients send `release_all_keys` when they lose focus or change mode. The host also releases
 all held keys and buttons when the mode changes or the connection ends.
+
+### Automatic game mode
+
+`mouse_grab_changed` has a boolean `grabbed`: whether a game on the host has taken the mouse for
+itself. The host sends it only to clients that set `AUTO_GAME_MODE`, and only when it changes. A
+session starts with `grabbed` false, so if a game already has the mouse, the host says so shortly
+after `accepted`.
+
+The mouse counts as grabbed while either is true:
+
+- The cursor is confined to a part of the desktop.
+- The cursor is hidden and the active window covers a display. A hidden cursor alone doesn't
+  count, because many programs hide it while the user types.
+
+It has to be grabbed for 150 ms or released for 80 ms before the host reports the change.
+
+The message changes nothing on the host. A client that wants to follow it sends `set_input_mode`.
 
 ## Displays and follow mode
 

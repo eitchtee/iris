@@ -27,6 +27,7 @@ use iris_proto::{
 use iris_voxl::{
     encoder_trait::{create_encoder, EncoderConfig, Frame, Plane, VideoEncoder},
     follow::FollowController,
+    mouse_grab::MouseGrabDetector,
 };
 use parking_lot::{Condvar, Mutex};
 use tokio::{
@@ -53,6 +54,8 @@ const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(500);
 /// How often the cursor and the active window are looked up while following them.
 const FOLLOW_TICK: Duration = Duration::from_millis(50);
+/// How often to look whether a game has grabbed the mouse.
+const MOUSE_GRAB_TICK: Duration = Duration::from_millis(100);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const STREAM_RETRY: Duration = Duration::from_secs(2);
 
@@ -228,6 +231,13 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
         let mut tick = interval(TICK);
         let mut follow_tick = interval(FOLLOW_TICK);
         follow_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut mouse_grab_tick = interval(MOUSE_GRAB_TICK);
+        mouse_grab_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Clients that don't know the message would hang up.
+        let auto_game_mode = session
+            .client
+            .capabilities
+            .contains(Capabilities::AUTO_GAME_MODE);
         let mut heard = Instant::now();
         loop {
             tokio::select! {
@@ -241,6 +251,7 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
                 _ = follow_tick.tick(), if session.follow.mode() != FollowMode::Off => {
                     session.follow()?;
                 }
+                _ = mouse_grab_tick.tick(), if auto_game_mode => session.watch_mouse_grab()?,
                 content = copied(&mut clipboard) => session.share_clipboard(content)?,
                 message = incoming.next() => {
                     heard = Instant::now();
@@ -336,6 +347,7 @@ struct Session {
     active: Option<DisplayInfo>,
     stream: Option<Stream>,
     follow: FollowController,
+    mouse_grab: MouseGrabDetector,
     mode: InputMode,
     /// Of the client's last update, and of ours.
     clipboard_sequence: Option<u64>,
@@ -379,6 +391,7 @@ impl Session {
             active: None,
             stream: None,
             follow: FollowController::default(),
+            mouse_grab: MouseGrabDetector::default(),
             mode: InputMode::Desktop,
             clipboard_sequence: None,
             clipboard_sent: 0,
@@ -457,6 +470,14 @@ impl Session {
         let sample = self.host.backend.focus(&self.displays);
         match self.follow.update(&sample, Instant::now()) {
             Some(id) => self.select(&id),
+            None => Ok(()),
+        }
+    }
+
+    fn watch_mouse_grab(&mut self) -> Result<(), Ended> {
+        let sample = self.host.backend.mouse_grab(&self.displays);
+        match self.mouse_grab.update(&sample, Instant::now()) {
+            Some(grabbed) => self.send(&ControlMessage::MouseGrabChanged { grabbed }),
             None => Ok(()),
         }
     }

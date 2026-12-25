@@ -26,6 +26,7 @@ use iris_voxl::{
     encoder_trait::FrameFormat,
     follow::FocusSample,
     live_input::{Injected, KeyAction, MockInputInjector},
+    mouse_grab::GrabSample,
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -55,6 +56,7 @@ struct TestBackend {
     unplugged: Mutex<bool>,
     locked: Mutex<bool>,
     focus: Mutex<FocusSample>,
+    mouse_grab: Mutex<GrabSample>,
     clipboard: watch::Sender<Option<ClipboardContent>>,
 }
 
@@ -88,6 +90,10 @@ impl HostBackend for TestBackend {
 
     fn focus(&self, _: &[DisplayInfo]) -> FocusSample {
         self.focus.lock().clone()
+    }
+
+    fn mouse_grab(&self, _: &[DisplayInfo]) -> GrabSample {
+        *self.mouse_grab.lock()
     }
 
     fn input(&self, event: InputEvent, display: Option<&DisplayInfo>) {
@@ -264,7 +270,11 @@ struct Client(WebSocketStream<TlsStream<TcpStream>>, Capabilities);
 
 impl Client {
     /// Connects and sends the hello of `identity`, returning the host's key and nonce.
-    async fn hello(host: &HostHandle, identity: &DeviceIdentity) -> (Self, [u8; 32], [u8; 32]) {
+    async fn hello(
+        host: &HostHandle,
+        identity: &DeviceIdentity,
+        capabilities: Capabilities,
+    ) -> (Self, [u8; 32], [u8; 32]) {
         let (socket, _) =
             tokio_tungstenite::client_async("wss://localhost/ws", connect(host).await)
                 .await
@@ -275,7 +285,7 @@ impl Client {
                 protocol_version: PROTOCOL_VERSION,
                 public_key: identity.public_key(),
                 device_name: "Laptop\u{1b}[2J".into(),
-                capabilities: Capabilities::CLIPBOARD,
+                capabilities,
             }))
             .await;
         let ControlMessage::ServerHello(hello) = client.control().await else {
@@ -291,7 +301,15 @@ impl Client {
 
     /// Goes as far as the host's verdict on the signature.
     async fn authenticate(host: &HostHandle, identity: &DeviceIdentity) -> (Self, Value) {
-        let (mut client, host_key, nonce) = Self::hello(host, identity).await;
+        Self::authenticate_as(host, identity, Capabilities::CLIPBOARD).await
+    }
+
+    async fn authenticate_as(
+        host: &HostHandle,
+        identity: &DeviceIdentity,
+        capabilities: Capabilities,
+    ) -> (Self, Value) {
+        let (mut client, host_key, nonce) = Self::hello(host, identity, capabilities).await;
         let signature = identity.sign_challenge(&host_key, &nonce);
         client
             .send(ControlMessage::AuthResponse { signature })
@@ -306,10 +324,14 @@ impl Client {
     }
 
     async fn paired_with(host: &HostHandle) -> (Self, String) {
+        Self::paired_as(host, Capabilities::CLIPBOARD).await
+    }
+
+    async fn paired_as(host: &HostHandle, capabilities: Capabilities) -> (Self, String) {
         let identity = DeviceIdentity::generate();
         let key = identity.public_key();
         host.trust().add_trusted(&key, "test").unwrap();
-        let (mut client, verdict) = Self::authenticate(host, &identity).await;
+        let (mut client, verdict) = Self::authenticate_as(host, &identity, capabilities).await;
         assert_eq!(verdict["status"], "accepted");
         assert!(matches!(
             client.control().await,
@@ -479,7 +501,8 @@ async fn declined_and_unproven_clients_get_nothing() {
     // Claims a paired key without having it, after trying to skip ahead.
     let key = identity.public_key();
     f.host.trust().add_trusted(&key, "test").unwrap();
-    let (mut client, host_key, nonce) = Client::hello(&f.host, &identity).await;
+    let (mut client, host_key, nonce) =
+        Client::hello(&f.host, &identity, Capabilities::CLIPBOARD).await;
     client.send(ControlMessage::PairRequest).await;
     client.send(ControlMessage::SendSas).await;
     let signature = DeviceIdentity::generate().sign_challenge(&host_key, &nonce);
@@ -814,6 +837,36 @@ async fn follow_modes_choose_what_to_follow() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     client.sync().await;
     assert_eq!(f.host.status().active_display_id.as_deref(), Some("one"));
+}
+
+#[tokio::test]
+async fn clients_that_ask_hear_when_a_game_grabs_the_mouse() {
+    let f = start().await;
+    let (mut client, _) = Client::paired_as(&f.host, Capabilities::AUTO_GAME_MODE).await;
+    // Doesn't know the message, so it must not get any.
+    let (mut old, _) = Client::paired(&f).await;
+    for client in [&mut client, &mut old] {
+        assert!(matches!(
+            client.control().await,
+            ControlMessage::DisplayChanged { .. }
+        ));
+    }
+
+    for grabbed in [true, false] {
+        f.backend.mouse_grab.lock().cursor_clipped = grabbed;
+        // The next message, so nothing came before the change, and it came once.
+        assert_eq!(
+            client.control().await,
+            ControlMessage::MouseGrabChanged { grabbed }
+        );
+    }
+    for client in [&mut client, &mut old] {
+        client.send(ControlMessage::Ping { client_ts_us: 1 }).await;
+        assert!(matches!(
+            client.control().await,
+            ControlMessage::Pong { .. }
+        ));
+    }
 }
 
 #[tokio::test]

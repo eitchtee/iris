@@ -2,7 +2,7 @@
 //! [voxl](https://github.com/tembo/voxl). See `UPSTREAM.md` for what differs.
 //!
 //! Iris code should build on [`live_capture`], [`live_input`], [`encoder_trait`], [`displays`],
-//! [`follow`] and [`clipboard`]; the other modules are voxl's own.
+//! [`follow`], [`mouse_grab`] and [`clipboard`]; the other modules are voxl's own.
 
 // Upstream code that was private to voxl and never documented for callers.
 #![allow(
@@ -42,6 +42,7 @@ pub mod login;
 #[cfg(target_os = "macos")]
 pub mod mac;
 pub mod mic;
+pub mod mouse_grab;
 pub mod mp4;
 pub mod record;
 #[cfg(target_os = "linux")]
