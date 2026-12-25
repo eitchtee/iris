@@ -56,6 +56,8 @@ struct TestBackend {
     locked: Mutex<bool>,
     focus: Mutex<FocusSample>,
     clipboard: watch::Sender<Option<ClipboardContent>>,
+    /// To every session that takes sound.
+    audio: Mutex<Vec<mpsc::Sender<BinaryFrame>>>,
 }
 
 fn display(id: &str, width: u32) -> DisplayInfo {
@@ -118,6 +120,16 @@ impl HostBackend for TestBackend {
 
     fn wake_display(&self) {
         self.done.lock().push("wake".into());
+    }
+
+    fn audio(&self) -> Option<mpsc::Receiver<BinaryFrame>> {
+        let (sender, receiver) = mpsc::channel(4);
+        self.audio.lock().push(sender);
+        Some(receiver)
+    }
+
+    fn set_audio_muted(&self, muted: bool) {
+        self.done.lock().push(format!("muted: {muted}"));
     }
 }
 
@@ -259,12 +271,19 @@ async fn http(host: &HostHandle, request: &str, token: Option<&str>, body: &str)
     (status, body.into())
 }
 
+/// What most clients here can do.
+const CLIPBOARD: Capabilities = Capabilities::CLIPBOARD;
+
 /// A connection, and what the host can do.
 struct Client(WebSocketStream<TlsStream<TcpStream>>, Capabilities);
 
 impl Client {
     /// Connects and sends the hello of `identity`, returning the host's key and nonce.
-    async fn hello(host: &HostHandle, identity: &DeviceIdentity) -> (Self, [u8; 32], [u8; 32]) {
+    async fn hello(
+        host: &HostHandle,
+        identity: &DeviceIdentity,
+        capabilities: Capabilities,
+    ) -> (Self, [u8; 32], [u8; 32]) {
         let (socket, _) =
             tokio_tungstenite::client_async("wss://localhost/ws", connect(host).await)
                 .await
@@ -275,7 +294,7 @@ impl Client {
                 protocol_version: PROTOCOL_VERSION,
                 public_key: identity.public_key(),
                 device_name: "Laptop\u{1b}[2J".into(),
-                capabilities: Capabilities::CLIPBOARD,
+                capabilities,
             }))
             .await;
         let ControlMessage::ServerHello(hello) = client.control().await else {
@@ -290,8 +309,12 @@ impl Client {
     }
 
     /// Goes as far as the host's verdict on the signature.
-    async fn authenticate(host: &HostHandle, identity: &DeviceIdentity) -> (Self, Value) {
-        let (mut client, host_key, nonce) = Self::hello(host, identity).await;
+    async fn authenticate(
+        host: &HostHandle,
+        identity: &DeviceIdentity,
+        capabilities: Capabilities,
+    ) -> (Self, Value) {
+        let (mut client, host_key, nonce) = Self::hello(host, identity, capabilities).await;
         let signature = identity.sign_challenge(&host_key, &nonce);
         client
             .send(ControlMessage::AuthResponse { signature })
@@ -306,10 +329,14 @@ impl Client {
     }
 
     async fn paired_with(host: &HostHandle) -> (Self, String) {
+        Self::paired_as(host, CLIPBOARD).await
+    }
+
+    async fn paired_as(host: &HostHandle, capabilities: Capabilities) -> (Self, String) {
         let identity = DeviceIdentity::generate();
         let key = identity.public_key();
         host.trust().add_trusted(&key, "test").unwrap();
-        let (mut client, verdict) = Self::authenticate(host, &identity).await;
+        let (mut client, verdict) = Self::authenticate(host, &identity, capabilities).await;
         assert_eq!(verdict["status"], "accepted");
         assert!(matches!(
             client.control().await,
@@ -423,7 +450,7 @@ async fn healthz_needs_no_session() {
 async fn unknown_client_pairs_and_stays_paired_across_restarts() {
     let mut f = start().await;
     let identity = DeviceIdentity::generate();
-    let (mut client, verdict) = Client::authenticate(&f.host, &identity).await;
+    let (mut client, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
     let promised = Capabilities::GAME_MODE | Capabilities::MULTI_MONITOR;
     assert_eq!(client.1, promised | Capabilities::FILE_TRANSFER);
     assert_eq!(verdict["status"], "pairing_required");
@@ -458,7 +485,7 @@ async fn unknown_client_pairs_and_stays_paired_across_restarts() {
     let f = start_in(f.dir).await;
     assert_eq!(f.host.status().device_id, status.device_id);
     assert_eq!(f.host.tls_fingerprint(), fingerprint);
-    let (_, verdict) = Client::authenticate(&f.host, &identity).await;
+    let (_, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
     assert_eq!(verdict["status"], "accepted");
 }
 
@@ -467,7 +494,7 @@ async fn declined_and_unproven_clients_get_nothing() {
     let mut f = start().await;
     let identity = DeviceIdentity::generate();
 
-    let (mut client, _) = Client::authenticate(&f.host, &identity).await;
+    let (mut client, _) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
     client.send(ControlMessage::PairRequest).await;
     let prompt = f.prompts.recv().await.unwrap();
     prompt.responder.send(false).unwrap();
@@ -479,7 +506,7 @@ async fn declined_and_unproven_clients_get_nothing() {
     // Claims a paired key without having it, after trying to skip ahead.
     let key = identity.public_key();
     f.host.trust().add_trusted(&key, "test").unwrap();
-    let (mut client, host_key, nonce) = Client::hello(&f.host, &identity).await;
+    let (mut client, host_key, nonce) = Client::hello(&f.host, &identity, CLIPBOARD).await;
     client.send(ControlMessage::PairRequest).await;
     client.send(ControlMessage::SendSas).await;
     let signature = DeviceIdentity::generate().sign_challenge(&host_key, &nonce);
@@ -565,6 +592,7 @@ async fn input_and_commands_reach_the_backend() {
             "sas".into(),
             "wake".into(),
             "one: ReleaseAllKeys".into(),
+            "muted: false".into(),
         ]
     );
 }
@@ -576,7 +604,7 @@ async fn clients_hear_of_the_lock_screen_and_can_send_ctrl_alt_del() {
     let identity = DeviceIdentity::generate();
     let key = identity.public_key();
     f.host.trust().add_trusted(&key, "test").unwrap();
-    let (mut client, _) = Client::authenticate(&f.host, &identity).await;
+    let (mut client, _) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
     let desktop = |state| ControlMessage::DesktopStateChanged { state };
     assert_eq!(client.control().await, desktop(DesktopState::LockScreen));
     for _ in ["display_list", "display_changed"] {
@@ -929,7 +957,9 @@ async fn live_backend_streams_every_display() {
         | Capabilities::CLIPBOARD
         | Capabilities::HW_ENCODE
         | Capabilities::GAME_MODE
-        | Capabilities::FULL_HOTKEY_CAPTURE;
+        | Capabilities::FULL_HOTKEY_CAPTURE
+        | Capabilities::AUDIO
+        | Capabilities::HOST_AUDIO_MUTE;
     assert!(client.1.contains(live));
 
     let mut decoder = iris_decode::video::create_default_decoder();
@@ -983,6 +1013,68 @@ async fn live_backend_streams_every_display() {
         assert!(!first, "no video from {}", display.id);
     }
     host.shutdown().await;
+}
+
+#[tokio::test]
+async fn sound_goes_only_to_clients_that_take_it() {
+    let f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    client.sync().await;
+    assert!(f.backend.audio.lock().is_empty());
+
+    let (mut client, _) = Client::paired_as(&f.host, Capabilities::AUDIO).await;
+    let sound = BinaryFrame::Audio {
+        timestamp_us: 7,
+        data: vec![1, 2, 3, 4, 5].into(),
+    };
+    let sender = f.backend.audio.lock().pop().unwrap();
+    sender.send(sound.clone()).await.unwrap();
+    loop {
+        if let Message::Binary(data) = client.next().await.expect("the host hung up") {
+            let frame = BinaryFrame::decode(data).unwrap();
+            if !matches!(frame, BinaryFrame::Video { .. }) {
+                assert_eq!(frame, sound);
+                break;
+            }
+        }
+    }
+    drop(client);
+    // Which ends the capture.
+    timeout(Duration::from_secs(5), sender.closed())
+        .await
+        .expect("still capturing");
+}
+
+#[tokio::test]
+async fn speakers_come_back_when_the_last_viewer_leaves() {
+    let f = start().await;
+    let (mut a, _) = Client::paired(&f).await;
+    let (mut b, _) = Client::paired(&f).await;
+    a.send(ControlMessage::SetHostAudioMute { muted: true })
+        .await;
+    a.sync().await;
+    let muting = || {
+        let done = f.backend.done.lock();
+        done.iter()
+            .filter(|d| d.starts_with("muted"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let viewers = async |count| {
+        let left = async {
+            while f.host.status().connected_clients != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), left).await.unwrap();
+    };
+    drop(a);
+    viewers(1).await;
+    b.sync().await;
+    assert_eq!(muting(), ["muted: true"]);
+    drop(b);
+    viewers(0).await;
+    assert_eq!(muting(), ["muted: true", "muted: false"]);
 }
 
 #[tokio::test]

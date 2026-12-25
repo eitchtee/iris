@@ -8,6 +8,7 @@ pub mod cli;
 pub mod discovery;
 mod error;
 mod files;
+pub mod self_install;
 pub mod server;
 mod session;
 mod storage;

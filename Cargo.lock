@@ -3064,6 +3064,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.5",
  "rcgen",
+ "roxmltree",
  "serde",
  "serde_json",
  "socket2",

@@ -40,12 +40,20 @@ tokio-util = { version = "0.7", features = ["io", "rt"] }
 windows = { version = "0.61", features = [
 	"Win32_Foundation",
 	"Win32_Security",
+	"Win32_Security_Authorization",
+	"Win32_Storage_FileSystem",
+	"Win32_System_Com",
+	"Win32_System_Console",
+	"Win32_System_Registry",
 	"Win32_System_RemoteDesktop",
 	"Win32_System_Threading",
+	"Win32_UI_Shell",
+	"Win32_UI_WindowsAndMessaging",
 ] }
 windows-service = "0.8"
 
 [dev-dependencies]
 futures-util = "0.3"
 iris-decode = { path = "../iris-decode" }
+roxmltree = "0.21"
 tokio-tungstenite = "0.29"

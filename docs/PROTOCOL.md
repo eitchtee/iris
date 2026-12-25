@@ -27,6 +27,7 @@ from the two peers cannot be compared directly.
 | Displays | `select_display`, `set_follow_mode`, `request_keyframe` | `display_list`, `display_changed` | |
 | Input | `set_input_mode`, `input_event` | | |
 | Clipboard | | | `clipboard_update` |
+| Audio | `set_host_audio_mute` | | |
 | Secure desktop | `send_sas`, `wake_display` | `desktop_state_changed` | |
 | Telemetry | `ping` | `pong`, `stream_stats` | |
 
@@ -94,6 +95,8 @@ Unknown bits are ignored.
 | 5 | `REMOTE_UNLOCK_SAS` |
 | 6 | `FULL_HOTKEY_CAPTURE` |
 | 7 | `HW_ENCODE` |
+| 8 | `AUDIO` (see [Audio](#audio)) |
+| 9 | `HOST_AUDIO_MUTE` |
 
 ## Binary frames
 
@@ -103,7 +106,7 @@ WebSocket message.
 | Type | Frame | Layout after the type byte |
 | --- | --- | --- |
 | `0x01` | Video, H.264 NAL unit | `flags: u8`, `timestamp_us: u64`, `display_gen: u32`, data: rest |
-| `0x02` | Audio, Opus, host → client | `timestamp_us: u64`, data: rest |
+| `0x02` | [Audio](#audio), host → client | `timestamp_us: u64`, data: rest |
 | `0x03` | Microphone, Opus, client → host | data: rest |
 | `0x04` | Relative mouse move | `dx: i32`, `dy: i32` |
 | `0x05` | Raw key | `hid_usage: u16`, `down: u8` (0 or 1) |
@@ -167,6 +170,22 @@ generation in the same way. Clients should wait at least a second before they as
 
 `mouse_move_abs` repeats the `display_gen` of the frame the user was looking at. The host
 drops moves from older generations, so they cannot land on the wrong display.
+
+## Audio
+
+A host sends what it plays to clients that have `AUDIO`. The data of each audio frame starts with a
+byte for its format:
+
+| Format | Rest of the data |
+| --- | --- |
+| `0x01` | PCM: 48 kHz, stereo, interleaved `i16`, **little-endian**. 960 samples per channel, 20 ms. |
+| `0x02` | One Opus packet, 48 kHz stereo. Hosts send only PCM for now. |
+
+Clients skip formats they do not know. Nothing is sent during silence.
+
+`set_host_audio_mute` mutes or unmutes the host's default output device, and needs
+`HOST_AUDIO_MUTE`. The state is shared by all clients. When the last one disconnects, the host puts
+its speakers back as they were.
 
 ## Clipboard
 
