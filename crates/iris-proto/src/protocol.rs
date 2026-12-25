@@ -22,6 +22,7 @@ impl Capabilities {
     pub const REMOTE_UNLOCK_SAS: Self = Self(1 << 5);
     pub const FULL_HOTKEY_CAPTURE: Self = Self(1 << 6);
     pub const HW_ENCODE: Self = Self(1 << 7);
+    pub const AUTO_GAME_MODE: Self = Self(1 << 8);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -119,6 +120,11 @@ pub enum ControlMessage {
 
     DesktopStateChanged {
         state: DesktopState,
+    },
+    /// Whether a game on the host has taken the mouse for itself. Only for clients with
+    /// [`Capabilities::AUTO_GAME_MODE`].
+    MouseGrabChanged {
+        grabbed: bool,
     },
     /// Ask the host to raise the Secure Attention Sequence (Ctrl+Alt+Del).
     SendSas,
@@ -452,6 +458,10 @@ mod tests {
                     state: DesktopState::SecureUac,
                 },
                 json!({"type": "desktop_state_changed", "state": "secure_uac"}),
+            ),
+            (
+                ControlMessage::MouseGrabChanged { grabbed: true },
+                json!({"type": "mouse_grab_changed", "grabbed": true}),
             ),
             (ControlMessage::SendSas, json!({"type": "send_sas"})),
             (ControlMessage::WakeDisplay, json!({"type": "wake_display"})),

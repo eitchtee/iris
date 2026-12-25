@@ -15,6 +15,7 @@ use iris_voxl::{
     hw_encoder,
     live_capture::ScreenCapturer,
     live_input::{InputInjector, LiveInput, NativeInputInjector},
+    mouse_grab::{sample_mouse_grab, GrabSample},
 };
 use tokio::sync::watch;
 
@@ -39,6 +40,11 @@ pub trait HostBackend: Send + Sync {
     /// Which of `displays` have the cursor and the active window now.
     fn focus(&self, _displays: &[DisplayInfo]) -> FocusSample {
         FocusSample::default()
+    }
+
+    /// Whether a game holds the mouse now, going by the cursor and the active window.
+    fn mouse_grab(&self, _displays: &[DisplayInfo]) -> GrabSample {
+        GrabSample::default()
     }
 
     /// Applies input that the session's input mode allows. `display` is the streamed one, which
@@ -151,7 +157,7 @@ impl Default for LiveHostBackend {
 
 impl HostBackend for LiveHostBackend {
     fn capabilities(&self) -> Capabilities {
-        let mut all = Capabilities::AUTO_FOLLOW;
+        let mut all = Capabilities::AUTO_FOLLOW | Capabilities::AUTO_GAME_MODE;
         if self.set_clipboard.is_some() {
             all = all | Capabilities::CLIPBOARD;
         }
@@ -174,6 +180,10 @@ impl HostBackend for LiveHostBackend {
 
     fn focus(&self, displays: &[DisplayInfo]) -> FocusSample {
         sample_focus_displays(displays)
+    }
+
+    fn mouse_grab(&self, displays: &[DisplayInfo]) -> GrabSample {
+        sample_mouse_grab(displays)
     }
 
     fn input(&self, event: InputEvent, display: Option<&DisplayInfo>) {
