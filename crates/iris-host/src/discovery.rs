@@ -113,6 +113,14 @@ fn instance(fullname: &str) -> Option<&str> {
     fullname.strip_suffix(SERVICE)?.strip_suffix('.')
 }
 
+/// Whether the address is from the ranges that Tailscale assigns.
+fn is_tailscale(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => matches!(v4.octets(), [100, 64..=127, ..]),
+        IpAddr::V6(v6) => matches!(v6.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
+    }
+}
+
 /// `None` for services that aren't hosts this version can talk to.
 fn describe(service: &ResolvedService) -> Option<DiscoveredHost> {
     let text = |key| service.txt_properties.get_property_val_str(key);
@@ -128,8 +136,8 @@ fn describe(service: &ResolvedService) -> Option<DiscoveredHost> {
         // Useless without the interface they belong to, which an `IpAddr` can't carry.
         .filter(|ip| !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()))
         .collect();
-    // IPv4 first: hosts listen on it by default.
-    addresses.sort();
+    // The LAN before the detour over Tailscale, and IPv4 first: hosts listen on it by default.
+    addresses.sort_by_key(|ip| (is_tailscale(ip), *ip));
     Some(DiscoveredHost {
         device_id: device_id.into(),
         name: clean_name(text("name").unwrap_or_default()),
@@ -143,6 +151,26 @@ fn describe(service: &ResolvedService) -> Option<DiscoveredHost> {
 mod tests {
     use super::*;
     use iris_proto::auth::DeviceIdentity;
+
+    #[test]
+    fn lan_addresses_come_before_tailscale_ones() {
+        let properties = [("id", "ID"), ("proto", &PROTOCOL_VERSION.to_string())];
+        let ips = "100.64.0.1,fd7a:115c:a1e0::1,192.168.0.2,fd00::2,100.128.0.1";
+        let service =
+            ServiceInfo::new(SERVICE, "ID", "iris-id.local.", ips, 7890, &properties[..]).unwrap();
+        let host = describe(&service.as_resolved_service()).unwrap();
+        assert_eq!(
+            host.addresses,
+            [
+                "100.128.0.1",
+                "192.168.0.2",
+                "fd00::2",
+                "100.64.0.1",
+                "fd7a:115c:a1e0::1"
+            ]
+            .map(|ip| ip.parse::<IpAddr>().unwrap())
+        );
+    }
 
     #[tokio::test]
     #[ignore = "needs a network with multicast"]
