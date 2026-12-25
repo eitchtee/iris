@@ -1,0 +1,123 @@
+[package]
+name = "iris-voxl"
+description = "Screen capture, input, clipboard, audio and encoding for Iris, vendored from tembo/voxl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# Upstream's, so clippy doesn't ask for newer APIs in vendored code.
+rust-version = "1.86"
+# Lets programs that embed this crate read DEP_VOXL_RPATH (see build.rs).
+links = "voxl"
+
+[features]
+# The default build needs no vcpkg, libclang or esbuild.
+default = []
+# Software H.264 and the streaming server built on it: links x264, plus libyuv outside macOS.
+x264 = ["dep:env_logger"]
+# Desktop audio and Opus microphone packets: links Opus, plus PulseAudio on Linux.
+opus-audio = []
+# Bundles web/ with esbuild and serves it from the HTTP server.
+web-client = []
+
+[dependencies]
+iris-proto = { path = "../iris-proto" }
+tokio = { workspace = true, features = [
+	"rt-multi-thread",
+	"macros",
+	"net",
+	"sync",
+	"time",
+	"signal",
+	"fs",
+	"io-util",
+] }
+axum = { version = "0.8", features = ["ws"] }
+libc = "0.2"
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot = "0.12"
+log = "0.4"
+env_logger = { version = "0.11", optional = true }
+futures-util = { version = "0.3", default-features = false, features = [
+	"sink",
+] }
+png = "0.18"
+base64 = "0.22"
+getrandom = "0.3"
+zip = { version = "7", default-features = false, features = [
+	"deflate-flate2-zlib-rs",
+] }
+# HTTPS (src/tls.rs), on ring so no extra C toolchain is needed.
+tokio-rustls = { version = "0.26", default-features = false, features = [
+	"logging",
+	"tls12",
+	"ring",
+] }
+rcgen = { version = "0.13", default-features = false, features = [
+	"crypto",
+	"pem",
+	"ring",
+] }
+hyper-util = { version = "0.1", features = [
+	"server-auto",
+	"service",
+	"tokio",
+	"http1",
+	"http2",
+] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["fs", "poll", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = [
+	"shm",
+	"damage",
+	"xfixes",
+	"xtest",
+	"shape",
+	"xinput",
+	"randr",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+	"Win32_Devices_FunctionDiscovery",
+	"Win32_Foundation",
+	"Win32_Graphics_Direct3D",
+	"Win32_Graphics_Direct3D11",
+	"Win32_Graphics_Dxgi",
+	"Win32_Graphics_Dxgi_Common",
+	"Win32_Graphics_Gdi",
+	"Win32_Media_Audio",
+	"Win32_Security",
+	"Win32_System_Com",
+	"Win32_System_Com_StructuredStorage",
+	"Win32_System_DataExchange",
+	"Win32_System_Memory",
+	"Win32_System_Ole",
+	"Win32_System_StationsAndDesktops",
+	"Win32_System_Threading",
+	"Win32_System_Variant",
+	"Win32_UI_HiDpi",
+	"Win32_UI_Input_KeyboardAndMouse",
+	"Win32_UI_Shell_PropertiesSystem",
+	"Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.61"
+
+[build-dependencies]
+bindgen = "0.72"
+pkg-config = "0.3"
+vcpkg = "0.2"

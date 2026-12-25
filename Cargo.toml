@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/iris-proto"]
+members = ["crates/iris-proto", "crates/iris-voxl"]
 
 [workspace.package]
 version = "0.1.0"
