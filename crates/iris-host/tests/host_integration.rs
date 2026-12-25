@@ -1,0 +1,651 @@
+//! A client on this machine talking to a real host over TLS.
+
+use std::{path::Path, sync::Arc, thread, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use iris_host::{
+    tls::certificate_fingerprint, CapturedFrame, CapturedPlane, FrameSource, HostBackend,
+    HostConfig, HostHandle, HostServer, PairingPrompt,
+};
+use iris_proto::{
+    auth::{content_sha256, DeviceIdentity},
+    frame::BinaryFrame,
+    hid::HidUsage,
+    protocol::{
+        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DisplayInfo,
+        FollowMode, InputEvent, InputMode, PROTOCOL_VERSION,
+    },
+};
+use iris_voxl::encoder_trait::FrameFormat;
+use parking_lot::Mutex;
+use serde_json::Value;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::mpsc,
+    time::timeout,
+};
+use tokio_rustls::{
+    client::TlsStream,
+    rustls::{
+        self,
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        crypto::{verify_tls13_signature, CryptoProvider},
+        pki_types::{CertificateDer, ServerName, UnixTime},
+        DigitallySignedStruct, SignatureScheme,
+    },
+    TlsConnector,
+};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+
+/// Two small displays, and a record of what clients did.
+#[derive(Default)]
+struct TestBackend {
+    done: Mutex<Vec<String>>,
+    unplugged: Mutex<bool>,
+    followed: Mutex<Option<String>>,
+}
+
+fn display(id: &str, width: u32) -> DisplayInfo {
+    DisplayInfo {
+        id: id.into(),
+        name: id.into(),
+        x: 0,
+        y: 0,
+        width,
+        height: 48,
+        scale_factor: 1.0,
+        is_primary: id == "one",
+    }
+}
+
+impl HostBackend for TestBackend {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::GAME_MODE
+    }
+
+    fn displays(&self) -> Result<Vec<DisplayInfo>, String> {
+        let mut displays = vec![display("one", 64), display("two", 128)];
+        displays.truncate(if *self.unplugged.lock() { 1 } else { 2 });
+        Ok(displays)
+    }
+
+    fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
+        Ok(Box::new(TestSource(display.width, display.height)))
+    }
+
+    fn followed_display(&self, _: FollowMode) -> Option<String> {
+        self.followed.lock().clone()
+    }
+
+    fn input(&self, event: InputEvent, display: Option<&DisplayInfo>) {
+        let on = display.map_or("-", |d| &d.id);
+        self.done.lock().push(format!("{on}: {event:?}"));
+    }
+
+    fn set_clipboard(&self, content: ClipboardContent) {
+        self.done.lock().push(format!("{content:?}"));
+    }
+
+    fn send_sas(&self) {
+        self.done.lock().push("sas".into());
+    }
+
+    fn wake_display(&self) {
+        self.done.lock().push("wake".into());
+    }
+}
+
+struct TestSource(u32, u32);
+
+impl FrameSource for TestSource {
+    fn next_frame(&mut self) -> Result<Option<CapturedFrame>, String> {
+        thread::sleep(Duration::from_millis(5));
+        let (w, h) = (self.0 as usize, self.1 as usize);
+        let plane = |stride: usize, rows: usize| CapturedPlane {
+            data: vec![128; stride * rows].into(),
+            stride,
+        };
+        Ok(Some(CapturedFrame {
+            format: FrameFormat::I420,
+            width: self.0,
+            height: self.1,
+            planes: vec![plane(w, h), plane(w / 2, h / 2), plane(w / 2, h / 2)],
+            timestamp_us: 1,
+        }))
+    }
+}
+
+struct Fixture {
+    host: HostHandle,
+    backend: Arc<TestBackend>,
+    prompts: mpsc::Receiver<PairingPrompt>,
+    dir: tempfile::TempDir,
+}
+
+async fn start_in(dir: tempfile::TempDir) -> Fixture {
+    let (pairing, prompts) = mpsc::channel(4);
+    let backend = Arc::new(TestBackend::default());
+    let mut config = HostConfig::new(dir.path().into(), pairing);
+    config.bind_addr = ([127, 0, 0, 1], 0).into();
+    config.device_name = "Desk".into();
+    config.backend = backend.clone();
+    Fixture {
+        host: HostServer::start(config).await.unwrap(),
+        backend,
+        prompts,
+        dir,
+    }
+}
+
+async fn start() -> Fixture {
+    start_in(tempfile::tempdir().unwrap()).await
+}
+
+/// Accepts only the certificate with this fingerprint, as a client that pinned it does.
+#[derive(Debug)]
+struct Pinned(String, Arc<CryptoProvider>);
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        certificate: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if certificate_fingerprint(certificate) == self.0 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("wrong certificate".into()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.1.signature_verification_algorithms;
+        verify_tls13_signature(message, certificate, signature, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.1.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+async fn connect(host: &HostHandle) -> TlsStream<TcpStream> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let pinned = Pinned(host.tls_fingerprint().into(), provider.clone());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(pinned))
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(host.status().bind_addr).await.unwrap();
+    TlsConnector::from(Arc::new(config))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap()
+}
+
+/// One HTTP request; returns the status and body.
+async fn http(host: &HostHandle, request: &str, token: Option<&str>, body: &str) -> (u16, String) {
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    let length = body.len();
+    let request = format!(
+        "{request} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{auth}Content-Length: {length}\r\n\r\n{body}"
+    );
+    let mut stream = connect(host).await;
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    // The host may close without a TLS goodbye.
+    let _ = stream.read_to_end(&mut response).await;
+    let response = String::from_utf8(response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, body.into())
+}
+
+struct Client(WebSocketStream<TlsStream<TcpStream>>);
+
+impl Client {
+    /// Connects and sends the hello of `identity`, returning the host's key and nonce.
+    async fn hello(host: &HostHandle, identity: &DeviceIdentity) -> (Self, [u8; 32], [u8; 32]) {
+        let (socket, _) =
+            tokio_tungstenite::client_async("wss://localhost/ws", connect(host).await)
+                .await
+                .unwrap();
+        let mut client = Self(socket);
+        client
+            .send(ControlMessage::ClientHello(ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                public_key: identity.public_key(),
+                device_name: "Laptop\u{1b}[2J".into(),
+                capabilities: Capabilities::default(),
+            }))
+            .await;
+        let ControlMessage::ServerHello(hello) = client.control().await else {
+            panic!("no server hello");
+        };
+        assert_eq!(hello.device_name, "Desk");
+        assert!(hello.capabilities.contains(Capabilities::GAME_MODE));
+        let ControlMessage::AuthChallenge { nonce } = client.control().await else {
+            panic!("no challenge");
+        };
+        (client, hello.public_key, nonce)
+    }
+
+    /// Goes as far as the host's verdict on the signature.
+    async fn authenticate(host: &HostHandle, identity: &DeviceIdentity) -> (Self, Value) {
+        let (mut client, host_key, nonce) = Self::hello(host, identity).await;
+        let signature = identity.sign_challenge(&host_key, &nonce);
+        client
+            .send(ControlMessage::AuthResponse { signature })
+            .await;
+        let verdict = client.text().await;
+        (client, verdict)
+    }
+
+    /// Connects as an already paired client and reads the first display list.
+    async fn paired(f: &Fixture) -> (Self, String) {
+        let identity = DeviceIdentity::generate();
+        let key = identity.public_key();
+        f.host.trust().add_trusted(&key, "test").unwrap();
+        let (mut client, verdict) = Self::authenticate(&f.host, &identity).await;
+        assert_eq!(verdict["status"], "accepted");
+        assert!(matches!(
+            client.control().await,
+            ControlMessage::DisplayList { .. }
+        ));
+        (client, verdict["session_token"].as_str().unwrap().into())
+    }
+
+    async fn send(&mut self, message: ControlMessage) {
+        let text = serde_json::to_string(&message).unwrap();
+        self.0.send(Message::text(text)).await.unwrap();
+    }
+
+    async fn send_frame(&mut self, frame: BinaryFrame) {
+        let mut buffer = Default::default();
+        frame.encode(&mut buffer);
+        self.0.send(Message::Binary(buffer.freeze())).await.unwrap();
+    }
+
+    /// The next text or binary message, or `None` when the host has hung up.
+    async fn next(&mut self) -> Option<Message> {
+        loop {
+            let next = timeout(Duration::from_secs(10), self.0.next());
+            match next.await.expect("the host went quiet") {
+                Some(Ok(m @ (Message::Text(_) | Message::Binary(_)))) => return Some(m),
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    async fn text(&mut self) -> Value {
+        loop {
+            if let Message::Text(text) = self.next().await.expect("the host hung up") {
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
+    }
+
+    async fn control(&mut self) -> ControlMessage {
+        serde_json::from_value(self.text().await).unwrap()
+    }
+
+    /// Skips to the next video frame.
+    async fn video(&mut self) -> (bool, u32) {
+        loop {
+            if let Message::Binary(data) = self.next().await.expect("the host hung up") {
+                match BinaryFrame::decode(data).unwrap() {
+                    BinaryFrame::Video {
+                        keyframe,
+                        display_gen,
+                        ..
+                    } => return (keyframe, display_gen),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Returns once the host has handled everything sent so far.
+    async fn sync(&mut self) {
+        self.send(ControlMessage::Ping { client_ts_us: 42 }).await;
+        loop {
+            if let ControlMessage::Pong { client_ts_us, .. } = self.control().await {
+                assert_eq!(client_ts_us, 42);
+                return;
+            }
+        }
+    }
+
+    async fn is_closed(&mut self) -> bool {
+        while let Some(message) = self.next().await {
+            assert!(!message.is_text(), "{message:?}");
+        }
+        true
+    }
+}
+
+#[tokio::test]
+async fn healthz_needs_no_session() {
+    let f = start().await;
+    let (status, body) = http(&f.host, "GET /healthz", None, "").await;
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["device_id"], f.host.status().device_id);
+    assert_eq!(body["name"], "Desk");
+    assert_eq!(body["os"], std::env::consts::OS);
+    assert_eq!(body["protocol_version"], PROTOCOL_VERSION);
+}
+
+#[tokio::test]
+async fn unknown_client_pairs_and_stays_paired_across_restarts() {
+    let mut f = start().await;
+    let identity = DeviceIdentity::generate();
+    let (mut client, verdict) = Client::authenticate(&f.host, &identity).await;
+    assert_eq!(verdict["status"], "pairing_required");
+    assert_eq!(f.host.status().connected_clients, 0);
+    client.send(ControlMessage::PairRequest).await;
+
+    let prompt = f.prompts.recv().await.unwrap();
+    assert_eq!(prompt.device_id, identity.device_id().to_string());
+    assert_eq!(prompt.public_key, identity.public_key());
+    assert_eq!(prompt.device_name, "Laptop[2J", "no control characters");
+    prompt.responder.send(true).unwrap();
+
+    let decision = ControlMessage::PairDecision { accepted: true };
+    assert_eq!(client.control().await, decision);
+    assert_eq!(client.text().await["status"], "accepted");
+    let ControlMessage::DisplayList { displays } = client.control().await else {
+        panic!("no display list");
+    };
+    assert_eq!(displays, [display("one", 64), display("two", 128)]);
+
+    let status = f.host.status();
+    assert_eq!(status.connected_clients, 1);
+    assert!(status.running);
+
+    let fingerprint = f.host.tls_fingerprint().to_string();
+    timeout(Duration::from_secs(5), f.host.shutdown())
+        .await
+        .expect("shutdown hangs");
+    let f = start_in(f.dir).await;
+    assert_eq!(f.host.status().device_id, status.device_id);
+    assert_eq!(f.host.tls_fingerprint(), fingerprint);
+    let (_, verdict) = Client::authenticate(&f.host, &identity).await;
+    assert_eq!(verdict["status"], "accepted");
+}
+
+#[tokio::test]
+async fn declined_and_unproven_clients_get_nothing() {
+    let mut f = start().await;
+    let identity = DeviceIdentity::generate();
+
+    let (mut client, _) = Client::authenticate(&f.host, &identity).await;
+    client.send(ControlMessage::PairRequest).await;
+    let prompt = f.prompts.recv().await.unwrap();
+    prompt.responder.send(false).unwrap();
+    let decision = ControlMessage::PairDecision { accepted: false };
+    assert_eq!(client.control().await, decision);
+    assert_eq!(client.text().await["status"], "rejected");
+    assert!(client.is_closed().await);
+
+    // Claims a paired key without having it, after trying to skip ahead.
+    let key = identity.public_key();
+    f.host.trust().add_trusted(&key, "test").unwrap();
+    let (mut client, host_key, nonce) = Client::hello(&f.host, &identity).await;
+    client.send(ControlMessage::PairRequest).await;
+    client.send(ControlMessage::SendSas).await;
+    let signature = DeviceIdentity::generate().sign_challenge(&host_key, &nonce);
+    client
+        .send(ControlMessage::AuthResponse { signature })
+        .await;
+    let rejected = ControlMessage::AuthResult {
+        status: AuthStatus::Rejected,
+    };
+    assert_eq!(client.control().await, rejected);
+    assert!(client.is_closed().await);
+    assert!(f.prompts.try_recv().is_err());
+    assert!(f.backend.done.lock().is_empty());
+}
+
+#[tokio::test]
+async fn input_and_commands_reach_the_backend() {
+    let f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    let (keyframe, display_gen) = client.video().await;
+    assert!(keyframe);
+
+    let key = |down| BinaryFrame::RawKey {
+        hid_usage: HidUsage::LEFT_CTRL,
+        down,
+    };
+    let click = |x, display_gen| ControlMessage::InputEvent {
+        event: InputEvent::MouseMoveAbs {
+            x,
+            y: 0.5,
+            display_gen,
+        },
+    };
+    client.send_frame(key(true)).await; // not in desktop mode
+    client.send(click(7.0, display_gen)).await;
+    client.send(click(0.1, display_gen + 1)).await; // another picture
+    let mode = InputMode::Game;
+    client.send(ControlMessage::SetInputMode { mode }).await;
+    client
+        .send_frame(BinaryFrame::MouseRelative { dx: 3, dy: -4 })
+        .await;
+    client.send_frame(key(true)).await;
+    client.send(click(0.5, display_gen)).await; // not in game mode
+
+    for sequence in [5, 5, 6] {
+        let text = format!("copy {sequence}");
+        client
+            .send(ControlMessage::ClipboardUpdate {
+                sequence,
+                content_hash: content_sha256(text.as_bytes()),
+                content: ClipboardContent::Text(text),
+            })
+            .await;
+    }
+    client.send(ControlMessage::SendSas).await;
+    client.send(ControlMessage::WakeDisplay).await;
+    client.sync().await;
+    client.0.close(None).await.unwrap();
+    assert!(client.is_closed().await);
+
+    // The host is done with the session once it no longer counts.
+    while f.host.status().connected_clients > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let raw_key = InputEvent::RawKey {
+        hid_usage: HidUsage::LEFT_CTRL,
+        down: true,
+    };
+    assert_eq!(
+        *f.backend.done.lock(),
+        [
+            format!("one: MouseMoveAbs {{ x: 1.0, y: 0.5, display_gen: {display_gen} }}"),
+            "one: ReleaseAllKeys".into(),
+            "one: MouseMoveRel { dx: 3, dy: -4 }".into(),
+            format!("one: {raw_key:?}"),
+            r#"Text("copy 5")"#.into(),
+            r#"Text("copy 6")"#.into(),
+            "sas".into(),
+            "wake".into(),
+            "one: ReleaseAllKeys".into(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stream_moves_between_displays() {
+    let f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    let changed = |id, width| ControlMessage::DisplayChanged {
+        display: display(id, width),
+    };
+    assert_eq!(client.control().await, changed("one", 64));
+    let (_, first) = client.video().await;
+
+    // Selected, then followed back, then selected again without following undoing it.
+    let two = || ControlMessage::SelectDisplay {
+        display_id: "two".into(),
+    };
+    client.send(two()).await;
+    assert_eq!(client.control().await, changed("two", 128));
+    assert_eq!(client.video().await, (true, first + 1));
+    assert_eq!(f.host.status().active_display_id.as_deref(), Some("two"));
+
+    *f.backend.followed.lock() = Some("one".into());
+    let mode = FollowMode::Cursor;
+    client.send(ControlMessage::SetFollowMode { mode }).await;
+    assert_eq!(client.control().await, changed("one", 64));
+    assert_eq!(client.video().await, (true, first + 2));
+    client.send(two()).await;
+    assert_eq!(client.control().await, changed("two", 128));
+
+    // Unplugged: the next message is the new list, so following left the choice alone.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    *f.backend.unplugged.lock() = true;
+    let list = ControlMessage::DisplayList {
+        displays: vec![display("one", 64)],
+    };
+    assert_eq!(client.control().await, list);
+    assert_eq!(client.control().await, changed("one", 64));
+    assert_eq!(client.video().await, (true, first + 4));
+}
+
+#[tokio::test]
+async fn unpairing_ends_the_session_and_its_token() {
+    let f = start().await;
+    let (mut client, token) = Client::paired(&f).await;
+    assert_eq!(
+        http(&f.host, "GET /files/list", Some(&token), "").await.0,
+        200
+    );
+    let id = &f.host.trust().list_trusted()[0].device_id;
+    assert!(f.host.trust().remove_trusted(id).unwrap());
+    while client.next().await.is_some() {}
+    assert_eq!(
+        http(&f.host, "GET /files/list", Some(&token), "").await.0,
+        401
+    );
+}
+
+#[tokio::test]
+async fn files_need_a_token_and_stay_in_the_shared_folder() {
+    let f = start().await;
+    let (_client, token) = Client::paired(&f).await;
+    let token = Some(token.as_str());
+    let host = &f.host;
+    let root = f.dir.path().join("files");
+    std::fs::create_dir(root.join("sub")).unwrap();
+
+    for request in [
+        "GET /files/list",
+        "GET /files/download?path=a.txt",
+        "PUT /files/upload?path=a.txt",
+    ] {
+        assert_eq!(http(host, request, None, "x").await.0, 401, "{request}");
+        assert_eq!(http(host, request, Some("no"), "x").await.0, 401);
+    }
+
+    let upload = "PUT /files/upload?path=sub/a%20b.txt";
+    assert_eq!(http(host, upload, token, "hello").await.0, 201);
+    assert_eq!(http(host, upload, token, "other").await.0, 409);
+    let download = http(host, "GET /files/download?path=sub/a%20b.txt", token, "").await;
+    assert_eq!(download, (200, "hello".into()), "the first upload is kept");
+
+    let (_, list) = http(host, "GET /files/list?path=sub", token, "").await;
+    let list: Value = serde_json::from_str(&list).unwrap();
+    let entries = list["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "no temporary files: {entries:?}");
+    assert_eq!(entries[0]["name"], "a b.txt");
+    assert_eq!(entries[0]["size"], 5);
+    assert_eq!(entries[0]["is_dir"], false);
+
+    for (request, status) in [
+        ("GET /files/download?path=../../etc/passwd", 403),
+        ("GET /files/download?path=..%2Fidentity.key", 403),
+        ("GET /files/download?path=/etc/passwd", 403),
+        ("GET /files/list?path=..", 403),
+        ("PUT /files/upload?path=../x", 403),
+        ("PUT /files/upload?path=", 400),
+        ("PUT /files/upload?path=missing/x", 404),
+        ("GET /files/download?path=missing", 404),
+        ("GET /files/download?path=sub", 400),
+        ("GET /files/list?path=missing", 404),
+    ] {
+        assert_eq!(http(host, request, token, "x").await.0, status, "{request}");
+    }
+    assert!(!f.dir.path().join("x").exists());
+
+    link(f.dir.path(), &root.join("out"));
+    for request in [
+        "GET /files/list?path=out",
+        "GET /files/download?path=out/identity.key",
+        "PUT /files/upload?path=out/x",
+    ] {
+        assert_eq!(http(host, request, token, "x").await.0, 403, "{request}");
+    }
+    let (_, list) = http(host, "GET /files/list", token, "").await;
+    assert!(!list.contains("out"), "{list}");
+}
+
+#[tokio::test]
+async fn interrupted_upload_leaves_nothing() {
+    let f = start().await;
+    let (_client, token) = Client::paired(&f).await;
+    let root = f.dir.path().join("files");
+    let files = || std::fs::read_dir(&root).unwrap().count();
+    let mut stream = connect(&f.host).await;
+    let head = format!(
+        "PUT /files/upload?path=a HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: Bearer {token}\r\nContent-Length: 100\r\n\r\npart"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let settle = |wanted| async move {
+        while files() != wanted {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let wait = Duration::from_secs(5);
+    timeout(wait, settle(1)).await.expect("no temporary file");
+    drop(stream);
+    timeout(wait, settle(0)).await.expect("something was left");
+}
+
+/// A link to a folder that needs no special rights to make.
+fn link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}

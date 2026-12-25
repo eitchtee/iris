@@ -1,0 +1,288 @@
+//! The HTTPS server that sessions and file transfers run on.
+
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    extract::{ws::WebSocketUpgrade, State},
+    response::Response,
+    routing::get,
+    Json, Router,
+};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::conn::auto,
+    service::TowerToHyperService,
+};
+use iris_proto::{
+    auth::{content_sha256, DeviceIdentity},
+    protocol::PROTOCOL_VERSION,
+};
+use parking_lot::Mutex;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::timeout,
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+use crate::{
+    clean_name,
+    discovery::HostAdvertiser,
+    files, session, storage, tls,
+    trust::{load_or_create_identity, PairingPrompt, TrustStore},
+    DefaultBackend, HostBackend, HostError,
+};
+
+/// Room for a 15 MiB clipboard image in base64.
+const MAX_MESSAGE: usize = 32 << 20;
+
+/// How long a client gets for the TLS handshake, and then for its HTTP request headers.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct HostConfig {
+    /// Holds the host's identity, certificate and pairings.
+    pub data_dir: PathBuf,
+    pub bind_addr: SocketAddr,
+    pub device_name: String,
+    /// More names for the certificate, if it doesn't exist yet.
+    pub extra_hosts: Vec<String>,
+    /// The folder clients can list, download from and upload to. Created if missing.
+    pub files_root: PathBuf,
+    /// Announce the host on the LAN. Never done when bound to a loopback address.
+    pub advertise: bool,
+    /// Where unknown clients that ask to pair are sent.
+    pub pairing: mpsc::Sender<PairingPrompt>,
+    pub backend: Arc<dyn HostBackend>,
+}
+
+impl HostConfig {
+    pub fn new(data_dir: PathBuf, pairing: mpsc::Sender<PairingPrompt>) -> Self {
+        Self {
+            files_root: data_dir.join("files"),
+            data_dir,
+            bind_addr: (Ipv4Addr::UNSPECIFIED, 7890).into(),
+            device_name: gethostname::gethostname().to_string_lossy().into_owned(),
+            extra_hosts: Vec::new(),
+            advertise: true,
+            pairing,
+            backend: Arc::new(DefaultBackend),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStatus {
+    pub running: bool,
+    /// With the real port, if the configured one was 0.
+    pub bind_addr: SocketAddr,
+    pub device_id: String,
+    pub connected_clients: usize,
+    /// The display streamed to the client that connected last.
+    pub active_display_id: Option<String>,
+}
+
+/// An authenticated session.
+pub(crate) struct Live {
+    /// Hashed, so that comparing it takes the same time however much of a guess is right.
+    pub token_hash: [u8; 32],
+    pub display_id: Option<String>,
+}
+
+/// What connections share.
+pub(crate) struct Host {
+    pub identity: DeviceIdentity,
+    pub device_name: String,
+    pub trust: Arc<TrustStore>,
+    pub files_root: PathBuf,
+    pub backend: Arc<dyn HostBackend>,
+    pub pairing: mpsc::Sender<PairingPrompt>,
+    pub live: Mutex<Vec<Live>>,
+    pub started: Instant,
+    pub cancel: CancellationToken,
+    tasks: TaskTracker,
+}
+
+impl Host {
+    pub fn is_session_token(&self, token: &str) -> bool {
+        let hash = content_sha256(token.as_bytes());
+        self.live.lock().iter().any(|l| l.token_hash == hash)
+    }
+}
+
+pub struct HostServer;
+
+impl HostServer {
+    /// Starts serving in the background, until the handle is shut down or dropped.
+    pub async fn start(config: HostConfig) -> Result<HostHandle, HostError> {
+        let identity = load_or_create_identity(&config.data_dir)?;
+        let trust = Arc::new(TrustStore::load(&config.data_dir)?);
+        let tls = tls::load_or_create(&config.data_dir, &config.extra_hosts)?;
+        std::fs::create_dir_all(&config.files_root).map_err(storage::error(&config.files_root))?;
+        // Resolved once, so that resolved client paths can be compared with it.
+        let files_root = config
+            .files_root
+            .canonicalize()
+            .map_err(storage::error(&config.files_root))?;
+
+        let bind_error = |source: io::Error| HostError::Bind {
+            addr: config.bind_addr,
+            source,
+        };
+        let listener = TcpListener::bind(config.bind_addr)
+            .await
+            .map_err(bind_error)?;
+        let bind_addr = listener.local_addr().map_err(bind_error)?;
+
+        let device_name = clean_name(&config.device_name);
+        let mut advertiser = None;
+        if config.advertise && !bind_addr.ip().is_loopback() {
+            let id = identity.device_id().to_string();
+            match HostAdvertiser::start(&id, &device_name, bind_addr.port()) {
+                Ok(a) => advertiser = Some(a),
+                // Clients can still connect by address.
+                Err(e) => log::warn!("not visible on the LAN: {e}"),
+            }
+        }
+
+        let host = Arc::new(Host {
+            identity,
+            device_name,
+            trust,
+            files_root,
+            backend: config.backend,
+            pairing: config.pairing,
+            live: Mutex::default(),
+            started: Instant::now(),
+            cancel: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+        });
+        let app = Router::new()
+            .route("/healthz", get(healthz))
+            .route("/ws", get(websocket))
+            .merge(files::routes(host.clone()))
+            .with_state(host.clone());
+        host.tasks
+            .spawn(accept(host.clone(), listener, tls.config.into(), app));
+        Ok(HostHandle {
+            host,
+            bind_addr,
+            tls_fingerprint: tls.fingerprint,
+            advertiser,
+        })
+    }
+}
+
+/// A running host. Dropping it stops the host without waiting.
+pub struct HostHandle {
+    host: Arc<Host>,
+    bind_addr: SocketAddr,
+    tls_fingerprint: String,
+    advertiser: Option<HostAdvertiser>,
+}
+
+impl HostHandle {
+    pub fn status(&self) -> HostStatus {
+        let live = self.host.live.lock();
+        HostStatus {
+            running: !self.host.cancel.is_cancelled(),
+            bind_addr: self.bind_addr,
+            device_id: self.host.identity.device_id().to_string(),
+            connected_clients: live.len(),
+            active_display_id: live.last().and_then(|l| l.display_id.clone()),
+        }
+    }
+
+    /// See [`tls::certificate_fingerprint`].
+    pub fn tls_fingerprint(&self) -> &str {
+        &self.tls_fingerprint
+    }
+
+    pub fn trust(&self) -> &Arc<TrustStore> {
+        &self.host.trust
+    }
+
+    /// Ends every session and waits until the port is free.
+    pub async fn shutdown(mut self) {
+        self.host.cancel.cancel();
+        self.host.tasks.close();
+        self.host.tasks.wait().await;
+        if let Some(advertiser) = self.advertiser.take() {
+            // Dropping it waits for the network.
+            let _ = tokio::task::spawn_blocking(move || drop(advertiser)).await;
+        }
+    }
+}
+
+impl Drop for HostHandle {
+    fn drop(&mut self) {
+        self.host.cancel.cancel();
+    }
+}
+
+async fn accept(host: Arc<Host>, listener: TcpListener, tls: TlsAcceptor, app: Router) {
+    loop {
+        let accepted = tokio::select! {
+            _ = host.cancel.cancelled() => return,
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
+            Ok((tcp, _)) => {
+                let connection = serve(tcp, tls.clone(), app.clone());
+                let cancel = host.cancel.clone();
+                host.tasks
+                    .spawn(async move { cancel.run_until_cancelled(connection).await });
+            }
+            Err(e) => {
+                log::warn!("accepting a connection: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+async fn serve(tcp: TcpStream, tls: TlsAcceptor, app: Router) {
+    let _ = tcp.set_nodelay(true);
+    let stream = match timeout(CONNECT_TIMEOUT, tls.accept(tcp)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return log::debug!("TLS handshake: {e}"),
+        Err(_) => return log::debug!("TLS handshake timed out"),
+    };
+    let mut http = auto::Builder::new(TokioExecutor::new()).http1_only();
+    http.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(CONNECT_TIMEOUT);
+    let served = http
+        .serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(app))
+        .await;
+    if let Err(e) = served {
+        log::debug!("connection: {e}");
+    }
+}
+
+async fn healthz(State(host): State<Arc<Host>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "device_id": host.identity.device_id().to_string(),
+        "name": host.device_name,
+        "os": std::env::consts::OS,
+        "protocol_version": PROTOCOL_VERSION,
+    }))
+}
+
+async fn websocket(State(host): State<Arc<Host>>, upgrade: WebSocketUpgrade) -> Response {
+    // Taken now, so that a shutdown during the upgrade waits for the session too.
+    let running = host.tasks.token();
+    upgrade
+        .max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            session::run(host, socket).await;
+            drop(running);
+        })
+}

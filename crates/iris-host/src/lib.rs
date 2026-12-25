@@ -1,0 +1,29 @@
+//! The machine being controlled: pairing, LAN discovery, and the encrypted server that
+//! streams the screen, takes input and transfers files.
+//!
+//! What the server does to the machine itself goes through [`HostBackend`].
+
+pub mod backend;
+pub mod discovery;
+mod error;
+mod files;
+pub mod server;
+mod session;
+mod storage;
+pub mod tls;
+pub mod trust;
+
+pub use backend::{CapturedFrame, CapturedPlane, DefaultBackend, FrameSource, HostBackend};
+pub use error::HostError;
+pub use server::{HostConfig, HostHandle, HostServer, HostStatus};
+pub use storage::default_data_dir;
+pub use trust::{PairingPrompt, TrustStore, TrustedClient};
+
+/// A name chosen by a peer, made safe to show and to log.
+pub(crate) fn clean_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+    match name.trim() {
+        "" => "Unnamed device".into(),
+        name => name.into(),
+    }
+}
