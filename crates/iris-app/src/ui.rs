@@ -1,6 +1,9 @@
 //! Colours and the few controls every view shares.
 
-use gpui::{div, prelude::*, px, rgb, Div, ElementId, FontWeight, Role, SharedString, Stateful};
+use gpui::{
+    div, prelude::*, px, rgb, App, ClickEvent, Div, ElementId, FontWeight, Role, SharedString,
+    Stateful, Window,
+};
 
 pub mod theme {
     pub const BACKGROUND: u32 = 0x0D0F14;
@@ -178,4 +181,19 @@ pub fn notice(text: impl Into<SharedString>, color: u32) -> Div {
         .bg(rgb(theme::SURFACE))
         .text_size(px(13.))
         .child(text.into())
+}
+
+/// A notice floating over the session, with a button that takes it away.
+pub fn banner(
+    dismiss_id: &'static str,
+    text: impl Into<SharedString>,
+    color: u32,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    notice(text, color)
+        .occlude()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(button(dismiss_id, "Dismiss", ButtonKind::Secondary, true).on_click(on_dismiss))
 }

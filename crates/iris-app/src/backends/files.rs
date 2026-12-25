@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HOST};
-use hyper::{Method, Request, Response};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
@@ -116,12 +116,13 @@ struct Progress {
 }
 
 impl Progress {
-    fn start(&self, name: &str, direction: Direction, total_bytes: u64) {
+    fn start(&self, name: &str, direction: Direction, total_bytes: u64, destination: String) {
         let _ = self.events.send(FileTransferEvent::Started {
             id: self.id,
             name: name.into(),
             direction,
             total_bytes,
+            destination,
         });
     }
 
@@ -171,13 +172,18 @@ async fn upload(
         .to_string_lossy()
         .into_owned();
     let opened = async {
+        // Checked first, because opening a folder fails only on some systems.
+        if tokio::fs::metadata(&from).await?.is_dir() {
+            return Err(std::io::Error::other("Folders cannot be uploaded"));
+        }
         let file = File::open(&from).await?;
         let size = file.metadata().await?.len();
         std::io::Result::Ok((file, size))
     }
     .await;
     let size = opened.as_ref().map_or(0, |(_, size)| *size);
-    progress.start(&name, Direction::Upload, size);
+    let destination = to.last().map_or("the host", String::as_str).to_owned();
+    progress.start(&name, Direction::Upload, size, destination);
     let (file, size) = opened.map_err(message)?;
 
     to.push(name);
@@ -205,7 +211,12 @@ async fn download(
         length.to_str().ok()?.parse().ok()
     });
     let name = from.last().map_or("", String::as_str);
-    progress.start(name, Direction::Download, length.unwrap_or(0));
+    progress.start(
+        name,
+        Direction::Download,
+        length.unwrap_or(0),
+        to.display().to_string(),
+    );
     let mut answer = answer?;
 
     let folder = to.parent().ok_or("Choose a file name")?;
@@ -270,6 +281,9 @@ async fn send(
             response,
             _connection: connection,
         });
+    }
+    if status == StatusCode::CONFLICT {
+        return Err("The host already has a file with this name".into());
     }
     #[derive(Deserialize)]
     struct Refusal {

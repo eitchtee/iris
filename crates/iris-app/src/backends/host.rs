@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iris_host::trust::TrustStore;
@@ -36,21 +36,32 @@ enum Command {
 }
 
 /// Hands every call to a task that owns the host.
-pub struct HostBridge(UnboundedSender<Command>);
+pub struct HostBridge {
+    commands: UnboundedSender<Command>,
+    files_root: PathBuf,
+}
 
 impl HostBridge {
     pub fn new(runtime: &Handle, settings: HostSettings) -> Self {
         let (commands, receiver) = mpsc::unbounded_channel();
+        let files_root = settings.files_root.clone();
         runtime.spawn(run(settings, receiver));
-        Self(commands)
+        Self {
+            commands,
+            files_root,
+        }
     }
 
     fn send(&self, command: Command) {
-        let _ = self.0.send(command);
+        let _ = self.commands.send(command);
     }
 }
 
 impl HostBackendBridge for HostBridge {
+    fn shared_folder(&self) -> &Path {
+        &self.files_root
+    }
+
     fn subscribe(&self, events: UnboundedSender<HostEvent>) {
         self.send(Command::Subscribe(events));
     }

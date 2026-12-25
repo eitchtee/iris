@@ -126,7 +126,15 @@ async fn pair_transfer_files_and_revoke() {
     until!(files, FileTransferEvent::Ended { result, .. } => result).unwrap();
     request(upload());
     let refused = until!(files, FileTransferEvent::Ended { result, .. } => result);
-    assert_eq!(refused, Err("The host refused: already exists".into()));
+    let conflict = "The host already has a file with this name";
+    assert_eq!(refused, Err(conflict.into()));
+    // Dropping files can also drop folders.
+    request(FileTransferRequest::Upload {
+        from: dir.path().into(),
+        to_folder: folder.clone(),
+    });
+    let refused = until!(files, FileTransferEvent::Ended { result, .. } => result);
+    assert_eq!(refused, Err("Folders cannot be uploaded".into()));
 
     request(FileTransferRequest::List(folder.clone()));
     let entry = FileEntry {

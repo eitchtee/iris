@@ -2,33 +2,34 @@
 
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, prelude::*, px, rgb, rgba, Bounds, ClipboardEntry, ClipboardItem, Context,
-    Corners, Div, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    FontWeight, Image, ImageFormat, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, RenderImage,
-    ScrollDelta, ScrollEvent, Stateful, Subscription, Task, Toggled, UTF16Selection, Window,
+    canvas, div, prelude::*, px, rgb, rgba, Bounds, Context, Corners, Div, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
+    KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, Stateful,
+    Subscription, Task, Toggled, UTF16Selection, Window,
 };
 use iris_input_capture::{CaptureConfig, CaptureMode, CapturedEvent, InputCapture, WindowHandle};
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
-use iris_proto::protocol::{
-    Capabilities, ClipboardContent, DesktopState, InputEvent, MouseButton, VideoCodec,
-};
+use iris_proto::protocol::{Capabilities, DesktopState, InputEvent, MouseButton, VideoCodec};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 
+use crate::audio::Sound;
 use crate::client::{ClientCommand, ClientEvent, ConnectOptions, ConnectedHost, IrisClient};
+use crate::clipboard::{self, ClipboardSync, ClipboardSyncGuard, SharedGuard};
 use crate::integration::{
     DecodedFrame, DecoderFactory, FileSession, FileTransferBridge, FrameReceiver, VideoError,
 };
 use crate::keys::KeyForwarder;
 use crate::state::{follow_mode_label, Rect, SessionHudState};
-use crate::ui::{button, dot, muted, notice, theme, ButtonKind};
+use crate::ui::{banner, button, dot, muted, notice, theme, ButtonKind};
 use crate::views::devices::SessionTarget;
 use crate::views::files_drawer::{self, FilesDrawer};
 
@@ -79,7 +80,8 @@ enum Phase {
 /// From the decoding and capture threads to the UI.
 enum Update {
     Client(ClientEvent),
-    VideoError(String),
+    /// Video or sound that cannot be played.
+    MediaError(String),
     EscapeChord,
 }
 
@@ -121,8 +123,12 @@ pub struct SessionView {
     files: Option<Entity<FilesDrawer>>,
     file_session: Option<FileSession>,
     notice: Option<String>,
-    /// Content both sides already have, so it is not echoed back.
-    synced_clipboard: Option<ClipboardContent>,
+    /// Says whether syncing is on, also while there is no connection.
+    clipboard_guard: SharedGuard,
+    /// Set while live, if the host shares its clipboard.
+    clipboard: Option<ClipboardSync>,
+    /// Followed by the thread that plays the sound.
+    muted: Arc<AtomicBool>,
     _updates: Task<()>,
     _pictures: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -143,13 +149,15 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let connection = connect(&env, &target, window, cx);
-        Self::with_connection(env, target, connection, window, cx)
+        let muted = Arc::default();
+        let connection = connect(&env, &target, &muted, window, cx);
+        Self::with_connection(env, target, muted, connection, window, cx)
     }
 
     fn with_connection(
         env: Rc<SessionEnv>,
         target: SessionTarget,
+        muted: Arc<AtomicBool>,
         connection: Connection,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -158,12 +166,7 @@ impl SessionView {
         let subscriptions = vec![
             cx.on_focus(&screen_focus, window, Self::sync_focus),
             cx.on_blur(&screen_focus, window, Self::sync_focus),
-            cx.observe_window_activation(window, |this, window, cx| {
-                this.sync_focus(window, cx);
-                if window.is_window_active() {
-                    this.send_clipboard(cx);
-                }
-            }),
+            cx.observe_window_activation(window, Self::sync_focus),
             cx.on_release(|this, cx| this.drop_picture(cx)),
         ];
         Self {
@@ -189,7 +192,9 @@ impl SessionView {
             files: None,
             file_session: None,
             notice: None,
-            synced_clipboard: None,
+            clipboard_guard: new_guard(true),
+            clipboard: None,
+            muted,
             _updates: connection.updates,
             _pictures: connection.pictures,
             _subscriptions: subscriptions,
@@ -210,14 +215,13 @@ impl SessionView {
     }
 
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let connection = connect(&self.env, &self.target, window, cx);
+        let connection = connect(&self.env, &self.target, &self.muted, window, cx);
         self.client = connection.client;
         self._updates = connection.updates;
         self._pictures = connection.pictures;
         self.phase = Phase::Connecting;
         self.hud = SessionHudState::default();
         self.notice = None;
-        self.synced_clipboard = None;
         cx.notify();
     }
 
@@ -229,7 +233,7 @@ impl SessionView {
     fn handle_update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
             Update::EscapeChord => self.release_input(window, cx),
-            Update::VideoError(error) => self.notice = Some(error),
+            Update::MediaError(error) => self.notice = Some(error),
             Update::Client(event) => {
                 self.hud.apply(&event);
                 match event {
@@ -240,7 +244,11 @@ impl SessionView {
                         };
                     }
                     ClientEvent::Connected(host) => self.connected(host, cx),
-                    ClientEvent::ClipboardUpdate(content) => self.apply_clipboard(content, cx),
+                    ClientEvent::ClipboardUpdate(update) => {
+                        if let Some(clipboard) = &self.clipboard {
+                            clipboard.apply(update);
+                        }
+                    }
                     ClientEvent::Disconnected(reason) => self.ended(reason, cx),
                     _ => {}
                 }
@@ -263,7 +271,12 @@ impl SessionView {
                 cert_sha256: host.cert_sha256,
                 token,
             });
-        self.send_clipboard(cx);
+        // Another connection, so nothing is in sync yet.
+        self.clipboard_guard = new_guard(self.clipboard_enabled());
+        self.clipboard = host
+            .capabilities
+            .contains(Capabilities::CLIPBOARD)
+            .then(|| ClipboardSync::start(self.clipboard_guard.clone(), self.client.sender()));
         cx.emit(SessionEvent::Connected(host));
     }
 
@@ -272,6 +285,7 @@ impl SessionView {
         self.hud.release_capture();
         self.capture = None;
         self.files = None;
+        self.clipboard = None;
         self.input_active = false;
         self.forget_held();
         self.drop_picture(cx);
@@ -525,41 +539,19 @@ impl SessionView {
         }
     }
 
-    // Clipboard
-
     fn clipboard_enabled(&self) -> bool {
-        self.is_live()
-            && self.hud.clipboard_sync
-            && self.hud.capabilities.contains(Capabilities::CLIPBOARD)
+        clipboard::lock(&self.clipboard_guard).enabled
     }
 
-    /// Runs on connect and when the window is activated: other apps change the clipboard only
-    /// while they are in front.
-    fn send_clipboard(&mut self, cx: &mut Context<Self>) {
-        if !self.clipboard_enabled() {
-            return;
-        }
-        let Some(content) = read_clipboard(cx) else {
-            return;
-        };
-        if self.synced_clipboard.as_ref() != Some(&content) {
-            self.synced_clipboard = Some(content.clone());
-            self.client.send(ClientCommand::SendClipboard(content));
-        }
+    fn toggle_clipboard(&mut self, cx: &mut Context<Self>) {
+        let mut guard = clipboard::lock(&self.clipboard_guard);
+        guard.enabled = !guard.enabled;
+        cx.notify();
     }
 
-    fn apply_clipboard(&mut self, content: ClipboardContent, cx: &mut Context<Self>) {
-        if !self.clipboard_enabled() {
-            return;
-        }
-        cx.write_to_clipboard(match content {
-            ClipboardContent::Text(text) => ClipboardItem::new_string(text),
-            ClipboardContent::ImagePng(png) => {
-                ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, png))
-            }
-        });
-        // Read back, because the OS may store other bytes than it was given.
-        self.synced_clipboard = read_clipboard(cx);
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted.fetch_not(Relaxed);
+        cx.notify();
     }
 
     // Rendering
@@ -671,7 +663,19 @@ impl SessionView {
                 .on_mouse_up(button, cx.listener(Self::mouse_up))
                 .on_mouse_up_out(button, cx.listener(Self::mouse_up));
         }
-        screen.child(surface)
+        let drawer = self.files.clone().filter(|_| self.hud.files_open);
+        screen
+            .when_some(
+                drawer.filter(|drawer| drawer.read(cx).available()),
+                |screen, drawer| {
+                    screen
+                        .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(0.6))
+                        .on_drop(move |dropped, _, cx| {
+                            drawer.update(cx, |drawer, cx| drawer.drop_files(dropped, cx));
+                        })
+                },
+            )
+            .child(surface)
     }
 
     fn stats(&self) -> Div {
@@ -797,15 +801,18 @@ impl SessionView {
         })
         .when(has(Capabilities::CLIPBOARD), |bar| {
             bar.child(
-                toggle("clipboard", "Clipboard", self.hud.clipboard_sync).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.hud.clipboard_sync = !this.hud.clipboard_sync;
-                        this.send_clipboard(cx);
-                        cx.notify();
-                    },
-                )),
+                toggle("clipboard", "Clipboard sync", self.clipboard_enabled())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard(cx))),
             )
         })
+        .child(
+            if self.muted.load(Relaxed) {
+                hud_button("mute", "Unmute", ButtonKind::On)
+            } else {
+                hud_button("mute", "Mute", ButtonKind::Secondary)
+            }
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
+        )
         .child(
             toggle("files", "Files", self.hud.files_open)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
@@ -824,7 +831,10 @@ impl SessionView {
         if self.files.is_none() {
             let env = self.env.clone();
             let bridge = env.files.as_deref().zip(self.file_session.clone());
-            self.files = Some(cx.new(|cx| FilesDrawer::new(bridge, cx)));
+            let files = cx.new(|cx| FilesDrawer::new(bridge, cx));
+            // Its toasts are part of this view.
+            cx.observe(&files, |_, _, cx| cx.notify()).detach();
+            self.files = Some(files);
         }
         cx.notify();
     }
@@ -894,20 +904,17 @@ impl SessionView {
             })
             .children(locked.map(|text| notice(text, theme::WARNING)))
             .children(self.notice.clone().map(|text| {
-                notice(text, theme::DANGER)
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        button("dismiss", "Dismiss", ButtonKind::Secondary, true).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.notice = None;
-                                cx.notify();
-                            }),
-                        ),
-                    )
+                let dismiss = cx.listener(|this, _, _, cx| {
+                    this.notice = None;
+                    cx.notify();
+                });
+                banner("dismiss", text, theme::DANGER, dismiss)
             }))
+            .children(
+                self.files
+                    .as_ref()
+                    .and_then(|files| files.update(cx, |files, cx| files.toast(cx))),
+            )
     }
 }
 
@@ -1005,9 +1012,14 @@ impl EntityInputHandler for SessionView {
     }
 }
 
+fn new_guard(enabled: bool) -> SharedGuard {
+    Arc::new(Mutex::new(ClipboardSyncGuard::new(enabled)))
+}
+
 fn connect(
     env: &SessionEnv,
     target: &SessionTarget,
+    muted: &Arc<AtomicBool>,
     window: &mut Window,
     cx: &mut Context<SessionView>,
 ) -> Connection {
@@ -1024,7 +1036,12 @@ fn connect(
     let client = IrisClient::connect(&env.runtime, options, events);
     // Weak, because a sender would keep the session open.
     let commands = client.sender().downgrade();
-    std::thread::spawn(move || pump(received, decoder, commands, updates, pictures));
+    let muted = muted.clone();
+    std::thread::spawn(move || {
+        let mut sound = Sound::new(muted);
+        let play = |packet: &[u8]| sound.play(packet);
+        pump(received, decoder, play, commands, updates, pictures);
+    });
     Connection {
         client,
         updates: cx.spawn_in(window, async move |this, cx| {
@@ -1053,10 +1070,11 @@ fn connect(
     }
 }
 
-/// Decodes video in order and passes everything else on. The UI gets only the newest picture.
+/// Decodes video in order, plays sound and passes everything else on. The UI gets only the newest picture.
 fn pump(
     mut events: mpsc::Receiver<ClientEvent>,
     factory: Option<DecoderFactory>,
+    mut play: impl FnMut(&[u8]) -> Result<(), String>,
     commands: mpsc::WeakUnboundedSender<ClientCommand>,
     updates: mpsc::UnboundedSender<Update>,
     pictures: watch::Sender<Option<Picture>>,
@@ -1066,11 +1084,20 @@ fn pump(
     let mut keyframe_wait = KEYFRAME_WAIT;
     let mut next_request = Instant::now();
     while let Some(event) = events.blocking_recv() {
-        let ClientEvent::VideoFrame(frame) = event else {
-            if updates.send(Update::Client(event)).is_err() {
-                return;
+        let frame = match event {
+            ClientEvent::VideoFrame(frame) => frame,
+            ClientEvent::AudioPacket(packet) => {
+                if let Err(error) = play(&packet) {
+                    let _ = updates.send(Update::MediaError(error));
+                }
+                continue;
             }
-            continue;
+            event => {
+                if updates.send(Update::Client(event)).is_err() {
+                    return;
+                }
+                continue;
+            }
         };
         let Some(factory) = &factory else { continue };
         let decoded = decode(&mut decoder, factory, frame);
@@ -1094,7 +1121,7 @@ fn pump(
             // A broken stream fails on every frame; say it once.
             Err(VideoError::Failed(error)) if last_error.as_ref() == Some(&error) => {}
             Err(VideoError::Failed(error)) => {
-                let _ = updates.send(Update::VideoError(error.clone()));
+                let _ = updates.send(Update::MediaError(error.clone()));
                 last_error = Some(error);
             }
         }
@@ -1160,19 +1187,6 @@ fn scroll_notches(delta: ScrollDelta, shift: bool) -> (f32, f32) {
     (-x, y)
 }
 
-fn read_clipboard(cx: &gpui::App) -> Option<ClipboardContent> {
-    let item = cx.read_from_clipboard()?;
-    if let Some(text) = item.text().filter(|text| !text.is_empty()) {
-        return Some(ClipboardContent::Text(text));
-    }
-    item.into_entries().find_map(|entry| match entry {
-        ClipboardEntry::Image(image) if image.format == ImageFormat::Png => {
-            Some(ClipboardContent::ImagePng(image.bytes))
-        }
-        _ => None,
-    })
-}
-
 fn native_window(window: &Window) -> WindowHandle {
     match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
         Ok(RawWindowHandle::Win32(handle)) => WindowHandle::WindowsHwnd(handle.hwnd.get()),
@@ -1222,10 +1236,12 @@ fn to_bounds(rect: Rect) -> Bounds<Pixels> {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{point, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{point, FileDropEvent, Modifiers, TestAppContext, VisualTestContext};
     use iris_proto::protocol::DesktopState;
 
     use super::*;
+    use crate::integration::FileRequests;
+    use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest};
 
     struct FakeDecoder;
 
@@ -1263,7 +1279,7 @@ mod tests {
 
     #[test]
     fn pump_keeps_the_newest_picture_and_reports_problems_once() {
-        let (events, received) = mpsc::channel(8);
+        let (events, received) = mpsc::channel(16);
         let (updates, mut seen) = mpsc::unbounded_channel();
         let (pictures, latest) = watch::channel(None);
         for event in [
@@ -1273,20 +1289,28 @@ mod tests {
             video(false, 2, &[]),
             video(true, 3, &[0]),
             video(true, 3, &[0]),
+            ClientEvent::AudioPacket(bytes::Bytes::from_static(&[1])),
             ClientEvent::DesktopStateChanged(DesktopState::LockScreen),
+            ClientEvent::AudioPacket(bytes::Bytes::from_static(&[2])),
         ] {
             events.try_send(event).unwrap();
         }
         drop(events);
         let (client, mut commands) = IrisClient::for_test();
+        let mut played = Vec::new();
         pump(
             received,
             Some(Arc::new(|| Ok(Box::new(FakeDecoder)))),
+            |packet| {
+                played.extend_from_slice(packet);
+                Ok(())
+            },
             client.sender().downgrade(),
             updates,
             pictures,
         );
 
+        assert_eq!(played, [1, 2]);
         let picture = latest.borrow().clone().unwrap();
         assert_eq!(picture.display_gen, 2);
         assert_eq!(picture.image.as_bytes(0), Some(&[5, 6, 7, 8][..]));
@@ -1294,7 +1318,7 @@ mod tests {
         let mut states = 0;
         while let Ok(update) = seen.try_recv() {
             match update {
-                Update::VideoError(_) => errors += 1,
+                Update::MediaError(_) => errors += 1,
                 Update::Client(ClientEvent::DesktopStateChanged(_)) => states += 1,
                 _ => panic!("unexpected update"),
             }
@@ -1318,18 +1342,25 @@ mod tests {
         InputEvent::KeySym { keysym, down }
     }
 
-    /// A live 800x600 view of a 1600x900 picture: 800x450 with bars of 75 above and below.
-    #[gpui::test]
-    fn input_reaches_the_host_only_while_the_screen_has_focus(cx: &mut TestAppContext) {
+    /// A live view of 800x600 without a connection.
+    fn live_view(
+        files: Option<Box<dyn FileTransferBridge>>,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<SessionView>,
+        mpsc::UnboundedReceiver<ClientCommand>,
+        &mut VisualTestContext,
+    ) {
+        // Nothing runs on it, because the view gets a connection.
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let env = Rc::new(SessionEnv {
             runtime: runtime.handle().clone(),
             identity: DeviceIdentity::generate(),
             device_name: "laptop".into(),
             decoder: None,
-            files: None,
+            files,
         });
-        let (client, mut commands) = IrisClient::for_test();
+        let (client, commands) = IrisClient::for_test();
         let (view, cx) = cx.add_window_view(|window, cx| {
             let connection = Connection {
                 client,
@@ -1341,13 +1372,95 @@ mod tests {
                 address: "desk:7890".into(),
                 pinned_cert: None,
             };
-            SessionView::with_connection(env, target, connection, window, cx)
+            SessionView::with_connection(env, target, Arc::default(), connection, window, cx)
         });
         cx.simulate_resize(gpui::size(px(800.), px(600.)));
-        view.update_in(cx, |view, window, cx| {
+        view.update_in(cx, |view, window, _| {
             window.activate_window();
             view.phase = Phase::Live;
             view.hud.collapsed = true;
+        });
+        (view, commands, cx)
+    }
+
+    /// Toggles have to reach the threads that follow them.
+    #[gpui::test]
+    fn mute_and_clipboard_toggles_apply_at_once(cx: &mut TestAppContext) {
+        let (view, _commands, cx) = live_view(None, cx);
+        let (muted, guard) = view.read_with(cx, |view, _| {
+            (view.muted.clone(), view.clipboard_guard.clone())
+        });
+        let state = || (muted.load(Relaxed), clipboard::lock(&guard).enabled);
+        assert_eq!(state(), (false, true));
+        view.update(cx, |view, cx| {
+            view.toggle_mute(cx);
+            view.toggle_clipboard(cx);
+        });
+        assert_eq!(state(), (true, false));
+        view.update(cx, |view, cx| {
+            view.toggle_mute(cx);
+            view.toggle_clipboard(cx);
+        });
+        assert_eq!(state(), (false, true));
+    }
+
+    struct FakeFiles(mpsc::UnboundedSender<FileTransferRequest>);
+
+    impl FileTransferBridge for FakeFiles {
+        fn open(
+            &self,
+            _: FileSession,
+            _: mpsc::UnboundedSender<FileTransferEvent>,
+        ) -> FileRequests {
+            let requests = self.0.clone();
+            Box::new(move |request| requests.send(request).unwrap())
+        }
+    }
+
+    #[gpui::test]
+    fn dropped_files_are_uploaded_while_the_drawer_is_open(cx: &mut TestAppContext) {
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        let (view, _commands, cx) = live_view(Some(Box::new(FakeFiles(sender))), cx);
+        view.update(cx, |view, _| {
+            view.file_session = Some(FileSession {
+                address: "desk:7890".into(),
+                cert_sha256: [0; 32],
+                token: "t0k".into(),
+            });
+        });
+        let drop_at = |cx: &mut VisualTestContext, x| {
+            cx.run_until_parked();
+            let position = point(px(x), px(300.));
+            let paths = ExternalPaths(["a.txt".into(), "b.txt".into()].into_iter().collect());
+            cx.simulate_event(FileDropEvent::Entered { position, paths });
+            cx.simulate_event(FileDropEvent::Submit { position });
+        };
+        drop_at(cx, 100.);
+        assert!(requests.try_recv().is_err());
+
+        view.update(cx, |view, cx| view.toggle_files(cx));
+        // The slide-in animation follows the real clock, so the drawer may not be at x = 700 yet.
+        // Whichever is there takes the files.
+        for x in [100., 700.] {
+            drop_at(cx, x);
+        }
+        let list = FileTransferRequest::List(vec![]);
+        assert_eq!(requests.try_recv(), Ok(list));
+        for from in ["a.txt", "b.txt", "a.txt", "b.txt"] {
+            let upload = FileTransferRequest::Upload {
+                from: from.into(),
+                to_folder: vec![],
+            };
+            assert_eq!(requests.try_recv(), Ok(upload));
+        }
+        assert!(requests.try_recv().is_err());
+    }
+
+    /// The picture is 1600x900, so it takes 800x450 with bars of 75 above and below.
+    #[gpui::test]
+    fn input_reaches_the_host_only_while_the_screen_has_focus(cx: &mut TestAppContext) {
+        let (view, mut commands, cx) = live_view(None, cx);
+        view.update_in(cx, |view, window, cx| {
             let frame = DecodedFrame {
                 width: 1600,
                 height: 900,
