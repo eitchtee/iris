@@ -14,6 +14,7 @@ pub mod integration;
 mod keys;
 pub mod state;
 mod text_input;
+pub mod toolbar_prefs;
 mod ui;
 pub mod views;
 

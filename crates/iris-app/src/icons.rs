@@ -14,16 +14,21 @@ macro_rules! icons {
 
 icons! {
     CHEVRON_DOWN = "chevron-down.svg";
+    CHEVRON_LEFT = "chevron-left.svg";
+    CHEVRON_RIGHT = "chevron-right.svg";
     CHEVRON_UP = "chevron-up.svg";
     CLIPBOARD = "clipboard.svg";
     CROSSHAIR = "crosshair.svg";
     FOLDER = "folder.svg";
     GAMEPAD = "gamepad.svg";
+    GRIP = "grip.svg";
     KEYBOARD = "keyboard.svg";
     MAXIMIZE = "maximize-2.svg";
     MINIMIZE = "minimize-2.svg";
     MONITOR = "monitor.svg";
     POWER = "power.svg";
+    SETTINGS = "settings.svg";
+    SHARE = "share.svg";
     SHIELD_ALERT = "shield-alert.svg";
     SUN = "sun.svg";
     VOLUME = "volume-2.svg";

@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement,
-    Bounds, Context, Corners, Div, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, RenderImage,
-    Role, ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled,
-    UTF16Selection, Window,
+    Bounds, Context, Corners, Div, DragMoveEvent, ElementInputHandler, Empty, Entity,
+    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
+    KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, Pixels, Point, RenderImage, Role, ScrollDelta, ScrollEvent, SharedString,
+    Stateful, Subscription, Task, Toggled, UTF16Selection, Window,
 };
 use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
@@ -31,6 +31,9 @@ use crate::integration::{
 };
 use crate::keys::KeyForwarder;
 use crate::state::{display_label, follow_mode_label, Rect, SessionHudState};
+use crate::toolbar_prefs::{
+    fraction, snap_to_border, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore,
+};
 use crate::ui::{
     badge, banner, button, dot, icon, icon_button, muted, navigate_focus, notice, theme,
     with_tooltip, ButtonKind,
@@ -47,6 +50,8 @@ const EVENT_BUFFER: usize = 64;
 const KEYFRAME_WAIT: Duration = Duration::from_secs(1);
 const MAX_KEYFRAME_WAIT: Duration = Duration::from_secs(30);
 const TOAST_TIME: Duration = Duration::from_secs(4);
+/// Between the ends of a border and the toolbar.
+const TOOLBAR_MARGIN: f32 = 12.0;
 const LINES_PER_NOTCH: f32 = 3.0;
 const PIXELS_PER_NOTCH: f32 = 40.0;
 
@@ -71,6 +76,7 @@ pub struct SessionEnv {
     pub device_name: String,
     pub decoder: Option<DecoderFactory>,
     pub files: Option<Box<dyn FileTransferBridge>>,
+    pub toolbar: Entity<ToolbarPrefsStore>,
 }
 
 pub enum SessionEvent {
@@ -116,12 +122,26 @@ impl Picture {
     }
 }
 
+/// What GPUI carries while the toolbar is dragged.
+struct ToolbarGrip;
+
+/// Where a drag has the toolbar for now.
+struct ToolbarDrag {
+    edge: ToolbarEdge,
+    position: f32,
+    /// From the start of the toolbar to the pointer, along the border.
+    grab: f32,
+}
+
 pub struct SessionView {
     env: Rc<SessionEnv>,
     target: SessionTarget,
     phase: Phase,
     client: IrisClient,
     hud: SessionHudState,
+    toolbar_drag: Option<ToolbarDrag>,
+    /// As of the last frame.
+    toolbar_bounds: Bounds<Pixels>,
     capture: SessionCaptureBridge,
     capture_failure: Option<CaptureFailure>,
     /// Says what the escape chord released, until its timer ends.
@@ -190,6 +210,7 @@ impl SessionView {
             cx.on_focus(&screen_focus, window, Self::sync_focus),
             cx.on_blur(&screen_focus, window, Self::sync_focus),
             cx.observe_window_activation(window, Self::sync_focus),
+            cx.observe(&env.toolbar, |_, _, cx| cx.notify()),
             // Not left to the release of the view, which waits for the OS to let go of the window.
             cx.on_window_closed({
                 let (view, window) = (cx.weak_entity(), window.window_handle().window_id());
@@ -206,6 +227,8 @@ impl SessionView {
             phase: Phase::Connecting,
             client: connection.client,
             hud: SessionHudState::default(),
+            toolbar_drag: None,
+            toolbar_bounds: Bounds::default(),
             capture: connection.capture,
             capture_failure: None,
             release_toast: None,
@@ -614,6 +637,82 @@ impl SessionView {
         cx.notify();
     }
 
+    /// The border the toolbar is at, and its position there.
+    fn dock(&self, cx: &gpui::App) -> (ToolbarEdge, f32) {
+        match &self.toolbar_drag {
+            Some(drag) => (drag.edge, drag.position),
+            None => {
+                let prefs = self.env.toolbar.read(cx).prefs();
+                (prefs.edge, prefs.position)
+            }
+        }
+    }
+
+    fn start_toolbar_drag(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let (edge, position) = self.dock(cx);
+        let grab = pointer - self.toolbar_bounds.origin;
+        self.toolbar_drag = Some(ToolbarDrag {
+            edge,
+            position,
+            grab: if edge.is_vertical() { grab.y } else { grab.x }.into(),
+        });
+    }
+
+    fn drag_toolbar(
+        &mut self,
+        event: &DragMoveEvent<ToolbarGrip>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The remote pointer stays where it is.
+        cx.stop_propagation();
+        let Some(drag) = &mut self.toolbar_drag else {
+            return;
+        };
+        let (x, y) = (event.event.position.x.into(), event.event.position.y.into());
+        let height = self.screen_area.height;
+        let mut width = self.screen_area.width;
+        if self.hud.files_open {
+            width -= files_drawer::WIDTH;
+        }
+        let (edge, mut position) = snap_to_border(x, y, width, height);
+        // Keeps the grip under the pointer. Around a corner the toolbar has another length, which
+        // the next frame tells.
+        if edge.is_vertical() == drag.edge.is_vertical() {
+            let toolbar = self.toolbar_bounds.size;
+            let (pointer, border, length) = if edge.is_vertical() {
+                (y, height, toolbar.height)
+            } else {
+                (x, width, toolbar.width)
+            };
+            let free = border - 2.0 * TOOLBAR_MARGIN - f32::from(length);
+            if free > 0.0 {
+                position = fraction(pointer - drag.grab - TOOLBAR_MARGIN, free);
+            }
+        }
+        (drag.edge, drag.position) = (edge, position);
+        cx.notify();
+    }
+
+    fn drop_toolbar(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ToolbarDrag { edge, position, .. }) = self.toolbar_drag.take() else {
+            return;
+        };
+        let saved = self.env.toolbar.update(cx, |toolbar, cx| {
+            let prefs = ToolbarPrefs {
+                edge,
+                position,
+                ..toolbar.prefs()
+            };
+            toolbar.save(prefs, cx)
+        });
+        if let Err(error) = saved {
+            self.notice = Some(format!("Could not save the toolbar's position: {error}"));
+        }
+        self.back_to_screen(window, cx);
+        cx.notify();
+    }
+
     // Rendering
 
     fn status(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -759,114 +858,283 @@ impl SessionView {
         parts.join(" · ")
     }
 
-    fn stats(&self) -> Stateful<Div> {
+    fn stats(&self, vertical: bool, compact: bool) -> Stateful<Div> {
         let fps = self.hud.stats.map(|stats| format!("{:.0} fps", stats.fps));
         let rtt = self.hud.rtt_ms.map(|rtt| format!("{rtt:.0} ms"));
         let parts: Vec<_> = fps.into_iter().chain(rtt).collect();
         let stats = div()
             .id("stats")
+            .debug_selector(|| "stats".into())
             .flex()
             .flex_none()
             .items_center()
-            .gap_2()
-            .px_1()
-            // Changing numbers must not move the buttons.
-            .w(px(124.))
-            .text_size(px(12.))
             .text_color(rgb(theme::MUTED))
-            .child(dot(theme::ONLINE))
-            .child(div().min_w_0().truncate().child(if parts.is_empty() {
-                "Connected".into()
-            } else {
-                parts.join(" · ")
-            }));
+            .whitespace_nowrap()
+            .child(dot(theme::ONLINE).when(compact, |dot| dot.size(px(6.))));
+        let stats = if vertical {
+            stats
+                .flex_col()
+                .gap_0p5()
+                .py_1()
+                .text_size(px(10.))
+                .children(parts)
+        } else {
+            let text = match parts.join(" · ") {
+                text if text.is_empty() && !compact => "Connected".into(),
+                text => text,
+            };
+            stats
+                .gap_2()
+                .px_1()
+                .text_size(px(if compact { 11. } else { 12. }))
+                // Changing numbers must not move the buttons.
+                .when(!text.is_empty(), |stats| {
+                    stats
+                        .w(px(if compact { 112. } else { 124. }))
+                        .child(div().min_w_0().truncate().child(text))
+                })
+        };
         with_tooltip(stats, self.stream_details())
     }
 
-    fn desktop_badge(&self) -> Option<Div> {
+    fn desktop_badge(&self, vertical: bool) -> Option<AnyElement> {
         let text = self.hud.secure_desktop()?;
-        Some(
+        let badge = if vertical {
+            // The text is wider than the bar.
+            let shield = div()
+                .id("desktop-badge")
+                .flex()
+                .flex_none()
+                .justify_center()
+                .child(icon(icons::SHIELD_ALERT, 16., theme::WARNING));
+            with_tooltip(shield, text)
+        } else {
             badge(text)
-                .debug_selector(|| "desktop-badge".into())
+                .id("desktop-badge")
                 .bg(rgb(theme::WARNING))
                 .text_color(rgb(theme::BACKGROUND))
-                .font_weight(FontWeight::SEMIBOLD),
+                .font_weight(FontWeight::SEMIBOLD)
+        };
+        Some(
+            badge
+                .debug_selector(|| "desktop-badge".into())
+                .into_any_element(),
         )
     }
 
-    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        // In game mode the pointer is locked, so nothing in the bar could be clicked.
-        if self.hud.collapsed || self.hud.game_mode {
-            self.collapsed_bar(cx).into_any_element()
+    /// In game mode the pointer is locked, so nothing in the full bar could be clicked.
+    fn collapsed(&self) -> bool {
+        self.hud.collapsed || self.hud.game_mode
+    }
+
+    fn toolbar(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> AnyElement {
+        if !self.collapsed() {
+            self.full_bar(edge, cx).into_any_element()
+        } else if self.env.toolbar.read(cx).prefs().collapsed_items.any() {
+            self.collapsed_bar(edge, cx).into_any_element()
         } else {
-            self.full_bar(cx).into_any_element()
+            self.handle_bar(edge, cx).into_any_element()
         }
     }
 
-    fn collapsed_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let pill = glass()
-            .id("expand")
-            .debug_selector(|| "expand".into())
+    /// Lets the toolbar be dragged by `element`.
+    fn draggable(&self, element: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let view = cx.entity();
+        element.on_drag(ToolbarGrip, move |_, _, window, cx| {
+            let pointer = window.mouse_position();
+            view.update(cx, |this, cx| this.start_toolbar_drag(pointer, cx));
+            // The toolbar itself follows the pointer.
+            cx.new(|_| Empty)
+        })
+    }
+
+    fn grip(&self, vertical: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let grip = div()
+            .id("grip")
+            .debug_selector(|| "grip".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .map(|grip| {
+                if vertical {
+                    grip.w(px(24.)).h(px(16.))
+                } else {
+                    grip.w(px(16.)).h(px(24.))
+                }
+            })
+            .rounded_sm()
+            .cursor_grab()
+            .hover(|style| style.bg(rgba(theme::GLASS_BORDER)))
+            .child(icon(icons::GRIP, 14., theme::FAINT));
+        self.draggable(with_tooltip(grip, "Drag to any border"), cx)
+    }
+
+    fn expand(&mut self, cx: &mut Context<Self>) {
+        self.hud.collapsed = false;
+        cx.notify();
+    }
+
+    /// All that is left of a collapsed toolbar without items.
+    fn handle_bar(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (width, height) = if edge.is_vertical() {
+            (6., 44.)
+        } else {
+            (44., 6.)
+        };
+        let handle = div()
+            .id("handle")
+            .debug_selector(|| "handle".into())
+            .group("handle")
+            .occlude()
             .track_focus(&self.hud_focus)
             .role(Role::Button)
             .aria_label("Expand toolbar")
             .flex_none()
-            .h(px(24.))
-            .px_2()
-            .gap_1p5()
+            // Easier to hit than what it shows.
+            .p(px(5.))
             .rounded_full()
             .cursor_pointer()
-            .text_size(px(11.))
-            .text_color(rgb(theme::MUTED))
-            .hover(|style| style.bg(rgb(theme::RAISED)))
-            .focus_visible(|style| style.border_color(rgb(0xFFFFFF)))
-            .child(dot(theme::ONLINE).size(px(6.)))
-            .children(self.hud.stats.map(|stats| format!("{:.0} fps", stats.fps)))
-            .children(self.desktop_badge().map(|badge| badge.py_0()))
-            .children(
-                self.hud
-                    .game_mode
-                    .then(|| format!("{ESCAPE_CHORD} to release")),
+            .focus_visible(|style| style.bg(rgb(theme::ACCENT)))
+            .child(
+                div()
+                    .debug_selector(|| "handle-bar".into())
+                    .w(px(width))
+                    .h(px(height))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(0x00000066))
+                    .bg(rgba(0xFFFFFF80))
+                    .group_hover("handle", |style| style.bg(rgba(0xFFFFFFE6))),
             )
-            .child(icon(icons::CHEVRON_DOWN, 12., theme::MUTED))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.hud.collapsed = false;
-                cx.notify();
-            }));
-        with_tooltip(pill, "Expand toolbar")
+            .on_click(cx.listener(|this, _, _, cx| this.expand(cx)));
+        self.draggable(with_tooltip(handle, "Expand toolbar"), cx)
     }
 
-    fn full_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn collapsed_bar(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> Stateful<Div> {
+        let vertical = edge.is_vertical();
+        let items = self.env.toolbar.read(cx).prefs().collapsed_items;
+        let small = |button: Stateful<Div>| button.h(px(20.)).min_w(px(20.)).px(px(1.));
+        let monitors = items
+            .monitors
+            .then(|| self.monitor_buttons(vertical, true, cx));
+        let status = items.capture_status.then(|| self.capture_status(vertical));
+        glass()
+            .id("collapsed")
+            .debug_selector(|| "collapsed".into())
+            .min_w_0()
+            .min_h_0()
+            .map(|bar| {
+                if vertical {
+                    bar.flex_col().w(px(40.)).py_1()
+                } else {
+                    bar.h(px(26.)).px_1()
+                }
+            })
+            .gap_1()
+            .rounded(px(13.))
+            .text_size(px(11.))
+            .text_color(rgb(theme::MUTED))
+            .child(self.grip(vertical, cx))
+            .children(monitors.into_iter().flatten())
+            .children(items.stats.then(|| self.stats(vertical, true)))
+            .children(status.into_iter().flatten())
+            .children(items.disconnect.then(|| small(disconnect_button())))
+            .child(
+                small(icon_button(
+                    "expand",
+                    chevrons(edge).1,
+                    "Expand toolbar",
+                    ButtonKind::Secondary,
+                ))
+                .track_focus(&self.hud_focus)
+                .on_click(cx.listener(|this, _, _, cx| this.expand(cx))),
+            )
+    }
+
+    /// What is locked or captured now, if anything.
+    fn capture_status(&self, vertical: bool) -> Vec<AnyElement> {
+        let mut status: Vec<_> = self.desktop_badge(vertical).into_iter().collect();
+        let (path, name) = match self.hud.capture_mode() {
+            CaptureMode::GameMode => (icons::GAMEPAD, "Game Mode"),
+            CaptureMode::HotkeysOnly => (icons::KEYBOARD, "Capturing all OS hotkeys"),
+            CaptureMode::Disabled => return status,
+        };
+        let capture = div()
+            .id("capture-status")
+            .debug_selector(|| "capture-status".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .whitespace_nowrap()
+            .child(icon(path, 14., theme::ACCENT_BRIGHT))
+            // The locked pointer cannot reach the tooltip.
+            .when(self.hud.game_mode, |capture| {
+                if vertical {
+                    let keys = ESCAPE_CHORD.split('+');
+                    capture.flex_col().gap_0().text_size(px(10.)).children(keys)
+                } else {
+                    capture.child(format!("{ESCAPE_CHORD} to release"))
+                }
+            });
+        let capture = with_tooltip(capture, format!("{name} ({ESCAPE_CHORD} to release)"));
+        status.push(capture.into_any_element());
+        status
+    }
+
+    fn full_bar(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> impl IntoElement {
+        let vertical = edge.is_vertical();
         let groups = [
-            self.monitor_group(cx),
+            self.monitor_group(vertical, cx),
             self.capture_group(cx),
-            self.tools_group(cx),
-            self.window_group(cx),
+            self.tools_group(vertical, cx),
+            self.window_group(edge, cx),
         ];
         let shown = groups.into_iter().filter(|group| !group.is_empty());
+        let items = shown.enumerate().flat_map(|(index, group)| {
+            let divider = (index > 0).then(|| {
+                let divider = div().flex_none().bg(rgba(theme::GLASS_BORDER));
+                if vertical {
+                    divider.w(px(18.)).h(px(1.)).my_1().self_center()
+                } else {
+                    divider.w(px(1.)).h(px(18.)).mx_1()
+                }
+                .debug_selector(move || format!("divider-{index}"))
+                .into_any_element()
+            });
+            divider.into_iter().chain(group)
+        });
+        // A small window, or one with the file drawer open, has no room for all of them.
+        let items = div()
+            .id("toolbar-items")
+            .flex()
+            .gap_1()
+            .map(|list| {
+                if vertical {
+                    list.flex_col()
+                        .items_stretch()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                } else {
+                    list.items_center().min_w_0().overflow_x_scroll()
+                }
+            })
+            .children(items);
         glass()
             .id("toolbar")
             .debug_selector(|| "toolbar".into())
-            // Beside the file drawer a small window has no room for all of it.
-            .max_w_full()
-            .overflow_x_scroll()
-            .flex_nowrap()
-            .h(px(36.))
-            .px_2()
             .gap_1()
             .rounded_xl()
-            .children(shown.enumerate().flat_map(|(index, group)| {
-                let divider = (index > 0).then(|| {
-                    div()
-                        .flex_none()
-                        .w(px(1.))
-                        .h(px(18.))
-                        .mx_1()
-                        .bg(rgba(theme::GLASS_BORDER))
-                        .into_any_element()
-                });
-                divider.into_iter().chain(group)
-            }))
+            .map(|bar| {
+                if vertical {
+                    bar.flex_col().min_h_0().px_1().py_1p5()
+                } else {
+                    bar.min_w_0().h(px(36.)).px_1p5()
+                }
+            })
+            .child(self.grip(vertical, cx))
+            .child(items)
             .with_animation(
                 "expand-toolbar",
                 Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
@@ -874,10 +1142,15 @@ impl SessionView {
             )
     }
 
-    fn monitor_group(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// A button for each display, or one for the menu of them.
+    fn monitor_buttons(
+        &self,
+        vertical: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let streamed = self.hud.streamed_display();
         let displays = &self.hud.displays;
-        let mut group = Vec::new();
         if displays.len() > MAX_MONITOR_PILLS {
             let number = displays
                 .iter()
@@ -885,40 +1158,53 @@ impl SessionView {
                 .map(|index| (index + 1).to_string());
             let name = streamed.map_or("Choose a display".into(), display_label);
             let kind = on_or_quiet(self.hud.monitor_menu_open);
-            group.push(
-                icon_button("displays", icons::MONITOR, name, kind)
-                    .children(number)
-                    .child(icon(icons::CHEVRON_DOWN, 12., theme::MUTED))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hud.monitor_menu_open = !this.hud.monitor_menu_open;
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        } else {
-            group.extend(displays.iter().enumerate().map(|(index, display)| {
-                let active = streamed.is_some_and(|streamed| streamed.id == display.id);
-                let kind = if active {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                };
-                let number = index + 1;
-                let id = display.id.clone();
-                icon_button(
-                    ("monitor", number),
-                    icons::MONITOR,
-                    display_label(display),
-                    kind,
-                )
+            let menu = icon_button("displays", icons::MONITOR, name, kind)
+                .when(compact, |button| button.h(px(20.)).px(px(2.)))
+                .children(number)
+                .when(!vertical, |button| {
+                    button.child(icon(icons::CHEVRON_DOWN, 12., theme::MUTED))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.hud.monitor_menu_open = !this.hud.monitor_menu_open;
+                    cx.notify();
+                }));
+            return vec![menu.into_any_element()];
+        }
+        let buttons = displays.iter().enumerate().map(|(index, display)| {
+            let active = streamed.is_some_and(|streamed| streamed.id == display.id);
+            let kind = if active {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            };
+            let number = index + 1;
+            let id = display.id.clone();
+            let name = display_label(display);
+            let button = if compact {
+                let pill = button(("monitor", number), number.to_string(), kind, true)
+                    .debug_selector(|| format!("monitor-{number}"))
+                    .aria_label(name.clone())
+                    .h(px(18.))
+                    .min_w(px(20.))
+                    .px(px(5.))
+                    .text_size(px(11.));
+                with_tooltip(pill, name)
+            } else {
+                icon_button(("monitor", number), icons::MONITOR, name, kind)
+                    .child(number.to_string())
+            };
+            button
                 .aria_selected(active)
-                .child(number.to_string())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_display(id.clone(), window, cx);
                 }))
                 .into_any_element()
-            }));
-        }
+        });
+        buttons.collect()
+    }
+
+    fn monitor_group(&self, vertical: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut group = self.monitor_buttons(vertical, false, cx);
         if self.hud.capabilities.contains(Capabilities::AUTO_FOLLOW) {
             let mode = self.hud.follow_mode;
             let label = follow_mode_label(mode);
@@ -930,7 +1216,9 @@ impl SessionView {
                     on_or_quiet(mode != FollowMode::Off),
                 )
                 // As wide as the longest label, so the button stays under the pointer.
-                .child(div().w(px(46.)).child(label))
+                .when(!vertical, |button| {
+                    button.child(div().w(px(46.)).child(label))
+                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     let mode = this.hud.cycle_follow_mode();
                     this.client.send(ClientCommand::SetFollowMode(mode));
@@ -964,7 +1252,7 @@ impl SessionView {
         hotkeys.into_iter().chain(game_mode).collect()
     }
 
-    fn tools_group(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn tools_group(&self, vertical: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let has = |capability| self.hud.capabilities.contains(capability);
         let mut group = Vec::new();
         if has(Capabilities::CLIPBOARD) {
@@ -1016,7 +1304,9 @@ impl SessionView {
             };
             group.push(
                 icon_button("sas", icons::SHIELD_ALERT, name, kind)
-                    .when(secure.is_some(), |button| button.child("Ctrl+Alt+Del"))
+                    .when(secure.is_some() && !vertical, |button| {
+                        button.child("Ctrl+Alt+Del")
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.client.send(ClientCommand::SendSas);
                         this.back_to_screen(window, cx);
@@ -1024,25 +1314,25 @@ impl SessionView {
                     .into_any_element(),
             );
         } else {
-            group.extend(self.desktop_badge().map(IntoElement::into_any_element));
+            group.extend(self.desktop_badge(vertical));
         }
         group
     }
 
-    fn window_group(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn window_group(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (path, name) = if self.fullscreen {
             (icons::MINIMIZE, "Exit fullscreen (Ctrl+Alt+Shift+F)")
         } else {
             (icons::MAXIMIZE, "Fullscreen (Ctrl+Alt+Shift+F)")
         };
         vec![
-            self.stats().into_any_element(),
+            self.stats(edge.is_vertical(), false).into_any_element(),
             icon_button("fullscreen", path, name, ButtonKind::Secondary)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx)))
                 .into_any_element(),
             icon_button(
                 "collapse",
-                icons::CHEVRON_UP,
+                chevrons(edge).0,
                 "Collapse toolbar",
                 ButtonKind::Secondary,
             )
@@ -1054,9 +1344,7 @@ impl SessionView {
                 cx.notify();
             }))
             .into_any_element(),
-            icon_button("disconnect", icons::POWER, "Disconnect", ButtonKind::Danger)
-                .on_click(|_, window, _| window.remove_window())
-                .into_any_element(),
+            disconnect_button().into_any_element(),
         ]
     }
 
@@ -1117,28 +1405,62 @@ impl SessionView {
     }
 
     fn overlay(&self, cx: &mut Context<Self>) -> Div {
+        let (edge, position) = self.dock(cx);
+        let inset = |side| {
+            px(match (side == edge, self.collapsed()) {
+                (false, _) => TOOLBAR_MARGIN,
+                (true, false) => 10.,
+                (true, true) => 4.,
+            })
+        };
+        // The open drawer would cover the button that closes it.
+        let drawer = px(if self.hud.files_open {
+            files_drawer::WIDTH
+        } else {
+            0.
+        });
+        let view = cx.entity();
+        let toolbar = lane(edge, position, self.toolbar(edge, cx)).on_children_prepainted(
+            move |children, _, cx| {
+                view.update(cx, |this, _| this.toolbar_bounds = children[1]);
+            },
+        );
+        let menu = self
+            .hud
+            .monitor_menu_open
+            .then(|| lane(edge, position, self.monitor_menu(cx).into_any_element()));
         div()
             .absolute()
-            .top(px(if self.hud.collapsed || self.hud.game_mode {
-                4.
-            } else {
-                10.
-            }))
-            .left(px(12.))
-            // The open drawer would cover the button that closes it.
-            .right(px(if self.hud.files_open {
-                12. + files_drawer::WIDTH
-            } else {
-                12.
-            }))
+            .top(inset(ToolbarEdge::Top))
+            .bottom(inset(ToolbarEdge::Bottom))
+            .left(inset(ToolbarEdge::Left))
+            .right(inset(ToolbarEdge::Right) + drawer)
+            .flex()
+            .map(|overlay| match edge {
+                ToolbarEdge::Top => overlay.flex_col(),
+                ToolbarEdge::Bottom => overlay.flex_col_reverse(),
+                ToolbarEdge::Left => overlay.flex_row(),
+                ToolbarEdge::Right => overlay.flex_row_reverse(),
+            })
+            .gap_2()
+            .child(toolbar)
+            .children(menu)
+            .child(self.messages(edge, cx))
+    }
+
+    /// Takes the room that the toolbar leaves.
+    fn messages(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
+            .when(edge == ToolbarEdge::Bottom, |messages| {
+                messages.justify_end()
+            })
             .items_center()
             .gap_2()
-            .child(self.toolbar(cx))
-            .when(self.hud.monitor_menu_open, |overlay| {
-                overlay.child(self.monitor_menu(cx))
-            })
             .children(
                 self.release_toast
                     .as_ref()
@@ -1183,6 +1505,10 @@ impl Render for SessionView {
         div()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::shortcut))
+            .on_drag_move(cx.listener(Self::drag_toolbar))
+            // Together these hear of every release, also over the toolbar and outside the window.
+            .capture_any_mouse_up(cx.listener(Self::drop_toolbar))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::drop_toolbar))
             .on_key_down(navigate_focus)
             .relative()
             .size_full()
@@ -1447,6 +1773,39 @@ fn glass() -> Div {
         .shadow_md()
 }
 
+/// Puts `child` at `position` along the border. At 0.0 and 1.0 it touches the ends.
+fn lane(edge: ToolbarEdge, position: f32, child: AnyElement) -> Div {
+    let space = |share| div().flex_grow(share).flex_shrink(0.).flex_basis(px(0.));
+    div()
+        .flex()
+        .flex_none()
+        .map(|lane| {
+            if edge.is_vertical() {
+                lane.flex_col().h_full()
+            } else {
+                lane.w_full()
+            }
+        })
+        .child(space(position))
+        .child(child)
+        .child(space(1. - position))
+}
+
+/// The icons that collapse the toolbar towards its border and expand it again.
+fn chevrons(edge: ToolbarEdge) -> (&'static str, &'static str) {
+    match edge {
+        ToolbarEdge::Top => (icons::CHEVRON_UP, icons::CHEVRON_DOWN),
+        ToolbarEdge::Bottom => (icons::CHEVRON_DOWN, icons::CHEVRON_UP),
+        ToolbarEdge::Left => (icons::CHEVRON_LEFT, icons::CHEVRON_RIGHT),
+        ToolbarEdge::Right => (icons::CHEVRON_RIGHT, icons::CHEVRON_LEFT),
+    }
+}
+
+fn disconnect_button() -> Stateful<Div> {
+    icon_button("disconnect", icons::POWER, "Disconnect", ButtonKind::Danger)
+        .on_click(|_, window, _| window.remove_window())
+}
+
 fn on_or_quiet(on: bool) -> ButtonKind {
     if on {
         ButtonKind::On
@@ -1487,6 +1846,7 @@ fn to_bounds(rect: Rect) -> Bounds<Pixels> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::path::Path;
 
     use gpui::{point, FileDropEvent, Modifiers, TestAppContext, VisualTestContext};
     use iris_input_capture::{CaptureError, WindowHandle};
@@ -1495,6 +1855,7 @@ mod tests {
     use super::*;
     use crate::capture_bridge::Capture;
     use crate::integration::FileRequests;
+    use crate::toolbar_prefs::CollapsedItems;
     use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest};
 
     struct FakeDecoder;
@@ -1672,12 +2033,15 @@ mod tests {
     ) {
         // Nothing runs on it, because the view gets a connection.
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        // There is no such folder, so the preferences are the defaults.
+        let toolbar = cx.new(|_| ToolbarPrefsStore::load(Path::new("no-such-folder")));
         let env = Rc::new(SessionEnv {
             runtime: runtime.handle().clone(),
             identity: DeviceIdentity::generate(),
             device_name: "laptop".into(),
             decoder: None,
             files,
+            toolbar,
         });
         let (client, commands) = IrisClient::for_test();
         let (view, cx) = cx.add_window_view(|window, cx| {
@@ -2050,22 +2414,252 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn displays(count: usize) -> Vec<DisplayInfo> {
+        (1..=count)
+            .map(|number| DisplayInfo {
+                id: format!("id{number}"),
+                name: format!("Display {number}"),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.0,
+                is_primary: number == 1,
+            })
+            .collect()
+    }
+
+    /// Keeps the preferences in `dir` from now on.
+    fn set_prefs(
+        view: &Entity<SessionView>,
+        dir: &Path,
+        prefs: ToolbarPrefs,
+        cx: &mut VisualTestContext,
+    ) {
+        let toolbar = view.read_with(cx, |view, _| view.env.toolbar.clone());
+        toolbar.update(cx, |toolbar, cx| {
+            *toolbar = ToolbarPrefsStore::load(dir);
+            toolbar.save(prefs, cx).unwrap();
+        });
+        cx.run_until_parked();
+    }
+
+    fn bounds(selector: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("no {selector}"))
+    }
+
+    #[gpui::test]
+    fn the_toolbar_docks_at_every_border(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, _commands, cx) = live_view(None, cx);
+        view.update(cx, |view, _| {
+            view.hud.collapsed = false;
+            view.hud.capabilities = Capabilities(u32::MAX);
+            view.hud.desktop_state = DesktopState::SecureUac;
+            view.hud.displays = displays(3);
+        });
+        for edge in [
+            ToolbarEdge::Top,
+            ToolbarEdge::Bottom,
+            ToolbarEdge::Left,
+            ToolbarEdge::Right,
+        ] {
+            for files_open in [false, true] {
+                view.update(cx, |view, _| view.hud.files_open = files_open);
+                let prefs = ToolbarPrefs {
+                    edge,
+                    ..Default::default()
+                };
+                // Saved again as something else first, so that the view is told.
+                set_prefs(
+                    &view,
+                    dir.path(),
+                    ToolbarPrefs {
+                        position: 0.1,
+                        ..prefs
+                    },
+                    cx,
+                );
+                set_prefs(&view, dir.path(), prefs, cx);
+                let right = if files_open {
+                    800. - files_drawer::WIDTH
+                } else {
+                    800.
+                };
+                let bar = bounds("toolbar", cx);
+                let (first, second) = (bounds("monitor-1", cx), bounds("monitor-2", cx));
+                let divider = bounds("divider-1", cx).size;
+                let gap = match edge {
+                    ToolbarEdge::Top => bar.top(),
+                    ToolbarEdge::Bottom => px(600.) - bar.bottom(),
+                    ToolbarEdge::Left => bar.left(),
+                    ToolbarEdge::Right => px(right) - bar.right(),
+                };
+                assert_eq!(gap, px(10.), "{edge:?} {bar:?}");
+                assert!(bar.left() >= px(0.) && bar.right() <= px(right), "{bar:?}");
+                assert!(bar.top() >= px(0.) && bar.bottom() <= px(600.), "{bar:?}");
+                if edge.is_vertical() {
+                    assert!(bar.size.width < px(60.), "{bar:?}");
+                    assert_eq!(first.left(), second.left());
+                    assert!(first.bottom() < second.top());
+                    assert_eq!(divider, gpui::size(px(18.), px(1.)));
+                } else {
+                    assert_eq!(bar.size.height, px(36.));
+                    assert_eq!(first.top(), second.top());
+                    assert!(first.right() < second.left());
+                    assert_eq!(divider, gpui::size(px(1.), px(18.)));
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_collapsed_toolbar_shows_only_the_chosen_items(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, mut receiver, cx) = live_view(None, cx);
+        view.update(cx, |view, _| {
+            view.hud.displays = displays(2);
+            view.hud.capture_hotkeys = true;
+        });
+        let none = CollapsedItems {
+            monitors: false,
+            stats: false,
+            capture_status: false,
+            disconnect: false,
+        };
+        let shown = [
+            "grip",
+            "expand",
+            "monitor-2",
+            "stats",
+            "capture-status",
+            "disconnect",
+        ];
+        for edge in [ToolbarEdge::Top, ToolbarEdge::Right] {
+            let choose = |collapsed_items, cx: &mut VisualTestContext| {
+                let prefs = ToolbarPrefs {
+                    edge,
+                    collapsed_items,
+                    ..Default::default()
+                };
+                set_prefs(&view, dir.path(), prefs, cx);
+                shown.map(|selector| cx.debug_bounds(selector).is_some())
+            };
+            assert_eq!(choose(none, cx), [false; 6]);
+            let expected = if edge.is_vertical() {
+                gpui::size(px(6.), px(44.))
+            } else {
+                gpui::size(px(44.), px(6.))
+            };
+            assert_eq!(bounds("handle-bar", cx).size, expected);
+
+            let monitors = CollapsedItems {
+                monitors: true,
+                ..none
+            };
+            let shown = choose(monitors, cx);
+            assert_eq!(shown, [true, true, true, false, false, false]);
+            assert!(cx.debug_bounds("handle").is_none());
+            commands(&mut receiver);
+            click("monitor-2", cx);
+            let second = ClientCommand::SelectDisplay("id2".into());
+            assert!(commands(&mut receiver).contains(&second));
+
+            let others = CollapsedItems {
+                stats: true,
+                capture_status: true,
+                disconnect: true,
+                ..none
+            };
+            let shown = choose(others, cx);
+            assert_eq!(shown, [true, true, false, true, true, true]);
+        }
+        set_prefs(
+            &view,
+            dir.path(),
+            ToolbarPrefs {
+                collapsed_items: none,
+                ..Default::default()
+            },
+            cx,
+        );
+        click("handle", cx);
+        assert!(cx.debug_bounds("toolbar").is_some());
+    }
+
+    #[gpui::test]
+    fn the_toolbar_can_be_dragged_to_any_border(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, mut receiver, cx) = live_view(None, cx);
+        let button = gpui::MouseButton::Left;
+        let saved = || ToolbarPrefsStore::load(dir.path()).prefs();
+        let none = CollapsedItems {
+            monitors: false,
+            stats: false,
+            capture_status: false,
+            disconnect: false,
+        };
+        // By the grip of the full and the collapsed bar, and by the handle bar.
+        for (collapsed, collapsed_items, grip) in [
+            (false, CollapsedItems::default(), "grip"),
+            (true, CollapsedItems::default(), "grip"),
+            (true, none, "handle"),
+        ] {
+            view.update_in(cx, |view, window, cx| {
+                view.hud.collapsed = collapsed;
+                let frame = DecodedFrame {
+                    width: 800,
+                    height: 600,
+                    display_gen: 1,
+                    bgra: vec![0; 800 * 600 * 4],
+                };
+                view.show_picture(Picture::new(frame).unwrap(), window, cx);
+            });
+            let before = ToolbarPrefs {
+                collapsed_items,
+                ..Default::default()
+            };
+            set_prefs(&view, dir.path(), before, cx);
+            sent(&mut receiver);
+            let start = bounds(grip, cx).center();
+            cx.simulate_mouse_down(start, button, Modifiers::none());
+            // Along its border it follows the pointer without a jump.
+            let near = start + point(px(20.), px(0.));
+            for position in [start + point(px(5.), px(0.)), near] {
+                cx.simulate_mouse_move(position, button, Modifiers::none());
+                cx.run_until_parked();
+            }
+            let off = bounds(grip, cx).center() - near;
+            assert!(off.x.abs() <= px(6.) && off.y == px(0.), "{off:?}");
+
+            // Around the corner, and further than the window goes.
+            for (x, y) in [(790., 200.), (790., 300.), (830., 300.)] {
+                cx.simulate_mouse_move(point(px(x), px(y)), button, Modifiers::none());
+                cx.run_until_parked();
+            }
+            let moved = bounds(grip, cx).center();
+            assert!(moved.x > px(740.), "{moved:?}");
+            // Nothing is saved before the release.
+            assert_eq!(saved(), before);
+            cx.simulate_mouse_up(point(px(830.), px(300.)), button, Modifiers::none());
+            cx.run_until_parked();
+            let after = saved();
+            assert_eq!(after.edge, ToolbarEdge::Right);
+            assert_eq!(after.collapsed_items, collapsed_items);
+            assert_eq!(bounds(grip, cx).center(), moved);
+            // The host's pointer stayed put, and the drag was no click.
+            let sent = sent(&mut receiver);
+            let keys_only = sent
+                .iter()
+                .all(|event| *event == InputEvent::ReleaseAllKeys);
+            assert!(keys_only, "{sent:?}");
+            assert_eq!(view.read_with(cx, |view, _| view.hud.collapsed), collapsed);
+        }
+    }
+
     #[gpui::test]
     fn numbered_pills_switch_monitors(cx: &mut TestAppContext) {
-        let displays = |count: usize| -> Vec<_> {
-            (1..=count)
-                .map(|number| DisplayInfo {
-                    id: format!("id{number}"),
-                    name: format!("Display {number}"),
-                    x: 0,
-                    y: 0,
-                    width: 2560,
-                    height: 1440,
-                    scale_factor: 1.0,
-                    is_primary: number == 1,
-                })
-                .collect()
-        };
         let (view, mut receiver, cx) = live_view(None, cx);
         view.update(cx, |view, cx| {
             view.hud.collapsed = false;
