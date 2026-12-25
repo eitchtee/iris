@@ -1,0 +1,67 @@
+//! Seams for the crates that are built separately: video decoding, hosting, LAN discovery and
+//! file transfer. Everything left out of [`Integrations`] shows as unavailable in the UI.
+
+use std::sync::Arc;
+
+use iris_proto::frame::BinaryFrame;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::state::{HostEvent, HostOs};
+use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest};
+
+pub struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Copied from the encoded frame, so that pointer positions name the picture they were made on.
+    pub display_gen: u32,
+    /// `width * height * 4` bytes, without row padding.
+    pub bgra: Vec<u8>,
+}
+
+/// Decodes one session's video. It lives on a thread of its own and may block.
+pub trait FrameReceiver {
+    /// Takes every [`BinaryFrame::Video`] in order. Returns the newest picture that is ready.
+    fn receive(&mut self, frame: BinaryFrame) -> Result<Option<DecodedFrame>, String>;
+}
+
+/// Runs on the decoding thread, so the decoder itself need not be `Send`.
+pub type DecoderFactory = Arc<dyn Fn() -> Result<Box<dyn FrameReceiver>, String> + Send + Sync>;
+
+/// Sharing this device. The UI thread calls these, so they must return at once and report
+/// through events.
+pub trait HostBackendBridge {
+    /// Called once at startup. Expected right away: `TrustedClients` and, on Windows,
+    /// `WindowsReadiness`.
+    fn subscribe(&self, events: UnboundedSender<HostEvent>);
+    /// Answered by `Listening` or `Failed`.
+    fn start(&self, port: u16);
+    /// Answered by `Stopped`.
+    fn stop(&self);
+    fn decide_pairing(&self, public_key: [u8; 32], accepted: bool);
+    /// Answered by `TrustedClients`. Must also disconnect that client.
+    fn revoke(&self, public_key: [u8; 32]);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredHostInfo {
+    pub name: String,
+    pub os: Option<HostOs>,
+    /// `host:port`.
+    pub address: String,
+}
+
+/// Sends requests for one session; dropping it ends that session's transfers.
+pub type FileRequests = Box<dyn Fn(FileTransferRequest)>;
+
+pub trait FileTransferBridge {
+    fn open(&self, address: &str, events: UnboundedSender<FileTransferEvent>) -> FileRequests;
+}
+
+#[derive(Default)]
+pub struct Integrations {
+    pub decoder: Option<DecoderFactory>,
+    pub host: Option<Box<dyn HostBackendBridge>>,
+    /// Each message is the complete list of hosts currently visible.
+    pub discovery: Option<UnboundedReceiver<Vec<DiscoveredHostInfo>>>,
+    pub files: Option<Box<dyn FileTransferBridge>>,
+}

@@ -1,0 +1,1368 @@
+//! The remote screen, input forwarding and the floating toolbar.
+
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    canvas, div, prelude::*, px, rgb, rgba, Bounds, ClipboardEntry, ClipboardItem, Context,
+    Corners, Div, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    FontWeight, Image, ImageFormat, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, RenderImage,
+    ScrollDelta, ScrollEvent, Stateful, Subscription, Task, Toggled, UTF16Selection, Window,
+};
+use iris_input_capture::{CaptureConfig, CaptureMode, CapturedEvent, InputCapture, WindowHandle};
+use iris_proto::auth::DeviceIdentity;
+use iris_proto::frame::BinaryFrame;
+use iris_proto::protocol::{
+    Capabilities, ClipboardContent, DesktopState, InputEvent, MouseButton, VideoCodec,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
+
+use crate::client::{ClientCommand, ClientEvent, ConnectOptions, ConnectedHost, IrisClient};
+use crate::integration::{DecodedFrame, DecoderFactory, FileTransferBridge};
+use crate::keys::KeyForwarder;
+use crate::state::{follow_mode_label, Rect, SessionHudState};
+use crate::ui::{button, dot, muted, notice, theme, ButtonKind};
+use crate::views::devices::SessionTarget;
+use crate::views::files_drawer::{self, FilesDrawer};
+
+const ESCAPE_CHORD: &str = "Ctrl+Alt+Shift+G";
+/// Encoded frames waiting for the decoder before the host is slowed down.
+const EVENT_BUFFER: usize = 64;
+const LINES_PER_NOTCH: f32 = 3.0;
+const PIXELS_PER_NOTCH: f32 = 40.0;
+
+const BUTTONS: [(gpui::MouseButton, MouseButton); 5] = [
+    (gpui::MouseButton::Left, MouseButton::Left),
+    (gpui::MouseButton::Right, MouseButton::Right),
+    (gpui::MouseButton::Middle, MouseButton::Middle),
+    (
+        gpui::MouseButton::Navigate(NavigationDirection::Back),
+        MouseButton::Back,
+    ),
+    (
+        gpui::MouseButton::Navigate(NavigationDirection::Forward),
+        MouseButton::Forward,
+    ),
+];
+
+/// What every session needs from the app.
+pub struct SessionEnv {
+    pub runtime: Handle,
+    pub identity: DeviceIdentity,
+    pub device_name: String,
+    pub decoder: Option<DecoderFactory>,
+    pub files: Option<Box<dyn FileTransferBridge>>,
+}
+
+pub enum SessionEvent {
+    Connected(ConnectedHost),
+    Closed,
+}
+
+enum Phase {
+    Connecting,
+    AwaitingApproval { host_name: String, host_id: String },
+    Live,
+    Ended(String),
+}
+
+/// From the decoding and capture threads to the UI.
+enum Update {
+    Client(ClientEvent),
+    VideoError(String),
+    EscapeChord,
+}
+
+#[derive(Clone)]
+struct Picture {
+    image: Arc<RenderImage>,
+    display_gen: u32,
+}
+
+impl Picture {
+    fn new(frame: DecodedFrame) -> Result<Self, String> {
+        let pixels = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+            .ok_or("The video decoder returned a picture of the wrong size")?;
+        Ok(Self {
+            // GPUI reads these pixels as BGRA.
+            image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+            display_gen: frame.display_gen,
+        })
+    }
+}
+
+pub struct SessionView {
+    env: Rc<SessionEnv>,
+    target: SessionTarget,
+    phase: Phase,
+    client: IrisClient,
+    hud: SessionHudState,
+    capture: Option<InputCapture>,
+    keys: KeyForwarder,
+    /// Text an IME or dead key is still composing.
+    composing: String,
+    pressed: Vec<MouseButton>,
+    /// Focus of the remote screen: keys go to the host only while it is set.
+    screen_focus: FocusHandle,
+    hud_focus: FocusHandle,
+    input_active: bool,
+    screen_area: Rect,
+    picture: Option<Picture>,
+    files: Option<Entity<FilesDrawer>>,
+    notice: Option<String>,
+    /// Content both sides already have, so it is not echoed back.
+    synced_clipboard: Option<ClipboardContent>,
+    _updates: Task<()>,
+    _pictures: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<SessionEvent> for SessionView {}
+
+struct Connection {
+    client: IrisClient,
+    updates: Task<()>,
+    pictures: Task<()>,
+}
+
+impl SessionView {
+    pub fn new(
+        env: Rc<SessionEnv>,
+        target: SessionTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let connection = connect(&env, &target, window, cx);
+        Self::with_connection(env, target, connection, window, cx)
+    }
+
+    fn with_connection(
+        env: Rc<SessionEnv>,
+        target: SessionTarget,
+        connection: Connection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let screen_focus = cx.focus_handle();
+        let subscriptions = vec![
+            cx.on_focus(&screen_focus, window, Self::sync_focus),
+            cx.on_blur(&screen_focus, window, Self::sync_focus),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.sync_focus(window, cx);
+                if window.is_window_active() {
+                    this.send_clipboard(cx);
+                }
+            }),
+            cx.on_release(|this, cx| this.drop_picture(cx)),
+        ];
+        Self {
+            env,
+            target,
+            phase: Phase::Connecting,
+            client: connection.client,
+            hud: SessionHudState::default(),
+            capture: None,
+            keys: KeyForwarder::default(),
+            composing: String::new(),
+            pressed: Vec::new(),
+            screen_focus,
+            hud_focus: cx.focus_handle().tab_stop(true),
+            input_active: false,
+            screen_area: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            picture: None,
+            files: None,
+            notice: None,
+            synced_clipboard: None,
+            _updates: connection.updates,
+            _pictures: connection.pictures,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Whether the picture should have the whole window.
+    pub fn immersive(&self) -> bool {
+        self.is_live() && (self.hud.game_mode || self.hud.collapsed)
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self.phase, Phase::Live)
+    }
+
+    pub fn target(&self) -> &SessionTarget {
+        &self.target
+    }
+
+    fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let connection = connect(&self.env, &self.target, window, cx);
+        self.client = connection.client;
+        self._updates = connection.updates;
+        self._pictures = connection.pictures;
+        self.phase = Phase::Connecting;
+        self.hud = SessionHudState::default();
+        self.notice = None;
+        self.synced_clipboard = None;
+        cx.notify();
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.client.send(ClientCommand::Disconnect);
+        cx.emit(SessionEvent::Closed);
+    }
+
+    fn handle_update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        match update {
+            Update::EscapeChord => self.release_input(window, cx),
+            Update::VideoError(error) => self.notice = Some(error),
+            Update::Client(event) => {
+                self.hud.apply(&event);
+                match event {
+                    ClientEvent::AwaitingApproval { host_name, host_id } => {
+                        self.phase = Phase::AwaitingApproval {
+                            host_name,
+                            host_id: host_id.to_string(),
+                        };
+                    }
+                    ClientEvent::Connected(host) => self.connected(host, cx),
+                    ClientEvent::ClipboardUpdate(content) => self.apply_clipboard(content, cx),
+                    ClientEvent::Disconnected(reason) => self.ended(reason, cx),
+                    _ => {}
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn connected(&mut self, host: ConnectedHost, cx: &mut Context<Self>) {
+        self.phase = Phase::Live;
+        self.target.name = host.name.clone();
+        // A later reconnect must reach this same host.
+        self.target.pinned_cert = Some(host.cert_sha256);
+        self.send_clipboard(cx);
+        cx.emit(SessionEvent::Connected(host));
+    }
+
+    fn ended(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.phase = Phase::Ended(reason);
+        self.hud.release_capture();
+        self.capture = None;
+        self.files = None;
+        self.input_active = false;
+        self.forget_held();
+        self.drop_picture(cx);
+    }
+
+    fn drop_picture(&mut self, cx: &mut gpui::App) {
+        if let Some(picture) = self.picture.take() {
+            cx.drop_image(picture.image, None);
+        }
+    }
+
+    fn show_picture(&mut self, picture: Picture, window: &mut Window, cx: &mut Context<Self>) {
+        // The last picture can arrive after the end of the session.
+        if !self.is_live() {
+            return;
+        }
+        if let Some(old) = self.picture.replace(picture) {
+            cx.drop_image(old.image, Some(window));
+        }
+        cx.notify();
+    }
+
+    // Input
+
+    fn send_input(&self, event: InputEvent) {
+        self.client.send(ClientCommand::SendInput(event));
+    }
+
+    fn forget_held(&mut self) {
+        self.keys.reset();
+        self.pressed.clear();
+        self.composing.clear();
+    }
+
+    /// Runs whenever the window or the remote screen gains or loses focus.
+    fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active =
+            self.is_live() && window.is_window_active() && self.screen_focus.is_focused(window);
+        if active == self.input_active {
+            return;
+        }
+        self.input_active = active;
+        if !active {
+            self.forget_held();
+            self.send_input(InputEvent::ReleaseAllKeys);
+        }
+        if let Some(Err(error)) = self.capture.as_ref().map(|c| c.set_focused(active)) {
+            self.capture_failed(error.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Makes the capture and the host follow the toolbar's toggles.
+    fn sync_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_held();
+        self.send_input(InputEvent::ReleaseAllKeys);
+        self.client
+            .send(ClientCommand::SetInputMode(self.hud.input_mode()));
+        if let Err(error) = self.apply_capture_mode(window, cx) {
+            self.capture_failed(error);
+        }
+        cx.notify();
+    }
+
+    fn apply_capture_mode(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mode = self.hud.capture_mode();
+        if self.capture.is_none() {
+            if mode == CaptureMode::Disabled {
+                return Ok(());
+            }
+            let commands = self.client.sender();
+            let (escapes, mut escaped) = mpsc::unbounded_channel();
+            let capture = InputCapture::new(CaptureConfig::default(), move |event| {
+                if event == CapturedEvent::EscapeChordTriggered {
+                    let _ = escapes.send(Update::EscapeChord);
+                } else if let Some(command) = captured_command(event) {
+                    let _ = commands.send(command);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+            capture
+                .attach_window(native_window(window))
+                .map_err(|error| error.to_string())?;
+            capture
+                .set_focused(self.input_active)
+                .map_err(|error| error.to_string())?;
+            self.capture = Some(capture);
+            // Ends when the capture, which owns the sender, is dropped.
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(update) = escaped.recv().await {
+                    let handled = this.update_in(cx, |this, window, cx| {
+                        this.handle_update(update, window, cx);
+                    });
+                    if handled.is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
+        match &self.capture {
+            Some(capture) => capture.set_mode(mode).map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    fn capture_failed(&mut self, error: String) {
+        self.hud.release_capture();
+        self.client
+            .send(ClientCommand::SetInputMode(self.hud.input_mode()));
+        self.notice = Some(format!("Input capture stopped: {error}"));
+    }
+
+    /// The escape chord: gives input back to this device and moves focus to the toolbar.
+    fn release_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.release_capture();
+        self.sync_capture(window, cx);
+        self.hud_focus.focus(window, cx);
+    }
+
+    fn toggle_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.capture_hotkeys = !self.hud.capture_hotkeys;
+        self.back_to_screen(window, cx);
+        self.sync_capture(window, cx);
+    }
+
+    fn start_game_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.enter_game_mode();
+        self.files = None;
+        self.back_to_screen(window, cx);
+        self.sync_capture(window, cx);
+    }
+
+    /// Gives the keyboard to the remote screen, once there is one.
+    pub fn back_to_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_live() {
+            return;
+        }
+        self.screen_focus.focus(window, cx);
+        self.sync_focus(window, cx);
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Tab and Enter belong to the host here, not to focus navigation.
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control && modifiers.alt && modifiers.shift && event.keystroke.key == "g" {
+            self.release_input(window, cx);
+            return cx.stop_propagation();
+        }
+        if self.hud.capture_mode() != CaptureMode::Disabled {
+            // The capture sends physical keys. Any that also arrive here are duplicates.
+            return cx.stop_propagation();
+        }
+        // AltGr reports modifiers although it types a character. While composing, every key
+        // edits the composition.
+        if event.prefer_character_input || !self.composing.is_empty() {
+            return;
+        }
+        if let Some(input) = self.keys.key_down(&event.keystroke) {
+            self.send_input(input);
+            cx.stop_propagation();
+        }
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(input) = self.keys.key_up(&event.keystroke) {
+            self.send_input(input);
+        }
+    }
+
+    fn modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if self.input_active && self.hud.capture_mode() == CaptureMode::Disabled {
+            for input in self.keys.modifiers_changed(event.modifiers) {
+                self.send_input(input);
+            }
+        }
+    }
+
+    fn picture_rect(&self) -> Option<Rect> {
+        let size = self.picture.as_ref()?.image.size(0);
+        self.screen_area.fit(size.width.into(), size.height.into())
+    }
+
+    /// Returns whether the pointer is on the picture.
+    fn send_pointer(&self, position: Point<Pixels>) -> bool {
+        let (Some(rect), Some(picture)) = (self.picture_rect(), &self.picture) else {
+            return false;
+        };
+        let dragging = !self.pressed.is_empty();
+        let Some((x, y)) = rect.normalize(position.x.into(), position.y.into(), dragging) else {
+            return false;
+        };
+        self.send_input(InputEvent::MouseMoveAbs {
+            x,
+            y,
+            display_gen: picture.display_gen,
+        });
+        true
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.hud.monitor_menu_open) {
+            cx.notify();
+        }
+        self.back_to_screen(window, cx);
+        // Game mode reports clicks through the capture; the window sees them as well.
+        if self.hud.game_mode || !self.send_pointer(event.position) {
+            return;
+        }
+        if let Some(button) = remote_button(event.button) {
+            if !self.pressed.contains(&button) {
+                self.pressed.push(button);
+            }
+            self.send_input(InputEvent::MouseButton { button, down: true });
+        }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        let Some(button) = remote_button(event.button) else {
+            return;
+        };
+        if let Some(index) = self.pressed.iter().position(|b| *b == button) {
+            self.send_pointer(event.position);
+            self.pressed.remove(index);
+            self.send_input(InputEvent::MouseButton {
+                button,
+                down: false,
+            });
+        }
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+        if !self.hud.game_mode {
+            self.send_pointer(event.position);
+        }
+    }
+
+    fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, _: &mut Context<Self>) {
+        if !self.hud.game_mode && self.send_pointer(event.position) {
+            let (dx, dy) = scroll_notches(event.delta, event.modifiers.shift);
+            self.send_input(InputEvent::MouseScroll { dx, dy });
+        }
+    }
+
+    // Clipboard
+
+    fn clipboard_enabled(&self) -> bool {
+        self.is_live()
+            && self.hud.clipboard_sync
+            && self.hud.capabilities.contains(Capabilities::CLIPBOARD)
+    }
+
+    /// Runs on connect and when the window is activated: other apps change the clipboard only
+    /// while they are in front.
+    fn send_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.clipboard_enabled() {
+            return;
+        }
+        let Some(content) = read_clipboard(cx) else {
+            return;
+        };
+        if self.synced_clipboard.as_ref() != Some(&content) {
+            self.synced_clipboard = Some(content.clone());
+            self.client.send(ClientCommand::SendClipboard(content));
+        }
+    }
+
+    fn apply_clipboard(&mut self, content: ClipboardContent, cx: &mut Context<Self>) {
+        if !self.clipboard_enabled() {
+            return;
+        }
+        cx.write_to_clipboard(match content {
+            ClipboardContent::Text(text) => ClipboardItem::new_string(text),
+            ClipboardContent::ImagePng(png) => {
+                ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, png))
+            }
+        });
+        // Read back, because the OS may store other bytes than it was given.
+        self.synced_clipboard = read_clipboard(cx);
+    }
+
+    // Rendering
+
+    fn status(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (title, detail) = match &self.phase {
+            Phase::Connecting => (
+                format!("Connecting to {}…", self.target.name),
+                self.target.address.clone(),
+            ),
+            Phase::AwaitingApproval { host_name, host_id } => (
+                format!("Approve this device on {host_name}"),
+                format!(
+                    "This device's ID is {}. The host's ID is {host_id}.",
+                    self.env.identity.device_id()
+                ),
+            ),
+            Phase::Ended(reason) => (
+                format!("Not connected to {}", self.target.name),
+                reason.clone(),
+            ),
+            Phase::Live if self.picture.is_some() => return None,
+            Phase::Live if self.env.decoder.is_none() => (
+                format!("Connected to {}", self.target.name),
+                "Video is not available in this build".into(),
+            ),
+            Phase::Live => (
+                format!("Connected to {}", self.target.name),
+                "Waiting for the first picture…".into(),
+            ),
+        };
+        let ended = matches!(self.phase, Phase::Ended(_));
+        let actions = div()
+            .flex()
+            .gap_2()
+            .mt_4()
+            .when(ended, |actions| {
+                actions.child(
+                    button("reconnect", "Reconnect", ButtonKind::Primary, true)
+                        .on_click(cx.listener(|this, _, window, cx| this.reconnect(window, cx))),
+                )
+            })
+            .child(
+                button(
+                    "leave",
+                    if ended { "Back to devices" } else { "Cancel" },
+                    ButtonKind::Secondary,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+            );
+        Some(
+            div()
+                .absolute()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(
+                    muted(detail)
+                        .text_size(px(13.))
+                        .max_w(px(520.))
+                        .text_center(),
+                )
+                .when(!self.is_live(), |status| status.child(actions)),
+        )
+    }
+
+    fn screen(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let view = cx.entity();
+        let image = self.picture.as_ref().map(|picture| picture.image.clone());
+        let surface = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let (focus, rect) = view.update(cx, |this, _| {
+                    this.screen_area = to_rect(bounds);
+                    (this.screen_focus.clone(), this.picture_rect())
+                });
+                window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
+                if let (Some(image), Some(rect)) = (image, rect) {
+                    let target = to_bounds(rect);
+                    // Fails only for a picture larger than the GPU accepts; the area stays black.
+                    let _ = window.paint_image(target, target, Corners::default(), image, 0, false);
+                }
+            },
+        )
+        .size_full();
+        let mut screen = div()
+            .id("screen")
+            .track_focus(&self.screen_focus)
+            .size_full()
+            .bg(rgb(0x000000))
+            .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_scroll(cx.listener(Self::scroll));
+        for (button, _) in BUTTONS {
+            screen = screen
+                .on_mouse_down(button, cx.listener(Self::mouse_down))
+                .on_mouse_up(button, cx.listener(Self::mouse_up))
+                .on_mouse_up_out(button, cx.listener(Self::mouse_up));
+        }
+        screen.child(surface)
+    }
+
+    fn stats(&self) -> Div {
+        let mut parts = Vec::new();
+        if let Some(stats) = self.hud.stats {
+            parts.push(format!("{:.0} FPS", stats.fps));
+            parts.push(format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0));
+            parts.push(
+                match stats.codec {
+                    VideoCodec::H264 => "H.264",
+                    VideoCodec::Hevc => "HEVC",
+                    VideoCodec::Av1 => "AV1",
+                }
+                .into(),
+            );
+        }
+        if let Some(rtt) = self.hud.rtt_ms {
+            parts.push(format!("{rtt:.0} ms"));
+        }
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .text_size(px(12.))
+            .text_color(rgb(theme::MUTED))
+            .child(dot(theme::ONLINE))
+            .child(if parts.is_empty() {
+                self.target.name.clone()
+            } else {
+                parts.join("  ·  ")
+            })
+    }
+
+    fn hud_bar(&self, cx: &mut Context<Self>) -> Div {
+        let bar = div()
+            .occlude()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .p_1p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgba(0x151922F2))
+            .shadow_lg();
+        if self.hud.game_mode {
+            // The pointer is locked, so nothing here can be clicked.
+            return bar
+                .child(self.stats())
+                .child(muted(format!("{ESCAPE_CHORD} releases input")));
+        }
+        let toggle_bar = hud_button(
+            "toggle-bar",
+            if self.hud.collapsed {
+                "Show controls"
+            } else {
+                "Hide"
+            },
+            ButtonKind::Secondary,
+        )
+        .track_focus(&self.hud_focus)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.hud.collapsed = !this.hud.collapsed;
+            this.hud.monitor_menu_open = false;
+            cx.notify();
+        }));
+        if self.hud.collapsed {
+            return bar.child(self.stats()).child(toggle_bar);
+        }
+
+        let has = |capability| self.hud.capabilities.contains(capability);
+        let display = self.hud.streamed_display();
+        let capturing = self.hud.capture_hotkeys;
+        bar.when(!self.hud.displays.is_empty(), |bar| {
+            let name = display.map_or("Display", |display| display.name.as_str());
+            bar.child(
+                hud_button("displays", format!("{name} ▾"), ButtonKind::Secondary).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.hud.monitor_menu_open = !this.hud.monitor_menu_open;
+                        cx.notify();
+                    }),
+                ),
+            )
+        })
+        .when(has(Capabilities::AUTO_FOLLOW), |bar| {
+            let label = format!("Follow: {}", follow_mode_label(self.hud.follow_mode));
+            bar.child(
+                hud_button("follow", label, ButtonKind::Secondary).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let mode = this.hud.cycle_follow_mode();
+                        this.client.send(ClientCommand::SetFollowMode(mode));
+                        cx.notify();
+                    },
+                )),
+            )
+        })
+        .when(has(Capabilities::FULL_HOTKEY_CAPTURE), |bar| {
+            bar.child(
+                toggle("hotkeys", "Capture hotkeys", capturing)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_hotkeys(window, cx))),
+            )
+        })
+        .when(has(Capabilities::GAME_MODE), |bar| {
+            bar.child(
+                toggle("game-mode", "Game mode", false)
+                    .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx))),
+            )
+        })
+        .when(capturing, |bar| bar.child(muted(ESCAPE_CHORD).px_1()))
+        .when(has(Capabilities::REMOTE_UNLOCK_SAS), |bar| {
+            bar.child(
+                hud_button("sas", "Ctrl+Alt+Del", ButtonKind::Secondary).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.client.send(ClientCommand::SendSas);
+                        this.back_to_screen(window, cx);
+                    },
+                )),
+            )
+        })
+        .when(has(Capabilities::CLIPBOARD), |bar| {
+            bar.child(
+                toggle("clipboard", "Clipboard", self.hud.clipboard_sync).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.hud.clipboard_sync = !this.hud.clipboard_sync;
+                        this.send_clipboard(cx);
+                        cx.notify();
+                    },
+                )),
+            )
+        })
+        .child(
+            toggle("files", "Files", self.hud.files_open)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
+        )
+        .child(self.stats())
+        .child(
+            hud_button("disconnect", "Disconnect", ButtonKind::Danger)
+                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+        )
+        .child(toggle_bar)
+    }
+
+    fn toggle_files(&mut self, cx: &mut Context<Self>) {
+        self.hud.files_open = !self.hud.files_open;
+        // Kept while hidden, so transfers go on.
+        if self.files.is_none() {
+            let env = self.env.clone();
+            let address = self.target.address.clone();
+            self.files = Some(cx.new(|cx| FilesDrawer::new(env.files.as_deref(), &address, cx)));
+        }
+        cx.notify();
+    }
+
+    fn monitor_menu(&self, cx: &mut Context<Self>) -> Div {
+        let streamed = self.hud.streamed_display().map(|display| &display.id);
+        div()
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::SURFACE))
+            .shadow_lg()
+            .children(
+                self.hud
+                    .displays
+                    .iter()
+                    .enumerate()
+                    .map(|(index, display)| {
+                        let id = display.id.clone();
+                        let label =
+                            format!("{}  {}×{}", display.name, display.width, display.height);
+                        let kind = if streamed == Some(&display.id) {
+                            ButtonKind::On
+                        } else {
+                            ButtonKind::Secondary
+                        };
+                        button(("display", index), label, kind, true)
+                            .justify_start()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.client.send(ClientCommand::SelectDisplay(id.clone()));
+                                this.hud.monitor_menu_open = false;
+                                this.back_to_screen(window, cx);
+                                cx.notify();
+                            }))
+                    }),
+            )
+    }
+
+    fn overlay(&self, cx: &mut Context<Self>) -> Div {
+        let locked = match self.hud.desktop_state {
+            DesktopState::LockScreen => Some("The host is locked"),
+            DesktopState::SecureUac => Some("The host is showing an administrator prompt"),
+            DesktopState::UserDesktop | DesktopState::Unknown => None,
+        };
+        div()
+            .absolute()
+            .top(px(12.))
+            .left(px(12.))
+            // The open drawer would cover the button that closes it.
+            .right(px(if self.hud.files_open {
+                12. + files_drawer::WIDTH
+            } else {
+                12.
+            }))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(self.hud_bar(cx))
+            .when(self.hud.monitor_menu_open, |overlay| {
+                overlay.child(self.monitor_menu(cx))
+            })
+            .children(locked.map(|text| notice(text, theme::WARNING)))
+            .children(self.notice.clone().map(|text| {
+                notice(text, theme::DANGER)
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        button("dismiss", "Dismiss", ButtonKind::Secondary, true).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+            }))
+    }
+}
+
+impl Render for SessionView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let live = self.is_live();
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(theme::BACKGROUND))
+            .when(live, |view| view.child(self.screen(cx)))
+            .children(self.status(cx))
+            .when(live, |view| view.child(self.overlay(cx)))
+            .when(live && self.hud.files_open, |view| {
+                view.children(self.files.clone())
+            })
+    }
+}
+
+/// Lets the OS turn keys into text, so layouts, dead keys and IMEs work as they do locally.
+impl EntityInputHandler for SessionView {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        (!self.composing.is_empty()).then(|| 0..self.composing.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.composing.clear();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.composing.clear();
+        // Captured keys were already sent as physical keys.
+        if !text.is_empty() && self.hud.capture_mode() == CaptureMode::Disabled {
+            self.send_input(InputEvent::TextInput { text: text.into() });
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.composing = text.into();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+fn connect(
+    env: &SessionEnv,
+    target: &SessionTarget,
+    window: &mut Window,
+    cx: &mut Context<SessionView>,
+) -> Connection {
+    let (events, received) = mpsc::channel(EVENT_BUFFER);
+    let (updates, mut pending_updates) = mpsc::unbounded_channel();
+    let (pictures, mut latest) = watch::channel(None);
+    let options = ConnectOptions {
+        address: target.address.clone(),
+        identity: env.identity.clone(),
+        device_name: env.device_name.clone(),
+        pinned_cert: target.pinned_cert,
+    };
+    let decoder = env.decoder.clone();
+    std::thread::spawn(move || pump(received, decoder, updates, pictures));
+    Connection {
+        client: IrisClient::connect(&env.runtime, options, events),
+        updates: cx.spawn_in(window, async move |this, cx| {
+            while let Some(update) = pending_updates.recv().await {
+                let handled = this.update_in(cx, |this, window, cx| {
+                    this.handle_update(update, window, cx);
+                });
+                if handled.is_err() {
+                    return;
+                }
+            }
+        }),
+        pictures: cx.spawn_in(window, async move |this, cx| {
+            while latest.changed().await.is_ok() {
+                let Some(picture) = latest.borrow_and_update().clone() else {
+                    continue;
+                };
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.show_picture(picture, window, cx);
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        }),
+    }
+}
+
+/// Decodes video in order and passes everything else on. The UI gets only the newest picture.
+fn pump(
+    mut events: mpsc::Receiver<ClientEvent>,
+    factory: Option<DecoderFactory>,
+    updates: mpsc::UnboundedSender<Update>,
+    pictures: watch::Sender<Option<Picture>>,
+) {
+    let mut decoder = None;
+    let mut last_error = None;
+    while let Some(event) = events.blocking_recv() {
+        let ClientEvent::VideoFrame(frame) = event else {
+            if updates.send(Update::Client(event)).is_err() {
+                return;
+            }
+            continue;
+        };
+        let Some(factory) = &factory else { continue };
+        let decoded = decode(&mut decoder, factory, frame);
+        match decoded {
+            Ok(Some(picture)) => {
+                last_error = None;
+                pictures.send_replace(Some(picture));
+            }
+            Ok(None) => {}
+            // A broken stream fails on every frame; say it once.
+            Err(error) if last_error.as_ref() == Some(&error) => {}
+            Err(error) => {
+                let _ = updates.send(Update::VideoError(error.clone()));
+                last_error = Some(error);
+            }
+        }
+    }
+}
+
+fn decode(
+    decoder: &mut Option<Box<dyn crate::integration::FrameReceiver>>,
+    factory: &DecoderFactory,
+    frame: BinaryFrame,
+) -> Result<Option<Picture>, String> {
+    let decoder = match decoder {
+        Some(decoder) => decoder,
+        None => decoder.insert(factory()?),
+    };
+    decoder.receive(frame)?.map(Picture::new).transpose()
+}
+
+fn captured_command(event: CapturedEvent) -> Option<ClientCommand> {
+    Some(match event {
+        CapturedEvent::RawMouseDelta { dx, dy } => ClientCommand::SendRawMouse { dx, dy },
+        CapturedEvent::RawKey { hid_usage, down } => ClientCommand::SendRawKey { hid_usage, down },
+        CapturedEvent::MouseButton { button, down } => {
+            let button = match button {
+                1 => MouseButton::Left,
+                2 => MouseButton::Right,
+                3 => MouseButton::Middle,
+                4 => MouseButton::Back,
+                5 => MouseButton::Forward,
+                _ => return None,
+            };
+            ClientCommand::SendInput(InputEvent::MouseButton { button, down })
+        }
+        CapturedEvent::MouseWheel { dx, dy } => {
+            ClientCommand::SendInput(InputEvent::MouseScroll { dx, dy })
+        }
+        CapturedEvent::ReleaseAllKeys => ClientCommand::SendInput(InputEvent::ReleaseAllKeys),
+        CapturedEvent::EscapeChordTriggered | CapturedEvent::FocusLost => return None,
+    })
+}
+
+fn remote_button(button: gpui::MouseButton) -> Option<MouseButton> {
+    let mut buttons = BUTTONS.into_iter();
+    buttons
+        .find(|(local, _)| *local == button)
+        .map(|(_, remote)| remote)
+}
+
+/// GPUI's horizontal axis is positive to the left, the protocol's to the right.
+fn scroll_notches(delta: ScrollDelta, shift: bool) -> (f32, f32) {
+    let (x, y) = match delta {
+        ScrollDelta::Lines(lines) => (lines.x / LINES_PER_NOTCH, lines.y / LINES_PER_NOTCH),
+        ScrollDelta::Pixels(pixels) => (
+            f32::from(pixels.x) / PIXELS_PER_NOTCH,
+            f32::from(pixels.y) / PIXELS_PER_NOTCH,
+        ),
+    };
+    if cfg!(windows) && shift {
+        // GPUI already turned Shift+wheel sideways; the host does that itself.
+        return (0.0, x);
+    }
+    (-x, y)
+}
+
+fn read_clipboard(cx: &gpui::App) -> Option<ClipboardContent> {
+    let item = cx.read_from_clipboard()?;
+    if let Some(text) = item.text().filter(|text| !text.is_empty()) {
+        return Some(ClipboardContent::Text(text));
+    }
+    item.into_entries().find_map(|entry| match entry {
+        ClipboardEntry::Image(image) if image.format == ImageFormat::Png => {
+            Some(ClipboardContent::ImagePng(image.bytes))
+        }
+        _ => None,
+    })
+}
+
+fn native_window(window: &Window) -> WindowHandle {
+    match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => WindowHandle::WindowsHwnd(handle.hwnd.get()),
+        Ok(RawWindowHandle::AppKit(handle)) => {
+            WindowHandle::MacOsNsView(handle.ns_view.as_ptr() as usize)
+        }
+        _ => WindowHandle::None,
+    }
+}
+
+/// Compact, so the whole toolbar fits one line at the default window size.
+fn hud_button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    kind: ButtonKind,
+) -> Stateful<Div> {
+    button(id, label, kind, true)
+        .h(px(28.))
+        .px_2()
+        .text_size(px(12.))
+}
+
+fn toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+    let kind = if on {
+        ButtonKind::On
+    } else {
+        ButtonKind::Secondary
+    };
+    hud_button(id, label, kind).aria_toggled(if on { Toggled::True } else { Toggled::False })
+}
+
+fn to_rect(bounds: Bounds<Pixels>) -> Rect {
+    Rect {
+        x: bounds.origin.x.into(),
+        y: bounds.origin.y.into(),
+        width: bounds.size.width.into(),
+        height: bounds.size.height.into(),
+    }
+}
+
+fn to_bounds(rect: Rect) -> Bounds<Pixels> {
+    Bounds {
+        origin: gpui::point(px(rect.x), px(rect.y)),
+        size: gpui::size(px(rect.width), px(rect.height)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{point, Modifiers, TestAppContext, VisualTestContext};
+    use iris_proto::protocol::DesktopState;
+
+    use super::*;
+    use crate::integration::FrameReceiver;
+
+    struct FakeDecoder;
+
+    impl FrameReceiver for FakeDecoder {
+        fn receive(&mut self, frame: BinaryFrame) -> Result<Option<DecodedFrame>, String> {
+            let BinaryFrame::Video {
+                keyframe,
+                display_gen,
+                data,
+                ..
+            } = frame
+            else {
+                panic!("not video")
+            };
+            if !keyframe {
+                return Err("needs a keyframe".into());
+            }
+            Ok(Some(DecodedFrame {
+                width: 1,
+                height: 1,
+                display_gen,
+                bgra: data.to_vec(),
+            }))
+        }
+    }
+
+    fn video(keyframe: bool, display_gen: u32, data: &'static [u8]) -> ClientEvent {
+        ClientEvent::VideoFrame(BinaryFrame::Video {
+            keyframe,
+            timestamp_us: 0,
+            display_gen,
+            data: bytes::Bytes::from_static(data),
+        })
+    }
+
+    #[test]
+    fn pump_keeps_the_newest_picture_and_reports_an_error_once() {
+        let (events, received) = mpsc::channel(8);
+        let (updates, mut seen) = mpsc::unbounded_channel();
+        let (pictures, latest) = watch::channel(None);
+        for event in [
+            video(true, 1, &[1, 2, 3, 4]),
+            video(true, 2, &[5, 6, 7, 8]),
+            video(false, 2, &[]),
+            video(false, 2, &[]),
+            video(true, 3, &[0]),
+            ClientEvent::DesktopStateChanged(DesktopState::LockScreen),
+        ] {
+            events.try_send(event).unwrap();
+        }
+        drop(events);
+        pump(
+            received,
+            Some(Arc::new(|| Ok(Box::new(FakeDecoder)))),
+            updates,
+            pictures,
+        );
+
+        let picture = latest.borrow().clone().unwrap();
+        assert_eq!(picture.display_gen, 2);
+        assert_eq!(picture.image.as_bytes(0), Some(&[5, 6, 7, 8][..]));
+        let mut errors = 0;
+        let mut states = 0;
+        while let Ok(update) = seen.try_recv() {
+            match update {
+                Update::VideoError(_) => errors += 1,
+                Update::Client(ClientEvent::DesktopStateChanged(_)) => states += 1,
+                _ => panic!("unexpected update"),
+            }
+        }
+        // The missing keyframe, then the picture of the wrong size.
+        assert_eq!((errors, states), (2, 1));
+    }
+
+    fn sent(commands: &mut mpsc::UnboundedReceiver<ClientCommand>) -> Vec<InputEvent> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                ClientCommand::SendInput(event) => Some(event),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sym(keysym: u32, down: bool) -> InputEvent {
+        InputEvent::KeySym { keysym, down }
+    }
+
+    /// A live 800x600 view of a 1600x900 picture: 800x450 with bars of 75 above and below.
+    #[gpui::test]
+    fn input_reaches_the_host_only_while_the_screen_has_focus(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let env = Rc::new(SessionEnv {
+            runtime: runtime.handle().clone(),
+            identity: DeviceIdentity::generate(),
+            device_name: "laptop".into(),
+            decoder: None,
+            files: None,
+        });
+        let (client, mut commands) = IrisClient::for_test();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let connection = Connection {
+                client,
+                updates: Task::ready(()),
+                pictures: Task::ready(()),
+            };
+            let target = SessionTarget {
+                name: "desk".into(),
+                address: "desk:7890".into(),
+                pinned_cert: None,
+            };
+            SessionView::with_connection(env, target, connection, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(800.), px(600.)));
+        view.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.phase = Phase::Live;
+            view.hud.collapsed = true;
+            let frame = DecodedFrame {
+                width: 1600,
+                height: 900,
+                display_gen: 9,
+                bgra: vec![0; 1600 * 900 * 4],
+            };
+            view.show_picture(Picture::new(frame).unwrap(), window, cx);
+            view.back_to_screen(window, cx);
+        });
+        cx.run_until_parked();
+        sent(&mut commands);
+
+        let move_to = |x, y| InputEvent::MouseMoveAbs {
+            x,
+            y,
+            display_gen: 9,
+        };
+        let left = |down| InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down,
+        };
+        let button = gpui::MouseButton::Left;
+        let none = Modifiers::none();
+        cx.simulate_mouse_down(point(px(400.), px(300.)), button, none);
+        assert_eq!(sent(&mut commands), [move_to(0.5, 0.5), left(true)]);
+        // Released on the lower bar: the drag ends at the picture's edge.
+        cx.simulate_mouse_up(point(px(200.), px(590.)), button, none);
+        assert_eq!(sent(&mut commands), [move_to(0.25, 1.0), left(false)]);
+        cx.simulate_mouse_down(point(px(200.), px(590.)), button, none);
+        assert_eq!(sent(&mut commands), []);
+
+        let press = |cx: &mut VisualTestContext, keys| cx.simulate_keystrokes(keys);
+        press(cx, "tab");
+        assert_eq!(sent(&mut commands)[0], sym(0xFF09, true));
+        cx.simulate_input("é");
+        let text = InputEvent::TextInput { text: "é".into() };
+        assert_eq!(sent(&mut commands), [text]);
+
+        press(cx, "ctrl-alt-shift-g");
+        assert!(sent(&mut commands).contains(&InputEvent::ReleaseAllKeys));
+        view.update_in(cx, |view, window, _| {
+            assert!(!view.input_active);
+            assert!(view.hud_focus.is_focused(window));
+        });
+        press(cx, "x");
+        assert_eq!(sent(&mut commands), []);
+    }
+
+    #[test]
+    fn scrolling_uses_the_protocol_directions() {
+        let lines = |x, y| ScrollDelta::Lines(gpui::point(x, y));
+        assert_eq!(scroll_notches(lines(0.0, 3.0), false), (0.0, 1.0));
+        assert_eq!(scroll_notches(lines(-3.0, 0.0), false).0, 1.0);
+        #[cfg(windows)]
+        assert_eq!(scroll_notches(lines(3.0, 0.0), true), (0.0, 1.0));
+    }
+}

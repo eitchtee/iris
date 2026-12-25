@@ -1,0 +1,292 @@
+//! Sharing this device: status, pairing requests, trusted clients and what the OS still blocks.
+
+use std::rc::Rc;
+
+use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, Task, Window};
+use iris_proto::auth::DeviceId;
+use tokio::sync::mpsc;
+
+use crate::integration::HostBackendBridge;
+use crate::state::{AppConfig, HostPanelState, HostStatus, PeerInfo, Store};
+use crate::text_input::TextInput;
+use crate::ui::{self, button, card, dot, notice, row, theme, title_and_detail, ButtonKind};
+
+pub struct HostView {
+    store: Store,
+    /// `None` when this build cannot host.
+    backend: Option<Rc<dyn HostBackendBridge>>,
+    state: HostPanelState,
+    device_id: DeviceId,
+    device_name: String,
+    port: Entity<TextInput>,
+    _events: Task<()>,
+}
+
+impl HostView {
+    pub fn new(
+        store: Store,
+        backend: Option<Box<dyn HostBackendBridge>>,
+        device_id: DeviceId,
+        device_name: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut state = HostPanelState::default();
+        let config = store.load_config().unwrap_or_else(|error| {
+            state.error = Some(format!("Could not load settings: {error}"));
+            AppConfig::default()
+        });
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let backend: Option<Rc<dyn HostBackendBridge>> = backend.map(Rc::from);
+        if let Some(backend) = &backend {
+            backend.subscribe(sender);
+        }
+        Self {
+            port: cx.new(|cx| TextInput::new("Port", "7890", config.host_port.to_string(), cx)),
+            _events: cx.spawn(async move |this, cx| {
+                while let Some(event) = events.recv().await {
+                    let update = this.update(cx, |this, cx| {
+                        this.state.apply(event);
+                        cx.notify();
+                    });
+                    if update.is_err() {
+                        return;
+                    }
+                }
+            }),
+            store,
+            backend,
+            state,
+            device_id,
+            device_name,
+        }
+    }
+
+    pub fn state(&self) -> &HostPanelState {
+        &self.state
+    }
+
+    fn toggle_sharing(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self.state.status == HostStatus::Stopped {
+            let port = self.port.read(cx).text().trim().parse().ok();
+            let Some(host_port) = port.filter(|port| *port != 0) else {
+                self.state.error = Some("The port must be a number from 1 to 65535".into());
+                cx.notify();
+                return;
+            };
+            self.state.starting();
+            if let Err(error) = self.store.save_config(&AppConfig { host_port }) {
+                self.state.error = Some(format!("Could not save settings: {error}"));
+            }
+            backend.start(host_port);
+        } else {
+            backend.stop();
+        }
+        cx.notify();
+    }
+
+    fn decide(&mut self, public_key: [u8; 32], accepted: bool, cx: &mut Context<Self>) {
+        if self.state.take_pending(&public_key).is_some() {
+            if let Some(backend) = &self.backend {
+                backend.decide_pairing(public_key, accepted);
+            }
+        }
+        cx.notify();
+    }
+
+    fn sharing_card(&self, cx: &mut Context<Self>) -> Div {
+        let stopped = self.state.status == HostStatus::Stopped;
+        let available = self.backend.is_some();
+        let (label, kind) = if stopped {
+            ("Start sharing", ButtonKind::Primary)
+        } else {
+            ("Stop sharing", ButtonKind::Danger)
+        };
+        let status = if available {
+            self.state.status_label()
+        } else {
+            "Sharing is not available in this build".into()
+        };
+        card()
+            .child(
+                row(true)
+                    .py_5()
+                    .child(dot(status_color(&self.state)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(status),
+                    )
+                    .child(
+                        button("toggle-sharing", label, kind, available)
+                            .h(px(44.))
+                            .px_6()
+                            .text_size(px(15.))
+                            .when(available, |button| {
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_sharing(cx);
+                                }))
+                            }),
+                    ),
+            )
+            .child(detail("Device ID", self.device_id.to_string()))
+            .child(detail("Name", self.device_name.clone()))
+            .child(row(false).child(label_cell("Port")).child(if stopped {
+                div().w(px(120.)).child(self.port.clone())
+            } else {
+                // The field would suggest that the port can change while sharing.
+                div().child(self.port.read(cx).text().to_owned())
+            }))
+    }
+
+    fn pairing_requests(&self, cx: &mut Context<Self>) -> Div {
+        let requests = self.state.pending.iter().enumerate();
+        card()
+            .border_color(rgb(theme::WARNING))
+            .children(requests.map(|(index, peer)| {
+                let key = peer.public_key;
+                row(index == 0)
+                    .child(peer_name(peer))
+                    .child(
+                        button(("reject", index), "Reject", ButtonKind::Danger, true)
+                            .aria_description(peer.name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.decide(key, false, cx);
+                            })),
+                    )
+                    .child(
+                        button(("approve", index), "Approve", ButtonKind::Primary, true)
+                            .aria_description(peer.name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.decide(key, true, cx);
+                            })),
+                    )
+            }))
+    }
+
+    fn trusted_clients(&self, cx: &mut Context<Self>) -> Div {
+        if self.state.trusted.is_empty() {
+            return ui::empty("Devices you approve can connect without asking again.");
+        }
+        card().children(self.state.trusted.iter().enumerate().map(|(index, peer)| {
+            let key = peer.public_key;
+            row(index == 0).child(peer_name(peer)).child(
+                button(("revoke", index), "Revoke", ButtonKind::Danger, true)
+                    .aria_description(peer.name.clone())
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        if let Some(backend) = &this.backend {
+                            backend.revoke(key);
+                        }
+                    })),
+            )
+        }))
+    }
+
+    fn readiness(&self) -> Div {
+        let checks = platform_checks(&self.state);
+        card().children(checks.into_iter().enumerate().map(|(index, check)| {
+            let (color, status) = match check.ready {
+                Some(true) => (theme::ONLINE, "Ready"),
+                Some(false) => (theme::WARNING, "Needs attention"),
+                None => (theme::FAINT, "Unknown"),
+            };
+            row(index == 0)
+                .child(dot(color))
+                .child(title_and_detail(check.name, check.purpose))
+                .child(ui::muted(status))
+        }))
+    }
+}
+
+pub fn status_color(state: &HostPanelState) -> u32 {
+    match state.status {
+        HostStatus::Stopped => theme::FAINT,
+        HostStatus::Starting => theme::WARNING,
+        HostStatus::Listening { .. } => theme::ONLINE,
+    }
+}
+
+fn label_cell(label: &'static str) -> Div {
+    div()
+        .w(px(96.))
+        .flex_none()
+        .text_color(rgb(theme::MUTED))
+        .child(label)
+}
+
+fn detail(label: &'static str, value: String) -> Div {
+    row(false).child(label_cell(label)).child(value)
+}
+
+fn peer_name(peer: &PeerInfo) -> Div {
+    title_and_detail(peer.name.clone(), peer.device_id().to_string())
+}
+
+struct Check {
+    name: &'static str,
+    purpose: &'static str,
+    /// `None` when nothing can tell.
+    ready: Option<bool>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_checks(state: &HostPanelState) -> Vec<Check> {
+    let readiness = state.windows_readiness;
+    vec![
+        Check {
+            name: "Iris service",
+            purpose: "Keeps this device reachable before anyone signs in",
+            ready: readiness.map(|r| r.service_running),
+        },
+        Check {
+            name: "Remote unlock",
+            purpose: "Lets viewers send Ctrl+Alt+Del to the lock screen",
+            ready: readiness.map(|r| r.remote_unlock),
+        },
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn platform_checks(_: &HostPanelState) -> Vec<Check> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+    vec![
+        Check {
+            name: "Screen Recording",
+            purpose: "Lets viewers see this screen",
+            // SAFETY: no preconditions.
+            ready: Some(unsafe { CGPreflightScreenCaptureAccess() }),
+        },
+        Check {
+            name: "Accessibility",
+            purpose: "Lets viewers use the keyboard and pointer",
+            ready: Some(iris_input_capture::accessibility_permission_granted()),
+        },
+    ]
+}
+
+impl Render for HostView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sharing = self.sharing_card(cx);
+        let trusted = self.trusted_clients(cx);
+        let pairing = (!self.state.pending.is_empty()).then(|| {
+            ui::section("Waiting for your approval")
+                .child(self.pairing_requests(cx))
+                .child(ui::muted(
+                    "Approve only if the ID matches the one shown on that device.",
+                ))
+        });
+        ui::page("Share this device")
+            .children(self.state.error.clone().map(|e| notice(e, theme::DANGER)))
+            .children(pairing)
+            .child(sharing.flex_none())
+            .child(ui::section("Trusted clients").child(trusted))
+            .child(ui::section("Readiness").child(self.readiness()))
+    }
+}
