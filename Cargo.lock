@@ -723,6 +723,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-input-capture"
+version = "0.1.0"
+dependencies = [
+ "iris-proto",
+ "thiserror",
+ "windows",
+]
+
+[[package]]
 name = "iris-proto"
 version = "0.1.0"
 dependencies = [
