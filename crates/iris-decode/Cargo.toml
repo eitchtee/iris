@@ -31,6 +31,9 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
 ] }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = "0.61", features = ["Win32_System_Threading"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = "0.3"
 objc2-core-media = "0.3"

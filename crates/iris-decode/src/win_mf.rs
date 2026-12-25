@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result as WinResult};
 use windows::Win32::Foundation::{E_UNEXPECTED, HMODULE};
@@ -22,7 +23,11 @@ use windows::Win32::System::Com::{
 
 use yuv::{yuv_nv12_to_bgra, YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix};
 
+use crate::h264::{nal_units, NalUnitType};
 use crate::video::{DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
+
+/// How long to wait for a picture that is still being decoded. Only damaged frames take this long.
+const PICTURE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Names the step that failed.
 trait Context<T> {
@@ -184,11 +189,23 @@ impl MfDecoder {
                 .ProcessInput(0, &sample, 0)
                 .context("ProcessInput")?;
         }
-        let mut newest = None;
-        while let Some(sample) = self.next_output()? {
-            newest = Some(sample);
+        // The decoder works on threads of its own, and also asks for more input while they are busy
+        // with this one. Draining it would wait for them, but drops the reference frames.
+        let has_picture = nal_units(annex_b)
+            .any(|nal| matches!(nal.unit_type, NalUnitType::Slice | NalUnitType::Idr));
+        let deadline = Instant::now() + PICTURE_TIMEOUT;
+        let (mut newest, mut done) = (None, !has_picture);
+        loop {
+            while let Some(sample) = self.next_output()? {
+                let time = unsafe { sample.GetSampleTime() }.context("reading the frame time")?;
+                done |= time >= self.next_id;
+                newest = Some(sample);
+            }
+            if done || Instant::now() >= deadline {
+                return Ok(newest);
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        Ok(newest)
     }
 
     /// One decoded picture, or `None` when the decoder needs more input.
@@ -353,7 +370,7 @@ impl VideoDecoder for MfDecoder {
         if self.awaiting_keyframe && !is_keyframe {
             return Err(DecodeError::AwaitingKeyframe);
         }
-        if crate::h264::nal_units(annex_b).next().is_none() {
+        if nal_units(annex_b).next().is_none() {
             return Err(self.fail(DecodeError::InvalidData("no NAL units")));
         }
         self.awaiting_keyframe = false;
@@ -524,6 +541,10 @@ pub fn nv12_to_bgra(
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessAffinityMask, SetProcessAffinityMask,
+    };
+
     use super::*;
 
     #[test]
@@ -588,5 +609,65 @@ mod tests {
         // The whole clip as one unit: only its newest picture comes back.
         let frame = decoder.decode(unit, 7, 1, true).expect("decodes");
         assert!(frame.is_some_and(|f| (f.width, f.height) == (320, 180)));
+    }
+
+    /// Runs the whole process on one core, where the decoder's threads finish late.
+    struct OneCore(usize);
+
+    impl OneCore {
+        fn pin() -> Self {
+            let (mut before, mut system) = (0, 0);
+            unsafe {
+                GetProcessAffinityMask(GetCurrentProcess(), &mut before, &mut system)
+                    .expect("reads the affinity");
+                SetProcessAffinityMask(GetCurrentProcess(), before.isolate_lowest_one())
+                    .expect("pins to a core");
+            }
+            Self(before)
+        }
+    }
+
+    impl Drop for OneCore {
+        fn drop(&mut self) {
+            let _ = unsafe { SetProcessAffinityMask(GetCurrentProcess(), self.0) };
+        }
+    }
+
+    #[test]
+    fn software_fallback_has_no_delay_after_flushes_and_errors() {
+        let clip = include_bytes!("../tests/fixtures/320x180.h264");
+        let mut starts: Vec<_> = (0..clip.len())
+            .filter(|&i| clip[i..].starts_with(&[0, 0, 0, 1, 9]))
+            .collect();
+        starts.push(clip.len());
+        let units: Vec<_> = starts.windows(2).map(|w| &clip[w[0]..w[1]]).collect();
+        let play = |decoder: &mut MfDecoder, step: &str| {
+            for (i, unit) in units.iter().enumerate() {
+                let frame = decoder.decode(unit, i as u64, 0, i == 0).expect("decodes");
+                assert_eq!(
+                    frame.map(|f| f.timestamp_us),
+                    Some(i as u64),
+                    "{step}, frame {i}"
+                );
+            }
+        };
+        let awaits_keyframe = |decoder: &mut MfDecoder| {
+            let result = decoder.decode(units[1], 0, 0, false);
+            assert!(matches!(result, Err(DecodeError::AwaitingKeyframe)));
+        };
+
+        let _one_core = OneCore::pin();
+        let mut decoder = MfDecoder::open(false).expect("Windows ships this decoder");
+        awaits_keyframe(&mut decoder);
+        play(&mut decoder, "at the start");
+        decoder.flush().expect("flushes");
+        awaits_keyframe(&mut decoder);
+        play(&mut decoder, "after a flush");
+        assert!(decoder.decode(b"not H.264", 0, 0, false).is_err());
+        awaits_keyframe(&mut decoder);
+        play(&mut decoder, "after an error");
+        // A keyframe whose slice is garbage.
+        let _ = decoder.decode(&[0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5], 0, 0, true);
+        play(&mut decoder, "after a damaged keyframe");
     }
 }
