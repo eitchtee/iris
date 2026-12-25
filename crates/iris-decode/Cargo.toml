@@ -18,9 +18,11 @@ opus = { version = "0.4", optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 
-[target.'cfg(target_os = "windows")'.dependencies]
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 # SIMD colour conversion in pure Rust, on a pool of threads that it keeps.
 yuv = { version = "0.8", features = ["rayon"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

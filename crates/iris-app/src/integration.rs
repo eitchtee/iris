@@ -9,6 +9,7 @@ use iris_proto::frame::BinaryFrame;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::state::{HostEvent, HostOs};
+use crate::video_surface::VideoFrameSurface;
 use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest};
 
 pub struct DecodedFrame {
@@ -18,6 +19,13 @@ pub struct DecodedFrame {
     pub display_gen: u32,
     /// `width * height * 4` bytes, without row padding.
     pub bgra: Vec<u8>,
+}
+
+/// A picture that is ready to paint.
+pub struct VideoPicture {
+    /// As in [`DecodedFrame`].
+    pub display_gen: u32,
+    pub surface: VideoFrameSurface,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +40,19 @@ pub enum VideoError {
 pub trait FrameReceiver {
     /// Takes every [`BinaryFrame::Video`] in order. Returns the newest picture that is ready.
     fn receive(&mut self, frame: BinaryFrame) -> Result<Option<DecodedFrame>, VideoError>;
+
+    /// As [`receive`](Self::receive), for painting. Leaves the picture on the GPU if it can.
+    fn receive_surface(&mut self, frame: BinaryFrame) -> Result<Option<VideoPicture>, VideoError> {
+        let Some(picture) = self.receive(frame)? else {
+            return Ok(None);
+        };
+        let surface = VideoFrameSurface::from_bgra(picture.width, picture.height, picture.bgra)
+            .map_err(VideoError::Failed)?;
+        Ok(Some(VideoPicture {
+            display_gen: picture.display_gen,
+            surface,
+        }))
+    }
 }
 
 /// Runs on the decoding thread, so the decoder itself need not be `Send`.

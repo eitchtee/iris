@@ -13,8 +13,13 @@ pub fn factory() -> DecoderFactory {
 
 struct PlatformDecoder(Box<dyn VideoDecoder>);
 
-impl FrameReceiver for PlatformDecoder {
-    fn receive(&mut self, frame: BinaryFrame) -> Result<Option<DecodedFrame>, VideoError> {
+impl PlatformDecoder {
+    /// Decodes `frame` and turns the picture, if one is ready, into what `convert` makes of it.
+    fn decode<T>(
+        &mut self,
+        frame: BinaryFrame,
+        convert: impl FnOnce(iris_decode::DecodedFrame) -> Result<T, DecodeError>,
+    ) -> Result<Option<T>, VideoError> {
         let BinaryFrame::Video {
             keyframe,
             timestamp_us,
@@ -27,17 +32,7 @@ impl FrameReceiver for PlatformDecoder {
         let decoded = self
             .0
             .decode(&data, timestamp_us, display_gen, keyframe)
-            .and_then(|picture| {
-                let Some(picture) = picture else {
-                    return Ok(None);
-                };
-                Ok(Some(DecodedFrame {
-                    width: picture.width,
-                    height: picture.height,
-                    display_gen: picture.display_gen,
-                    bgra: picture.buffer.into_packed_bgra(picture.width)?,
-                }))
-            });
+            .and_then(|picture| picture.map(convert).transpose());
         decoded.map_err(|error| match error {
             DecodeError::AwaitingKeyframe => VideoError::NeedsKeyframe,
             // Another keyframe would fail the same way.
@@ -45,6 +40,35 @@ impl FrameReceiver for PlatformDecoder {
                 VideoError::Failed(format!("Video cannot be shown: {error}"))
             }
             _ => VideoError::NeedsKeyframe,
+        })
+    }
+}
+
+impl FrameReceiver for PlatformDecoder {
+    fn receive(&mut self, frame: BinaryFrame) -> Result<Option<DecodedFrame>, VideoError> {
+        self.decode(frame, |picture| {
+            Ok(DecodedFrame {
+                width: picture.width,
+                height: picture.height,
+                display_gen: picture.display_gen,
+                bgra: picture.buffer.into_packed_bgra(picture.width)?,
+            })
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn receive_surface(
+        &mut self,
+        frame: BinaryFrame,
+    ) -> Result<Option<crate::integration::VideoPicture>, VideoError> {
+        self.decode(frame, |picture| {
+            let iris_decode::FrameBuffer::CvPixelBuffer(buffer) = picture.buffer else {
+                return Err(DecodeError::InvalidData("a picture that is not on the GPU"));
+            };
+            Ok(crate::integration::VideoPicture {
+                display_gen: picture.display_gen,
+                surface: crate::video_surface::VideoFrameSurface::Metal(buffer),
+            })
         })
     }
 }
@@ -81,6 +105,18 @@ mod tests {
         // The last row is blue on the left and red on the right.
         let row = &picture.bgra[179 * 320 * 4..];
         assert!(row[0] > 240 && row[319 * 4 + 2] > 240);
+
+        let picture = decoder.receive_surface(video(1, false)).ok().flatten();
+        let picture = picture.unwrap();
+        assert_eq!(
+            (picture.surface.size(), picture.display_gen),
+            ((320, 180), 4)
+        );
+        #[cfg(target_os = "macos")]
+        assert!(matches!(
+            picture.surface,
+            crate::video_surface::VideoFrameSurface::Metal(_)
+        ));
 
         let broken = |keyframe| BinaryFrame::Video {
             keyframe,

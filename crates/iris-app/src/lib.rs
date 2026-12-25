@@ -15,6 +15,7 @@ mod keys;
 pub mod state;
 mod text_input;
 mod ui;
+pub mod video_surface;
 pub mod views;
 
 pub use app::run;

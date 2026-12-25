@@ -13,6 +13,8 @@ use crate::encoder_trait::{Frame, FrameFormat};
 #[cfg(target_os = "macos")]
 pub use mac::VideoToolboxEncoder;
 #[cfg(target_os = "windows")]
+pub(crate) use win::prioritize;
+#[cfg(target_os = "windows")]
 pub use win::MediaFoundationEncoder;
 
 /// Whether this machine has a hardware H.264 encoder.
@@ -146,17 +148,23 @@ mod win {
     use std::time::{Duration, Instant};
 
     use windows::core::{IUnknown_Vtbl, Interface, GUID, PWSTR};
+    use windows::Wdk::Graphics::Direct3D::{
+        D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
+    };
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         D3D11_SDK_VERSION,
     };
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+    };
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{
         CoDecrementMTAUsage, CoIncrementMTAUsage, CoTaskMemFree, CO_MTA_USAGE_COOKIE,
     };
+    use windows::Win32::System::Threading::GetCurrentProcess;
     use windows::Win32::System::Variant::VARIANT;
 
     use super::{frame_to_nv12, leading_nal_types, NAL_IDR, NAL_SPS};
@@ -390,6 +398,20 @@ mod win {
         adapter.ok_or("its GPU is not there".into())
     }
 
+    /// Has the GPU do the work of `device` before that of games. This also puts the whole process
+    /// in the realtime class, without which the priority of a device makes no difference.
+    pub(crate) fn prioritize(device: &ID3D11Device) -> windows::core::Result<()> {
+        unsafe {
+            // The highest there is.
+            device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7)?;
+            D3DKMTSetProcessSchedulingPriorityClass(
+                GetCurrentProcess(),
+                D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
+            )
+            .ok()
+        }
+    }
+
     /// Gives a hardware encoder a device on its GPU. AMD's doesn't start without one.
     unsafe fn attach_gpu(activate: &IMFActivate, transform: &IMFTransform) -> Result<(), String> {
         let (adapter, _) = gpu(activate)?;
@@ -407,6 +429,9 @@ mod win {
         )
         .context("D3D11CreateDevice")?;
         let device = device.ok_or("no D3D11 device")?;
+        if let Err(e) = prioritize(&device) {
+            log::debug!("encoding gets no GPU priority: {e}");
+        }
         // The encoder calls it from its own threads.
         let threads: ID3D11Multithread = device.cast().context("ID3D11Multithread")?;
         let _ = threads.SetMultithreadProtected(true);

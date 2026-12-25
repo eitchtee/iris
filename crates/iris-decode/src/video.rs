@@ -16,7 +16,7 @@ pub struct DecodedFrame {
 pub enum FrameBuffer {
     /// Opaque BGRA8 pixels, `stride` bytes per row.
     BgraCpu { data: Bytes, stride: u32 },
-    /// An IOSurface-backed BGRA8 picture still on the GPU.
+    /// An IOSurface-backed picture still on the GPU: NV12, BT.601 full range.
     #[cfg(target_os = "macos")]
     CvPixelBuffer(crate::RetainedCvPixelBuffer),
 }
@@ -27,7 +27,7 @@ impl FrameBuffer {
         let (data, stride) = match self {
             Self::BgraCpu { data, stride } => (data, stride as usize),
             #[cfg(target_os = "macos")]
-            Self::CvPixelBuffer(buffer) => buffer.copy_bgra()?,
+            Self::CvPixelBuffer(buffer) => return buffer.to_packed_bgra(),
         };
         let row = width as usize * 4;
         if stride == row {
