@@ -356,7 +356,7 @@ mod tests {
         trust.add_trusted(&key, "laptop").unwrap();
         let settings = HostSettings {
             data_dir: dir.path().into(),
-            files_root: dir.path().into(),
+            files: FileAccess::Jailed(dir.path().into()),
             ip: Ipv4Addr::LOCALHOST.into(),
         };
         let bridge = HostBridge::new(&Handle::current(), settings);

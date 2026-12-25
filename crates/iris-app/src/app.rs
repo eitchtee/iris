@@ -9,14 +9,16 @@ use gpui::{
 };
 use tokio::runtime::Handle;
 
-use crate::icons::IrisAssets;
+use crate::icons::{self, IrisAssets};
 use crate::integration::Integrations;
 use crate::state::Store;
 use crate::text_input;
-use crate::ui::{dot, muted, navigate_focus, theme, window_frame};
+use crate::toolbar_prefs::ToolbarPrefsStore;
+use crate::ui::{dot, icon, muted, navigate_focus, theme, window_frame};
 use crate::views::devices::{ConnectRequested, DevicesView, SessionTarget};
 use crate::views::host::{status_color, HostView};
 use crate::views::session::{session_title, SessionEnv, SessionEvent, SessionView};
+use crate::views::settings::SettingsView;
 
 /// Opens the main window and runs until every window is closed.
 ///
@@ -74,6 +76,7 @@ impl Root {
                     device_name: gethostname::gethostname().to_string_lossy().into_owned(),
                     decoder: integrations.decoder.clone(),
                     files: None,
+                    toolbar: cx.new(|_| ToolbarPrefsStore::load(store.dir())),
                 };
                 Self::Ready(cx.new(|cx| IrisApp::new(store, env, integrations, window, cx)))
             }
@@ -95,6 +98,7 @@ impl Render for Root {
 enum Tab {
     Devices,
     Host,
+    Settings,
 }
 
 /// The root of a session's window.
@@ -123,6 +127,7 @@ struct IrisApp {
     tab: Tab,
     devices: Entity<DevicesView>,
     host: Entity<HostView>,
+    settings: Entity<SettingsView>,
     sessions: Vec<OpenSession>,
     focus: FocusHandle,
     _subscriptions: [Subscription; 3],
@@ -147,6 +152,7 @@ impl IrisApp {
         let device_name = env.device_name.clone();
         let devices = cx.new(|cx| DevicesView::new(store.clone(), discovery, cx));
         let host = cx.new(|cx| HostView::new(store, host, device_id, device_name, cx));
+        let settings = cx.new(|cx| SettingsView::new(env.toolbar.clone(), cx));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -167,6 +173,7 @@ impl IrisApp {
             tab: Tab::Devices,
             devices,
             host,
+            settings,
             sessions: Vec::new(),
             focus,
         }
@@ -292,8 +299,15 @@ impl IrisApp {
                     )
                     .child(muted(concat!("v", env!("CARGO_PKG_VERSION")))),
             )
-            .child(self.tab("tab-devices", "Devices", Tab::Devices, cx))
-            .child(self.tab("tab-host", "Share this device", Tab::Host, cx))
+            .child(self.tab("tab-devices", icons::MONITOR, "Devices", Tab::Devices, cx))
+            .child(self.tab("tab-host", icons::SHARE, "Share this device", Tab::Host, cx))
+            .child(self.tab(
+                "tab-settings",
+                icons::SETTINGS,
+                "Settings",
+                Tab::Settings,
+                cx,
+            ))
             .children(self.open_sessions(cx))
             .child(div().flex_1())
             .child(self.host_pill(cx))
@@ -302,17 +316,21 @@ impl IrisApp {
     fn tab(
         &self,
         id: &'static str,
+        path: &'static str,
         label: &'static str,
         tab: Tab,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let selected = self.tab == tab;
+        let color = if selected { theme::TEXT } else { theme::MUTED };
         rail_item(id, label)
+            .debug_selector(|| id.into())
             .role(Role::Tab)
             .aria_selected(selected)
             .when(selected, |item| {
                 item.bg(rgb(theme::RAISED)).text_color(rgb(theme::TEXT))
             })
+            .child(icon(path, 16., color))
             .child(label)
             .on_click(cx.listener(move |this, _, window, cx| this.show(tab, window, cx)))
     }
@@ -402,6 +420,7 @@ impl Render for IrisApp {
         let content = match self.tab {
             Tab::Devices => self.devices.clone().into_any_element(),
             Tab::Host => self.host.clone().into_any_element(),
+            Tab::Settings => self.settings.clone().into_any_element(),
         };
         div()
             .id("app")
@@ -419,6 +438,7 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
+    use crate::toolbar_prefs::ToolbarEdge;
 
     #[gpui::test]
     fn every_host_gets_a_window_of_its_own(cx: &mut TestAppContext) {
@@ -468,6 +488,16 @@ mod tests {
         let entry = rail.debug_bounds("open-session-1").unwrap();
         rail.simulate_click(entry.center(), Modifiers::none());
         assert_eq!(cx.update(|cx| cx.active_window()), Some(attic));
+
+        // The sessions use the same preferences as the settings page.
+        for control in ["tab-settings", "edge-Left"] {
+            rail.run_until_parked();
+            let bounds = rail.debug_bounds(control).unwrap();
+            rail.simulate_click(bounds.center(), Modifiers::none());
+        }
+        let toolbar = app.read_with(cx, |app, _| app.env.toolbar.clone());
+        let edge = toolbar.read_with(cx, |toolbar, _| toolbar.prefs().edge);
+        assert_eq!(edge, ToolbarEdge::Left);
 
         // Closed by the user, then opened again.
         desk.update(cx, |_, window, _| window.remove_window())
