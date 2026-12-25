@@ -20,8 +20,8 @@ use iris_proto::{
     auth::{content_sha256, verify_challenge, DeviceId},
     frame::BinaryFrame,
     protocol::{
-        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DisplayInfo,
-        FollowMode, InputEvent, InputMode, ServerHello, VideoCodec, PROTOCOL_VERSION,
+        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DesktopState,
+        DisplayInfo, FollowMode, InputEvent, InputMode, ServerHello, VideoCodec, PROTOCOL_VERSION,
     },
 };
 use iris_voxl::{
@@ -47,7 +47,7 @@ const PERSON_TIMEOUT: Duration = Duration::from_secs(120);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// Clients answer pings, so one that is silent for this long is gone.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
-/// How often displays and the pairing are checked.
+/// How often displays, the desktop and the pairing are checked.
 const TICK: Duration = Duration::from_millis(500);
 /// How often the cursor and the active window are looked up while following them.
 const FOLLOW_TICK: Duration = Duration::from_millis(50);
@@ -327,6 +327,8 @@ struct Session {
     video: mpsc::Sender<BinaryFrame>,
     /// `display_gen` of the current picture. Frames from before it moved on are dropped.
     generation: Arc<AtomicU32>,
+    /// As last sent.
+    desktop_state: DesktopState,
     displays: Vec<DisplayInfo>,
     active: Option<DisplayInfo>,
     stream: Option<Stream>,
@@ -369,6 +371,7 @@ impl Session {
             out,
             video,
             generation,
+            desktop_state: DesktopState::Unknown,
             displays: Vec::new(),
             active: None,
             stream: None,
@@ -391,6 +394,7 @@ impl Session {
             status: AuthStatus::Accepted,
             session_token: Some(self.token.clone()),
         })?;
+        self.send_desktop_state(self.host.backend.desktop_state())?;
 
         self.displays = self.host.backend.displays().unwrap_or_else(|e| {
             log::warn!("cannot list the displays: {e}");
@@ -398,6 +402,11 @@ impl Session {
         });
         self.send_displays()?;
         self.restart_stream()
+    }
+
+    fn send_desktop_state(&mut self, state: DesktopState) -> Result<(), Ended> {
+        self.desktop_state = state;
+        self.send(&ControlMessage::DesktopStateChanged { state })
     }
 
     fn send_displays(&self) -> Result<(), Ended> {
@@ -409,6 +418,11 @@ impl Session {
     fn tick(&mut self) -> Result<(), Ended> {
         if !self.host.trust.is_trusted(&self.client.public_key) {
             return Err("unpaired".into());
+        }
+
+        let state = self.host.backend.desktop_state();
+        if state != self.desktop_state {
+            self.send_desktop_state(state)?;
         }
 
         // Displays often can't be listed for a moment while they are being rearranged.

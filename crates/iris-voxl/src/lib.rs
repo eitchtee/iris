@@ -55,6 +55,8 @@ pub mod video;
 pub mod wait;
 #[cfg(windows)]
 pub mod win;
+#[cfg(windows)]
+pub mod win_desktop;
 #[cfg(target_os = "linux")]
 pub mod xdnd;
 

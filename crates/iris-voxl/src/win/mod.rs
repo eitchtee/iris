@@ -175,15 +175,7 @@ pub fn cast<T: Interface, U: Interface>(v: &T) -> Result<U, String> {
 /// prompt, when voxl runs as SYSTEM), so capture and input follow it. Does nothing
 /// for a normal user, who can't open those desktops anyway.
 pub fn follow_input_desktop() {
-    use windows::Win32::System::StationsAndDesktops::{
-        CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
-        DESKTOP_CONTROL_FLAGS,
-    };
-    // GENERIC_ALL
-    let access = DESKTOP_ACCESS_FLAGS(0x1000_0000);
-    if let Ok(d) = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) } {
-        if unsafe { SetThreadDesktop(d) }.is_err() {
-            let _ = unsafe { CloseDesktop(d) };
-        }
+    if let Err(e) = crate::win_desktop::follow_input_desktop() {
+        log::debug!("not following the input desktop: {e}");
     }
 }

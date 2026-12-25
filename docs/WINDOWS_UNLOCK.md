@@ -1,0 +1,87 @@
+# Remote unlock on Windows
+
+Windows shows the lock screen, the sign-in screen and UAC prompts on a separate *secure desktop*.
+Programs of a normal user can neither see it nor type on it, and Ctrl+Alt+Del can't be sent as
+ordinary keys. So while Iris shares the screen from the app, clients get no picture of these
+screens. `IrisHostService` runs the host as `LocalSystem` instead, which may do all of it.
+
+## Install
+
+From an administrator PowerShell in the repository, after pairing your clients with the Iris app
+and turning off sharing in the app:
+
+```powershell
+cargo build --release -p iris-host
+scripts\windows\install-service.ps1 -ImportPairingsFrom "$env:APPDATA\Iris"
+```
+
+If you had to enter another account's password to become administrator, `$env:APPDATA` is that
+account's folder; write out the path of your own.
+
+The service has no window to ask in, so it **refuses new pairings**. `-ImportPairingsFrom` copies
+the app's identity, certificate and paired clients to the service. To add or revoke clients later,
+do it in the app and run the script again. Revoking in the app alone does not affect the service.
+
+The app and the service can't listen on the same port at once. Keep sharing off in the app while
+the service runs, or give the service another port with `-Port`.
+
+To remove it:
+
+```powershell
+scripts\windows\uninstall-service.ps1
+```
+
+This keeps `%ProgramData%\Iris` and the `SoftwareSASGeneration` policy, and says how to remove them.
+
+## How it works
+
+```text
+session 0                          console session (monitor and keyboard)
+iris-host --service  ──starts──▶   iris-host --worker     both as LocalSystem
+        ▲                                  │
+        └────── Ctrl+Alt+Del event ────────┘
+```
+
+- **Service.** Services run in session 0, which has no screen. Once a second the service looks up
+  the console session with `WTSGetActiveConsoleSessionId`. It copies its own token, moves the copy
+  to that session with `SetTokenInformation(TokenSessionId)`, and starts a worker there. It starts
+  another when the console session changes or the worker ends.
+- **Worker.** The normal Iris host. The service holds the other end of its standard input; when
+  that closes, the worker ends its sessions, releases held keys and stops.
+- **Following the desktop.** The threads that capture and inject input compare their desktop with
+  the one from `OpenInputDesktop`, and move with `SetThreadDesktop` when it is another one. Capture
+  then starts over with Desktop Duplication, or GDI until that works.
+- **Desktop state.** Twice a second, sessions check the input desktop's name and whether the
+  session is locked, and send clients `desktop_state_changed`. A host that isn't `LocalSystem`
+  reports `unknown` while the secure desktop is up.
+- **Ctrl+Alt+Del.** Windows takes it from services through `SendSAS` in `sas.dll`, if the
+  `SoftwareSASGeneration` policy allows it (1 or 3). The worker signals the event
+  `Global\IrisHostSendSas` and the service makes the call.
+
+Only the console session is shared, not Remote Desktop sessions.
+
+## Security
+
+- **A paired client has full control of the computer**, including while nobody is signed in. It
+  still needs a Windows password to unlock, but it can approve UAC prompts of a signed-in
+  administrator. Import only clients you trust that far.
+- The program is copied to `%ProgramFiles%\Iris`, and the service must not run from a folder that
+  normal users can write to: whoever replaces the file becomes `LocalSystem`.
+- `%ProgramData%\Iris` holds the private key and the pairings. The script gives access only to
+  `LocalSystem` and administrators, and refuses a folder it did not make. The service does not
+  start without the folder. Files that clients upload are in `files` there, so opening them needs
+  administrator rights too.
+- Never install the service with `--auto-approve-pairing`.
+- The script sets `SoftwareSASGeneration` to 3, which lets every service and accessibility program
+  send Ctrl+Alt+Del, not only Iris. A group policy from your organization can override it.
+- The firewall rule covers this program and port, on private and domain networks only.
+
+## Problems
+
+`%ProgramData%\Iris\host.log` has the messages of the service and the worker.
+
+| Message | Meaning |
+| --- | --- |
+| `cannot listen on …` | Another program has the port, usually the Iris app. |
+| `refused to pair with …` | The client isn't among the imported ones. |
+| `the SoftwareSASGeneration policy does not let services send it` | A group policy turned it off. |

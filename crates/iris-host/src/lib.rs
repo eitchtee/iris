@@ -4,6 +4,7 @@
 //! What the server does to the machine itself goes through [`HostBackend`].
 
 pub mod backend;
+pub mod cli;
 pub mod discovery;
 mod error;
 mod files;
@@ -12,6 +13,8 @@ mod session;
 mod storage;
 pub mod tls;
 pub mod trust;
+#[cfg(windows)]
+pub mod win_service;
 
 pub use backend::{
     CapturedFrame, CapturedPlane, FrameSource, HostBackend, LiveHostBackend, StubBackend,

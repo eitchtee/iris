@@ -34,6 +34,15 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-mu
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+	"Win32_Foundation",
+	"Win32_Security",
+	"Win32_System_RemoteDesktop",
+	"Win32_System_Threading",
+] }
+windows-service = "0.8"
+
 [dev-dependencies]
 futures-util = "0.3"
 iris-decode = { path = "../iris-decode" }

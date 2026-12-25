@@ -194,6 +194,10 @@ pub(crate) fn send(inputs: &[INPUT]) {
     if inputs.is_empty() {
         return;
     }
+    // Input only goes to the desktop this thread is on.
+    if crate::win_desktop::is_running_as_system() {
+        super::follow_input_desktop();
+    }
     let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if (n as usize) < inputs.len() {
         // Blocked by UIPI (an elevated window has focus) or on another desktop.

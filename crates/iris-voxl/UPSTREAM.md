@@ -28,6 +28,7 @@ Added:
 - `src/live_capture.rs`: captures any one display and switches between them.
 - `src/follow.rs`: which display has the cursor and the active window, and when to follow them.
 - `src/live_input.rs`: injects input for both modes, on any display, and releases what is held.
+- `src/win_desktop.rs`: which Windows desktop has the input, following it, and Ctrl+Alt+Del.
 - `src/clipboard.rs`, `tests/clipboard.rs`: the clipboard without voxl's `Hub`.
 
 Changed:
@@ -46,6 +47,8 @@ Changed:
 - `src/mac/capture.rs`, `src/mac/ffi.rs`: `dict_i64` is visible to the crate; more bindings.
 - `src/win/input.rs`, `src/mac/input.rs`: the key tables and helpers are visible to the crate.
   `key_event` was split out of `Injector`, and `read_layout` out of `layout_map`.
+- `src/win/mod.rs`: `follow_input_desktop` calls the one in `src/win_desktop.rs`, which closes what
+  it opens. `src/win/input.rs`: `send` follows the input desktop when it runs as `LocalSystem`.
 - `src/mac/mod.rs`: `native_scale` and `prompt_accessibility` are visible to the crate.
 - `src/tls.rs`: allows a rustls deprecation newer than upstream's lock file.
 

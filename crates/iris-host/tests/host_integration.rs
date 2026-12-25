@@ -17,8 +17,8 @@ use iris_proto::{
     frame::BinaryFrame,
     hid::HidUsage,
     protocol::{
-        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DisplayInfo,
-        FollowMode, InputEvent, InputMode, MouseButton, VideoCodec, PROTOCOL_VERSION,
+        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DesktopState,
+        DisplayInfo, FollowMode, InputEvent, InputMode, MouseButton, VideoCodec, PROTOCOL_VERSION,
     },
 };
 use iris_voxl::{
@@ -52,6 +52,7 @@ use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 struct TestBackend {
     done: Mutex<Vec<String>>,
     unplugged: Mutex<bool>,
+    locked: Mutex<bool>,
     focus: Mutex<FocusSample>,
     clipboard: watch::Sender<Option<ClipboardContent>>,
 }
@@ -100,6 +101,14 @@ impl HostBackend for TestBackend {
 
     fn clipboard(&self) -> watch::Receiver<Option<ClipboardContent>> {
         self.clipboard.subscribe()
+    }
+
+    fn desktop_state(&self) -> DesktopState {
+        if *self.locked.lock() {
+            DesktopState::LockScreen
+        } else {
+            DesktopState::UserDesktop
+        }
     }
 
     fn send_sas(&self) {
@@ -299,6 +308,10 @@ impl Client {
         assert_eq!(verdict["status"], "accepted");
         assert!(matches!(
             client.control().await,
+            ControlMessage::DesktopStateChanged { .. }
+        ));
+        assert!(matches!(
+            client.control().await,
             ControlMessage::DisplayList { .. }
         ));
         (client, verdict["session_token"].as_str().unwrap().into())
@@ -421,6 +434,9 @@ async fn unknown_client_pairs_and_stays_paired_across_restarts() {
     let decision = ControlMessage::PairDecision { accepted: true };
     assert_eq!(client.control().await, decision);
     assert_eq!(client.text().await["status"], "accepted");
+    let state = DesktopState::UserDesktop;
+    let desktop = ControlMessage::DesktopStateChanged { state };
+    assert_eq!(client.control().await, desktop);
     let ControlMessage::DisplayList { displays } = client.control().await else {
         panic!("no display list");
     };
@@ -546,6 +562,34 @@ async fn input_and_commands_reach_the_backend() {
             "one: ReleaseAllKeys".into(),
         ]
     );
+}
+
+#[tokio::test]
+async fn clients_hear_of_the_lock_screen_and_can_send_ctrl_alt_del() {
+    let f = start().await;
+    *f.backend.locked.lock() = true;
+    let identity = DeviceIdentity::generate();
+    let key = identity.public_key();
+    f.host.trust().add_trusted(&key, "test").unwrap();
+    let (mut client, _) = Client::authenticate(&f.host, &identity).await;
+    let desktop = |state| ControlMessage::DesktopStateChanged { state };
+    assert_eq!(client.control().await, desktop(DesktopState::LockScreen));
+    for _ in ["display_list", "display_changed"] {
+        client.control().await;
+    }
+
+    client.send(ControlMessage::SendSas).await;
+    client.sync().await;
+    assert_eq!(*f.backend.done.lock(), ["sas"]);
+
+    // Only changes are reported, to everyone.
+    let (mut other, _) = Client::paired(&f).await;
+    other.control().await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    *f.backend.locked.lock() = false;
+    for client in [&mut client, &mut other] {
+        assert_eq!(client.control().await, desktop(DesktopState::UserDesktop));
+    }
 }
 
 /// The live backend's input, on displays that every machine has.

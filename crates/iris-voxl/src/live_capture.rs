@@ -104,6 +104,7 @@ mod platform {
     use crate::displays::{list_displays, PhysicalPixels};
     use crate::win::capture::{open_dup, Dup};
     use crate::win::{cast, follow_input_desktop, from_wide, outputs};
+    use crate::win_desktop::{self, is_running_as_system};
 
     /// GDI doesn't say when the picture changes, so it is compared at this interval.
     const GDI_INTERVAL: Duration = Duration::from_millis(33);
@@ -162,6 +163,13 @@ mod platform {
         }
 
         pub fn next(&mut self) -> Result<Option<Picture>, String> {
+            // Without this, GDI would keep showing the desktop it started on.
+            if is_running_as_system() && win_desktop::follow_input_desktop() == Ok(true) {
+                log::info!("the input desktop changed");
+                self.dup = None;
+                self.last.clear();
+                self.retry_at = Instant::now();
+            }
             if self.dup.is_none() && Instant::now() >= self.retry_at {
                 if let Err(e) = self.duplicate() {
                     log::debug!("still capturing {} with GDI: {e}", self.display.id);

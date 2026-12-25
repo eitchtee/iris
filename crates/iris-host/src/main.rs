@@ -1,50 +1,66 @@
 //! Runs a host without a user interface.
 
-use std::path::PathBuf;
+use iris_host::{
+    cli::{Mode, Options, USAGE},
+    default_data_dir, HostConfig, HostServer,
+};
+use tokio::sync::{mpsc, oneshot};
 
-use iris_host::{default_data_dir, HostConfig, HostServer};
-use tokio::sync::mpsc;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "\
-Usage: iris-host [options]
-  --port <port>            TCP port to listen on (default: 7890)
-  --name <name>            Name shown to clients (default: the computer's)
-  --data-dir <dir>         Where the identity, certificate and pairings are kept
-  --files-root <dir>       Folder shared with clients (default: files in the data directory)
-  --auto-approve-pairing   Pair with every client that asks. Anyone who can reach the
-                           port then controls this computer: use it for testing only.";
+fn main() -> Result<()> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let Some(mut options) = Options::parse(std::env::args().skip(1))?
+    else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    let mut log =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    #[cfg(windows)]
+    if options.mode != Mode::User {
+        // Nobody sees their output.
+        let dir = options
+            .data_dir
+            .take()
+            .or_else(iris_host::win_service::shared_data_dir);
+        let dir = dir.ok_or("no ProgramData directory: use --data-dir")?;
+        let file = iris_host::win_service::open_log(&dir)
+            .map_err(|e| format!("cannot write a log to {}: {e}", dir.display()))?;
+        log.target(env_logger::Target::Pipe(Box::new(file)));
+        options.data_dir = Some(dir);
+    }
+    log.init();
+
+    let mode = options.mode;
+    let result = match mode {
+        #[cfg(windows)]
+        Mode::Service => iris_host::win_service::run(options).map_err(Into::into),
+        #[cfg(not(windows))]
+        Mode::Service | Mode::Worker => Err("--service and --worker need Windows".into()),
+        _ => run(options),
+    };
+    if let (Err(e), Mode::Service | Mode::Worker) = (&result, mode) {
+        log::error!("{e}");
+    }
+    result
+}
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-
+async fn run(options: Options) -> Result<()> {
     let (pairing, mut prompts) = mpsc::channel(8);
-    let mut config = HostConfig::new(PathBuf::new(), pairing);
-    let (mut data_dir, mut files_root, mut auto_approve) = (None, None, false);
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(format!("{arg} needs a value\n{USAGE}"));
-        match arg.as_str() {
-            "--port" => {
-                let port = value()?;
-                let port = port.parse().map_err(|_| format!("bad port {port:?}"))?;
-                config.bind_addr.set_port(port);
-            }
-            "--name" => config.device_name = value()?,
-            "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
-            "--files-root" => files_root = Some(PathBuf::from(value()?)),
-            "--auto-approve-pairing" => auto_approve = true,
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            _ => return Err(format!("unknown option {arg}\n{USAGE}").into()),
-        }
-    }
-    config.data_dir = data_dir
+    let data_dir = options
+        .data_dir
         .or_else(default_data_dir)
         .ok_or("no home directory: use --data-dir")?;
-    config.files_root = files_root.unwrap_or_else(|| config.data_dir.join("files"));
+    let mut config = HostConfig::new(data_dir, pairing);
+    config.bind_addr.set_port(options.port);
+    if let Some(name) = options.name {
+        config.device_name = name;
+    }
+    if let Some(files_root) = options.files_root {
+        config.files_root = files_root;
+    }
 
     let host = HostServer::start(config).await?;
     let status = host.status();
@@ -52,6 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Device ID:   {}", status.device_id);
     println!("Certificate: {}", host.tls_fingerprint());
 
+    let auto_approve = options.auto_approve_pairing;
     tokio::spawn(async move {
         while let Some(prompt) = prompts.recv().await {
             let (name, id) = (&prompt.device_name, &prompt.device_id);
@@ -64,7 +81,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    tokio::signal::ctrl_c().await?;
+    if options.mode == Mode::Worker {
+        service_gone().await;
+    } else {
+        tokio::signal::ctrl_c().await?;
+    }
     host.shutdown().await;
     Ok(())
+}
+
+/// The service holds the other end of standard input for as long as it wants this worker.
+async fn service_gone() {
+    let (gone, wait) = oneshot::channel();
+    // Not tokio's, which would keep the runtime from ending.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        let _ = gone.send(());
+    });
+    let _ = wait.await;
 }

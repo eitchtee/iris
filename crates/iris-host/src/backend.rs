@@ -7,7 +7,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use iris_proto::protocol::{Capabilities, ClipboardContent, DisplayInfo, InputEvent};
+use iris_proto::protocol::{Capabilities, ClipboardContent, DesktopState, DisplayInfo, InputEvent};
 use iris_voxl::{
     clipboard,
     encoder_trait::FrameFormat,
@@ -56,6 +56,11 @@ pub trait HostBackend: Send + Sync {
     /// [`set_clipboard`](Self::set_clipboard). What it holds already counts as seen.
     fn clipboard(&self) -> watch::Receiver<Option<ClipboardContent>> {
         watch::channel(None).1
+    }
+
+    /// Which desktop is showing. Sessions poll this twice a second and tell their clients.
+    fn desktop_state(&self) -> DesktopState {
+        DesktopState::Unknown
     }
 
     fn send_sas(&self) {
@@ -156,6 +161,10 @@ impl HostBackend for LiveHostBackend {
         if *self.hardware.get_or_init(hw_encoder::hardware_available) {
             all = all | Capabilities::HW_ENCODE;
         }
+        #[cfg(windows)]
+        if iris_voxl::win_desktop::is_running_as_system() {
+            all = all | Capabilities::REMOTE_UNLOCK_SAS;
+        }
         all
     }
 
@@ -170,6 +179,18 @@ impl HostBackend for LiveHostBackend {
     fn input(&self, event: InputEvent, display: Option<&DisplayInfo>) {
         if let Some(input) = &self.input {
             input.send(event, display);
+        }
+    }
+
+    #[cfg(windows)]
+    fn desktop_state(&self) -> DesktopState {
+        iris_voxl::win_desktop::query_desktop_state()
+    }
+
+    #[cfg(windows)]
+    fn send_sas(&self) {
+        if let Err(e) = crate::win_service::send_sas() {
+            log::warn!("cannot send Ctrl+Alt+Del: {e}");
         }
     }
 
