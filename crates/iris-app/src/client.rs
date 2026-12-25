@@ -18,19 +18,27 @@ use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvi
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
 use thiserror::Error;
+use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::time::{interval, timeout};
+use tokio::time::{interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::{self, http::uri::Authority, Message};
-use tokio_tungstenite::{connect_async_tls_with_config, Connector};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 
 use crate::clipboard::ClipboardUpdate;
 use crate::state::{StreamStats, DEFAULT_PORT};
 
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A dead link accepts no more data, and the system would retry for minutes before saying so.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const FIRST_RETRY: Duration = Duration::from_millis(500);
+const MAX_RETRY: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// The host answers every ping, so this much silence means the link is gone.
-const SILENCE_LIMIT: Duration = Duration::from_secs(15);
+const SILENCE_LIMIT: Duration = Duration::from_secs(4);
 
 const CAPABILITIES: Capabilities = Capabilities(
     Capabilities::GAME_MODE.0
@@ -82,6 +90,12 @@ pub enum ClientEvent {
     StreamStats(StreamStats),
     ClipboardUpdate(ClipboardUpdate),
     DesktopStateChanged(DesktopState),
+    /// The link was lost. `Connected` follows once a retry succeeds.
+    Reconnecting {
+        /// Counts from 1 for each loss.
+        attempt: u32,
+        reason: String,
+    },
     /// Always the last event.
     Disconnected(String),
 }
@@ -109,6 +123,8 @@ pub enum ClientError {
     TimedOut,
     #[error("The connection to the host was lost")]
     Closed,
+    #[error("The host ended the session")]
+    EndedByHost,
     #[error(
         "This host's certificate changed since you last connected. If you expected that, \
          remove the saved device and connect again"
@@ -128,6 +144,13 @@ pub enum ClientError {
     Frame(#[from] ProtoError),
     #[error("Connection failed: {0}")]
     WebSocket(#[from] tungstenite::Error),
+}
+
+impl ClientError {
+    /// Whether the network is to blame, so that trying again can help.
+    fn is_link_loss(&self) -> bool {
+        matches!(self, Self::TimedOut | Self::Closed | Self::WebSocket(_))
+    }
 }
 
 /// Adds the default port and rejects anything that is not `host` or `host:port`.
@@ -185,7 +208,8 @@ impl IrisClient {
         (Self { commands }, receiver)
     }
 
-    /// Commands sent before `Connected` or after the end are ignored.
+    /// Commands sent before `Connected` or after the end are ignored. While reconnecting, only
+    /// the choice of display, follow mode and input mode is kept.
     pub fn send(&self, command: ClientCommand) {
         let _ = self.commands.send(command);
     }
@@ -195,39 +219,110 @@ impl IrisClient {
     }
 }
 
-async fn run(
-    options: ConnectOptions,
-    events: &mpsc::Sender<ClientEvent>,
-    mut commands: UnboundedReceiver<ClientCommand>,
-) -> Result<(), ClientError> {
-    let (sink, stream) = tokio::select! {
-        connection = handshake(options, events) => connection?,
-        () = cancelled(&mut commands) => return Ok(()),
-    };
-    let started = Instant::now();
-    tokio::select! {
-        result = read_loop(stream, events, started) => result,
-        result = write_loop(sink, commands, started) => result,
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// What the user chose last. The host forgets it with the connection.
+#[derive(Default)]
+struct Choices {
+    display_id: Option<String>,
+    follow_mode: Option<FollowMode>,
+    input_mode: Option<InputMode>,
+}
+
+impl Choices {
+    fn remember(&mut self, command: &ClientCommand) {
+        match command {
+            ClientCommand::SelectDisplay(id) => self.display_id = Some(id.clone()),
+            ClientCommand::SetFollowMode(mode) => self.follow_mode = Some(*mode),
+            ClientCommand::SetInputMode(mode) => self.input_mode = Some(*mode),
+            _ => {}
+        }
+    }
+
+    fn commands(&self) -> impl Iterator<Item = ClientCommand> {
+        let display = self.display_id.clone().map(ClientCommand::SelectDisplay);
+        let follow = self.follow_mode.map(ClientCommand::SetFollowMode);
+        let input = self.input_mode.map(ClientCommand::SetInputMode);
+        display.into_iter().chain(follow).chain(input)
     }
 }
 
-async fn cancelled(commands: &mut UnboundedReceiver<ClientCommand>) {
-    while !matches!(
-        commands.recv().await,
-        None | Some(ClientCommand::Disconnect)
-    ) {}
+async fn run(
+    mut options: ConnectOptions,
+    events: &mpsc::Sender<ClientEvent>,
+    mut commands: UnboundedReceiver<ClientCommand>,
+) -> Result<(), ClientError> {
+    let mut ignored = Choices::default();
+    let mut socket = tokio::select! {
+        connection = handshake(&options, events, false) => {
+            let (socket, cert_sha256) = connection?;
+            // Whatever answers after a loss must be this same host.
+            options.pinned_cert = Some(cert_sha256);
+            socket
+        }
+        () = cancelled(&mut commands, &mut ignored) => return Ok(()),
+    };
+    let mut choices = Choices::default();
+    loop {
+        let started = Instant::now();
+        let (sink, stream) = socket.split();
+        let result = tokio::select! {
+            // First, because it knows whether the host ended the session on purpose.
+            biased;
+            result = read_loop(stream, events, started) => result,
+            result = write_loop(sink, &mut commands, &mut choices, started) => result,
+        };
+        let Err(mut error) = result else {
+            return Ok(());
+        };
+        let mut attempt = 0;
+        socket = loop {
+            if !error.is_link_loss() {
+                return Err(error);
+            }
+            attempt += 1;
+            let reason = error.to_string();
+            let retry = async {
+                let _ = events
+                    .send(ClientEvent::Reconnecting { attempt, reason })
+                    .await;
+                sleep(retry_delay(attempt)).await;
+                handshake(&options, events, true).await
+            };
+            tokio::select! {
+                connection = retry => match connection {
+                    Ok((socket, _)) => break socket,
+                    Err(failure) => error = failure,
+                },
+                () = cancelled(&mut commands, &mut choices) => return Ok(()),
+                () = events.closed() => return Ok(()),
+            }
+        };
+    }
 }
 
+fn retry_delay(attempt: u32) -> Duration {
+    let doublings = attempt.saturating_sub(1).min(4);
+    (FIRST_RETRY * (1 << doublings)).min(MAX_RETRY)
+}
+
+/// Drops commands until the user ends the session: input typed at a frozen picture must not reach
+/// the host later.
+async fn cancelled(commands: &mut UnboundedReceiver<ClientCommand>, choices: &mut Choices) {
+    loop {
+        match commands.recv().await {
+            None | Some(ClientCommand::Disconnect) => return,
+            Some(command) => choices.remember(&command),
+        }
+    }
+}
+
+/// Returns the authenticated connection and the hash of the host's certificate.
 async fn handshake(
-    options: ConnectOptions,
+    options: &ConnectOptions,
     events: &mpsc::Sender<ClientEvent>,
-) -> Result<
-    (
-        impl Sink<Message, Error = tungstenite::Error> + Unpin,
-        impl Stream<Item = Result<Message, tungstenite::Error>> + Unpin,
-    ),
-    ClientError,
-> {
+    reconnecting: bool,
+) -> Result<(Socket, [u8; 32]), ClientError> {
     let verifier = Arc::new(PinnedCert::new(options.pinned_cert));
     let tls = tls_config(verifier.clone()).map_err(|e| tungstenite::Error::Tls(e.into()))?;
     let connect = connect_async_tls_with_config(
@@ -237,43 +332,46 @@ async fn handshake(
         true,
         Some(Connector::Rustls(Arc::new(tls))),
     );
-    let connection = timeout(STEP_TIMEOUT, connect)
+    let connection = timeout(CONNECT_TIMEOUT, connect)
         .await
         .map_err(|_| ClientError::TimedOut)?;
     let seen = *verifier.seen.lock().unwrap_or_else(|e| e.into_inner());
-    let (socket, _) = match (connection, options.pinned_cert, seen) {
+    let (mut socket, _) = match (connection, options.pinned_cert, seen) {
         (Err(_), Some(pinned), Some(seen)) if pinned != seen => {
             return Err(ClientError::CertificateChanged)
         }
         (connection, ..) => connection?,
     };
     let cert_sha256 = seen.ok_or(ClientError::UnexpectedMessage)?;
-    let (mut sink, mut stream) = socket.split();
 
     let hello = ControlMessage::ClientHello(ClientHello {
         protocol_version: PROTOCOL_VERSION,
         public_key: options.identity.public_key(),
-        device_name: options.device_name,
+        device_name: options.device_name.clone(),
         capabilities: CAPABILITIES,
     });
-    sink.send(text(&hello)?).await?;
-    let ControlMessage::ServerHello(host) = next_step(&mut stream).await? else {
+    send(&mut socket, text(&hello)?).await?;
+    let ControlMessage::ServerHello(host) = next_step(&mut socket).await? else {
         return Err(ClientError::UnexpectedMessage);
     };
     if host.protocol_version != PROTOCOL_VERSION {
         return Err(ClientError::ProtocolVersion(host.protocol_version));
     }
-    let ControlMessage::AuthChallenge { nonce } = next_step(&mut stream).await? else {
+    let ControlMessage::AuthChallenge { nonce } = next_step(&mut socket).await? else {
         return Err(ClientError::UnexpectedMessage);
     };
     let signature = options.identity.sign_challenge(&host.public_key, &nonce);
-    sink.send(text(&ControlMessage::AuthResponse { signature })?)
-        .await?;
+    let response = ControlMessage::AuthResponse { signature };
+    send(&mut socket, text(&response)?).await?;
 
     let device_id = DeviceId::from_public_key(&host.public_key);
-    let (mut status, mut session_token) = auth_result(next_step(&mut stream).await?)?;
+    let (mut status, mut session_token) = auth_result(next_step(&mut socket).await?)?;
     if status == AuthStatus::PairingRequired {
-        sink.send(text(&ControlMessage::PairRequest)?).await?;
+        if reconnecting {
+            // The host's user removed this device, and must not be asked again unprompted.
+            return Err(ClientError::Rejected);
+        }
+        send(&mut socket, text(&ControlMessage::PairRequest)?).await?;
         let _ = events
             .send(ClientEvent::AwaitingApproval {
                 host_name: host.device_name.clone(),
@@ -281,14 +379,14 @@ async fn handshake(
             })
             .await;
         // No time limit: a person has to answer, and the user can cancel.
-        match next_control(&mut stream).await? {
+        match next_control(&mut socket).await? {
             ControlMessage::PairDecision { accepted: true } => {}
             ControlMessage::PairDecision { accepted: false } => {
                 return Err(ClientError::PairingDeclined)
             }
             _ => return Err(ClientError::UnexpectedMessage),
         }
-        (status, session_token) = auth_result(next_step(&mut stream).await?)?;
+        (status, session_token) = auth_result(next_step(&mut socket).await?)?;
     }
     if status != AuthStatus::Accepted {
         return Err(ClientError::Rejected);
@@ -302,7 +400,7 @@ async fn handshake(
             session_token,
         }))
         .await;
-    Ok((sink, stream))
+    Ok((socket, cert_sha256))
 }
 
 fn auth_result(message: ControlMessage) -> Result<(AuthStatus, Option<String>), ClientError> {
@@ -340,6 +438,18 @@ where
 
 fn text(message: &ControlMessage) -> Result<Message, ClientError> {
     Ok(Message::text(serde_json::to_string(message)?))
+}
+
+async fn send<S>(sink: &mut S, message: Message) -> Result<(), ClientError>
+where
+    S: Sink<Message, Error = tungstenite::Error> + Unpin,
+{
+    // A large clipboard gets another second per megabyte, so a slow link is not taken for dead.
+    let limit = WRITE_TIMEOUT + Duration::from_micros(message.len() as u64);
+    timeout(limit, sink.send(message))
+        .await
+        .map_err(|_| ClientError::TimedOut)??;
+    Ok(())
 }
 
 async fn read_loop<S>(
@@ -395,7 +505,7 @@ where
                 }
                 _ => continue,
             },
-            Message::Close(_) => return Err(ClientError::Closed),
+            Message::Close(_) => return Err(ClientError::EndedByHost),
             _ => continue,
         };
         if events.send(event).await.is_err() {
@@ -406,12 +516,16 @@ where
 
 async fn write_loop<S>(
     mut sink: S,
-    mut commands: UnboundedReceiver<ClientCommand>,
+    commands: &mut UnboundedReceiver<ClientCommand>,
+    choices: &mut Choices,
     started: Instant,
 ) -> Result<(), ClientError>
 where
     S: Sink<Message, Error = tungstenite::Error> + Unpin,
 {
+    for command in choices.commands() {
+        send(&mut sink, encode(command)?).await?;
+    }
     let mut pings = interval(PING_INTERVAL);
     loop {
         let message = tokio::select! {
@@ -421,18 +535,19 @@ where
                     let _ = timeout(PING_INTERVAL, sink.close()).await;
                     return Ok(());
                 }
-                Some(command) => encode(command)?,
+                Some(command) => {
+                    choices.remember(&command);
+                    encode(command)?
+                }
             },
             _ = pings.tick() => text(&ControlMessage::Ping { client_ts_us: micros(started) })?,
         };
-        if let Err(error) = sink.send(message).await {
-            return match error {
-                // The read loop reports why the host closed.
-                tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
-                    pending().await
-                }
-                error => Err(error.into()),
-            };
+        match send(&mut sink, message).await {
+            // The read loop reports why the host closed.
+            Err(ClientError::WebSocket(
+                tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed,
+            )) => return pending().await,
+            result => result?,
         }
     }
 }
@@ -559,9 +674,9 @@ impl ServerCertVerifier for PinnedCert {
 mod tests {
     use iris_proto::auth::verify_challenge;
     use rustls::pki_types::PrivateKeyDer;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpListener;
     use tokio_rustls::{server::TlsStream, TlsAcceptor};
-    use tokio_tungstenite::{accept_async, WebSocketStream};
+    use tokio_tungstenite::accept_async;
 
     use super::*;
 
@@ -642,6 +757,32 @@ mod tests {
             verify_challenge(&client.public_key, &host_key, &nonce, &signature).unwrap();
             socket
         }
+
+        /// Accepts one client that needs no pairing.
+        async fn admit(&self, events: &mut mpsc::Receiver<ClientEvent>) -> HostSocket {
+            let mut socket = self.authenticate(PROTOCOL_VERSION).await;
+            say(&mut socket, accepted()).await;
+            let event = events.recv().await;
+            assert!(
+                matches!(event, Some(ClientEvent::Connected(_))),
+                "{event:?}"
+            );
+            socket
+        }
+    }
+
+    /// Checks that the next event is this attempt to reconnect, and returns the reason.
+    async fn reconnecting(events: &mut mpsc::Receiver<ClientEvent>, expected: u32) -> String {
+        match events.recv().await {
+            Some(ClientEvent::Reconnecting { attempt, reason }) if attempt == expected => reason,
+            event => panic!("expected attempt {expected}, got {event:?}"),
+        }
+    }
+
+    async fn assert_ended(events: &mut mpsc::Receiver<ClientEvent>, reason: &str) {
+        let end = ClientEvent::Disconnected(reason.into());
+        assert_eq!(events.recv().await, Some(end));
+        assert_eq!(events.recv().await, None);
     }
 
     async fn say(socket: &mut HostSocket, message: ControlMessage) {
@@ -830,6 +971,140 @@ mod tests {
         drop(client);
         let end = ClientEvent::Disconnected("Disconnected".into());
         assert_eq!(events.recv().await, Some(end));
+    }
+
+    #[tokio::test]
+    async fn reconnects_and_restores_the_users_choices() {
+        let mut host = TestHost::start().await;
+        let (client, mut events) = host.connect(None);
+        let mut socket = host.admit(&mut events).await;
+        let display = |id: &str| ControlMessage::SelectDisplay {
+            display_id: id.into(),
+        };
+        let follow = ControlMessage::SetFollowMode {
+            mode: FollowMode::Cursor,
+        };
+        client.send(ClientCommand::SelectDisplay("left".into()));
+        client.send(ClientCommand::SetFollowMode(FollowMode::Cursor));
+        assert_eq!(heard(&mut socket).await, text(&display("left")).unwrap());
+        assert_eq!(heard(&mut socket).await, text(&follow).unwrap());
+
+        // The host disappears, port and all.
+        let address = host.listener.local_addr().unwrap();
+        host.listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lost = Instant::now();
+        drop(socket);
+        reconnecting(&mut events, 1).await;
+        assert!(lost.elapsed() < Duration::from_secs(1));
+        client.send(ClientCommand::SendSas);
+        client.send(ClientCommand::SelectDisplay("right".into()));
+        client.send(ClientCommand::SetInputMode(InputMode::Game));
+        reconnecting(&mut events, 2).await;
+
+        host.listener = TcpListener::bind(address).await.unwrap();
+        let mut socket = loop {
+            tokio::select! {
+                socket = host.authenticate(PROTOCOL_VERSION) => break socket,
+                event = events.recv() => {
+                    assert!(matches!(event, Some(ClientEvent::Reconnecting { .. })), "{event:?}");
+                }
+            }
+        };
+        say(&mut socket, accepted()).await;
+        assert!(matches!(
+            events.recv().await,
+            Some(ClientEvent::Connected(_))
+        ));
+        client.send(ClientCommand::WakeDisplay);
+        let game = ControlMessage::SetInputMode {
+            mode: InputMode::Game,
+        };
+        // Without the key combination pressed during the outage.
+        for expected in [display("right"), follow, game, ControlMessage::WakeDisplay] {
+            assert_eq!(heard(&mut socket).await, text(&expected).unwrap());
+        }
+
+        // Each loss counts from the start.
+        drop(socket);
+        reconnecting(&mut events, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_host_counts_as_lost() {
+        let host = TestHost::start().await;
+        let (_client, mut events) = host.connect(None);
+        let _socket = host.admit(&mut events).await;
+        let reason = timeout(Duration::from_secs(6), reconnecting(&mut events, 1))
+            .await
+            .unwrap();
+        assert_eq!(reason, ClientError::TimedOut.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_link_that_takes_no_data_counts_as_lost() {
+        let stuck = futures_util::sink::unfold((), |(), _: Message| {
+            pending::<Result<(), tungstenite::Error>>()
+        });
+        let (_sender, mut commands) = mpsc::unbounded_channel();
+        let mut choices = Choices::default();
+        let write = write_loop(Box::pin(stuck), &mut commands, &mut choices, Instant::now());
+        let result = timeout(Duration::from_secs(5), write).await.unwrap();
+        assert!(matches!(result, Err(ClientError::TimedOut)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn refusals_end_the_reconnecting() {
+        let mut host = TestHost::start().await;
+        // Pairing is required again once the host's user has removed this device.
+        for status in [AuthStatus::Rejected, AuthStatus::PairingRequired] {
+            let (_client, mut events) = host.connect(None);
+            drop(host.admit(&mut events).await);
+            reconnecting(&mut events, 1).await;
+            let mut socket = host.authenticate(PROTOCOL_VERSION).await;
+            let refusal = ControlMessage::AuthResult {
+                status,
+                session_token: None,
+            };
+            say(&mut socket, refusal).await;
+            assert_ended(&mut events, &ClientError::Rejected.to_string()).await;
+        }
+
+        // Even a host that was not pinned must stay the same.
+        let (_client, mut events) = host.connect(None);
+        drop(host.admit(&mut events).await);
+        reconnecting(&mut events, 1).await;
+        host.acceptor = TestHost::start().await.acceptor;
+        let (tcp, _) = host.listener.accept().await.unwrap();
+        assert!(host.acceptor.accept(tcp).await.is_err());
+        assert_ended(&mut events, &ClientError::CertificateChanged.to_string()).await;
+    }
+
+    #[tokio::test]
+    async fn deliberate_ends_do_not_reconnect() {
+        let host = TestHost::start().await;
+        let (client, mut events) = host.connect(None);
+        let _socket = host.admit(&mut events).await;
+        client.send(ClientCommand::Disconnect);
+        assert_ended(&mut events, "Disconnected").await;
+
+        let (_client, mut events) = host.connect(None);
+        let mut socket = host.admit(&mut events).await;
+        socket.close(None).await.unwrap();
+        assert_ended(&mut events, &ClientError::EndedByHost.to_string()).await;
+
+        let (client, mut events) = host.connect(None);
+        drop(host.admit(&mut events).await);
+        reconnecting(&mut events, 1).await;
+        let asked = Instant::now();
+        client.send(ClientCommand::Disconnect);
+        assert_ended(&mut events, "Disconnected").await;
+        assert!(asked.elapsed() < FIRST_RETRY);
+    }
+
+    #[test]
+    fn retries_slow_down_to_a_limit() {
+        let delays = [1, 2, 3, 4, 5, 6, u32::MAX].map(|n| retry_delay(n).as_millis());
+        assert_eq!(delays, [500, 1000, 2000, 4000, 5000, 5000, 5000]);
     }
 
     #[test]
