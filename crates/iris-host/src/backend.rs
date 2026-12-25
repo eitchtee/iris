@@ -7,17 +7,22 @@ use std::{
 };
 
 use bytes::Bytes;
-use iris_proto::protocol::{Capabilities, ClipboardContent, DesktopState, DisplayInfo, InputEvent};
+use iris_proto::{
+    frame::BinaryFrame,
+    protocol::{Capabilities, ClipboardContent, DesktopState, DisplayInfo, InputEvent},
+};
 use iris_voxl::{
     clipboard,
     encoder_trait::FrameFormat,
     follow::{sample_focus_displays, FocusSample},
     hw_encoder,
+    live_audio::{self, HostSpeakerMuteGuard},
     live_capture::ScreenCapturer,
     live_input::{InputInjector, LiveInput, NativeInputInjector},
     mouse_grab::{sample_mouse_grab, GrabSample},
 };
-use tokio::sync::watch;
+use parking_lot::Mutex;
+use tokio::sync::{mpsc as async_mpsc, watch};
 
 /// What sessions do to the host machine. Sessions share one backend.
 ///
@@ -76,6 +81,16 @@ pub trait HostBackend: Send + Sync {
     fn wake_display(&self) {
         log::warn!("display wake requested, which this host cannot do yet");
     }
+
+    /// Starts capturing what the machine plays, until the receiver is dropped. It gets only
+    /// [`BinaryFrame::Audio`]. `None` if this backend has no sound.
+    fn audio(&self) -> Option<async_mpsc::Receiver<BinaryFrame>> {
+        None
+    }
+
+    /// Silences the machine's own speakers, or puts them back as they were. Always called with
+    /// `false` when the last session ends.
+    fn set_audio_muted(&self, _muted: bool) {}
 }
 
 /// A picture of the display. Both sides must be even.
@@ -115,6 +130,8 @@ pub struct LiveHostBackend {
     clipboard: watch::Receiver<Option<ClipboardContent>>,
     hardware: OnceLock<bool>,
     input: Option<LiveInput>,
+    /// While the speakers are muted.
+    speakers: Mutex<Option<HostSpeakerMuteGuard>>,
 }
 
 impl LiveHostBackend {
@@ -145,6 +162,7 @@ impl LiveHostBackend {
             clipboard,
             hardware: OnceLock::new(),
             input,
+            speakers: Mutex::default(),
         }
     }
 }
@@ -157,7 +175,10 @@ impl Default for LiveHostBackend {
 
 impl HostBackend for LiveHostBackend {
     fn capabilities(&self) -> Capabilities {
-        let mut all = Capabilities::AUTO_FOLLOW | Capabilities::AUTO_GAME_MODE;
+        let mut all = Capabilities::AUTO_FOLLOW
+            | Capabilities::AUTO_GAME_MODE
+            | Capabilities::AUDIO
+            | Capabilities::HOST_AUDIO_MUTE;
         if self.set_clipboard.is_some() {
             all = all | Capabilities::CLIPBOARD;
         }
@@ -207,6 +228,23 @@ impl HostBackend for LiveHostBackend {
     fn wake_display(&self) {
         if let Some(input) = &self.input {
             input.wake_display();
+        }
+    }
+
+    fn audio(&self) -> Option<async_mpsc::Receiver<BinaryFrame>> {
+        live_audio::stream()
+            .inspect_err(|e| log::warn!("no sound: {e}"))
+            .ok()
+    }
+
+    fn set_audio_muted(&self, muted: bool) {
+        let mut speakers = self.speakers.lock();
+        if !muted {
+            *speakers = None;
+        } else if speakers.is_none() {
+            *speakers = HostSpeakerMuteGuard::new()
+                .inspect_err(|e| log::warn!("cannot mute the speakers: {e}"))
+                .ok();
         }
     }
 

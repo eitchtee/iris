@@ -1,0 +1,844 @@
+//! Installs this program as the service that keeps the lock screen reachable, without scripts.
+//! `docs/WINDOWS_UNLOCK.md` and `docs/MACOS_UNLOCK.md` say how that works.
+//!
+//! The `prompt_` functions ask the user for administrator rights and run this program again with
+//! `--install-service` or `--uninstall-service`, which call the other two.
+
+use std::path::{Path, PathBuf};
+
+pub use platform::{
+    install_remote_unlock, prompt_install_remote_unlock, prompt_uninstall_remote_unlock,
+    uninstall_remote_unlock,
+};
+
+/// What a host needs for its clients to recognize it, and to recognize them.
+const PAIRING_FILES: [&str; 3] = ["identity.key", "tls.pem", "trusted_clients.json"];
+
+type Pairings = Vec<(&'static str, Vec<u8>)>;
+
+/// Reads everything before anything is changed.
+fn read_pairings(dir: Option<&Path>) -> Result<Pairings, String> {
+    let Some(dir) = dir else {
+        return Ok(Vec::new());
+    };
+    PAIRING_FILES
+        .into_iter()
+        .map(|name| {
+            let path = dir.join(name);
+            let data = std::fs::read(&path).map_err(|e| {
+                let path = path.display();
+                format!("{path}: {e}. Start sharing in Iris and approve a device first")
+            })?;
+            Ok((name, data))
+        })
+        .collect()
+}
+
+fn current_exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))
+}
+
+#[cfg(windows)]
+pub(crate) use platform::show_error;
+
+#[cfg(windows)]
+mod platform {
+    use std::{
+        ffi::{OsStr, OsString},
+        fs, io,
+        os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            process::CommandExt,
+        },
+        path::{Path, PathBuf},
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use windows::{
+        core::{w, GUID, HSTRING, PCWSTR, PWSTR},
+        Win32::{
+            Foundation::{LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL},
+            Security::{
+                Authorization::{
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+                    SDDL_REVISION_1, SE_FILE_OBJECT,
+                },
+                DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+                SECURITY_ATTRIBUTES,
+            },
+            Storage::FileSystem::CreateDirectoryW,
+            System::{
+                Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED},
+                Console::GetConsoleWindow,
+                Registry::{RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_DWORD},
+                Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
+            },
+            UI::{
+                Shell::{
+                    FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_System,
+                    SHGetKnownFolderPath, ShellExecuteExW, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC,
+                    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                },
+                WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_SETFOREGROUND, SW_SHOWNORMAL},
+            },
+        },
+    };
+    use windows_service::{
+        service::{
+            Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl,
+            ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
+            ServiceState, ServiceType,
+        },
+        service_manager::{ServiceManager, ServiceManagerAccess},
+    };
+
+    use super::{current_exe, read_pairings};
+    use crate::{cli::Options, storage, win_service::SERVICE_NAME};
+
+    /// Also of the rule that `install-service.ps1` makes.
+    const FIREWALL_RULE: &str = "name=Iris Host";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+    /// For Windows to let go of a program that has just ended.
+    const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Owned by administrators. Only they and `LocalSystem` get in, and nothing is inherited.
+    const PRIVATE: PCWSTR = w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+
+    /// Installs `exe_path` as `IrisHostService`, or updates it. Needs administrator rights.
+    ///
+    /// The service refuses clients that are not in `import_pairings_from`, a data directory whose
+    /// identity and pairings replace the service's.
+    pub fn install_remote_unlock(
+        exe_path: &Path,
+        import_pairings_from: Option<&Path>,
+    ) -> Result<(), String> {
+        let pairings = read_pairings(import_pairings_from)?;
+        // First, because it fails without administrator rights.
+        let manager =
+            manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
+        let access = ServiceAccess::QUERY_STATUS
+            | ServiceAccess::STOP
+            | ServiceAccess::START
+            | ServiceAccess::CHANGE_CONFIG;
+        let installed = open(&manager, access)?;
+        if let Some(service) = &installed {
+            stop(service)?;
+        }
+
+        let data_dir = known_folder(&FOLDERID_ProgramData)?.join("Iris");
+        prepare_data_dir(&data_dir)?;
+        for (name, data) in pairings {
+            storage::replace(&data_dir.join(name), &data).map_err(|e| e.to_string())?;
+        }
+
+        // Not run from where it is: whoever can replace the file becomes LocalSystem.
+        let exe = installed_exe()?;
+        copy_program(exe_path, &exe)?;
+        allow_sas()?;
+
+        let info = ServiceInfo {
+            name: SERVICE_NAME.into(),
+            display_name: "Iris Host".into(),
+            service_type: ServiceType::OWN_PROCESS,
+            start_type: ServiceStartType::AutoStart,
+            error_control: ServiceErrorControl::Normal,
+            executable_path: exe.clone(),
+            launch_arguments: vec!["--service".into(), "--data-dir".into(), data_dir.into()],
+            dependencies: Vec::new(),
+            // LocalSystem.
+            account_name: None,
+            account_password: None,
+        };
+        let service = match installed {
+            Some(service) => service
+                .change_config(&info)
+                .map(|()| service)
+                .map_err(describe("changing the service"))?,
+            None => manager
+                .create_service(&info, access)
+                .map_err(describe("creating the service"))?,
+        };
+        let restart = |seconds| ServiceAction {
+            action_type: ServiceActionType::Restart,
+            delay: Duration::from_secs(seconds),
+        };
+        let day = Duration::from_secs(24 * 60 * 60);
+        service
+            .set_description(
+                "Lets paired Iris clients control this computer, including the lock screen.",
+            )
+            .and_then(|()| {
+                service.update_failure_actions(ServiceFailureActions {
+                    reset_period: ServiceFailureResetPeriod::After(day),
+                    reboot_msg: None,
+                    command: None,
+                    actions: Some(vec![restart(5), restart(5), restart(60)]),
+                })
+            })
+            .and_then(|()| service.set_failure_actions_on_non_crash_failures(true))
+            .map_err(describe("setting up the service"))?;
+
+        allow_in_firewall(&exe)?;
+        service
+            .start::<&OsStr>(&[])
+            .map_err(describe("starting the service"))
+    }
+
+    /// Removes the service, its program and its firewall rule. Needs administrator rights.
+    ///
+    /// Keeps `%ProgramData%\Iris`, with pairings and shared files, and the policy that lets
+    /// services send Ctrl+Alt+Del, which other programs may rely on.
+    pub fn uninstall_remote_unlock() -> Result<(), String> {
+        let manager = manager(ServiceManagerAccess::CONNECT)?;
+        let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE;
+        if let Some(service) = open(&manager, access)? {
+            stop(&service)?;
+            service.delete().map_err(describe("removing the service"))?;
+        }
+        // Fails if there is no such rule.
+        let _ = firewall(&["delete", "rule", FIREWALL_RULE]);
+        let exe = installed_exe()?;
+        match when_released(|| fs::remove_file(&exe)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(format!("removing {}: {e}", exe.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Installs this program after asking the user with a UAC prompt. Blocks until that is done, so
+    /// don't call it on the UI thread. Stop sharing first: the service uses the same port.
+    pub fn prompt_install_remote_unlock(import_pairings_from: &Path) -> Result<(), String> {
+        elevate(&install_parameters(import_pairings_from))
+    }
+
+    /// Like [`prompt_install_remote_unlock`].
+    pub fn prompt_uninstall_remote_unlock() -> Result<(), String> {
+        elevate(OsStr::new("--uninstall-service"))
+    }
+
+    pub(super) fn install_parameters(import_pairings_from: &Path) -> OsString {
+        let mut parameters = OsString::from("--install-service --import-pairings-from \"");
+        // Paths have no quotes, and with the dot no backslash that would escape the last one.
+        parameters.push(import_pairings_from.join("."));
+        parameters.push("\"");
+        parameters
+    }
+
+    fn elevate(parameters: &OsStr) -> Result<(), String> {
+        let program = HSTRING::from(current_exe()?.as_os_str());
+        let parameters = HSTRING::from(parameters);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(program.as_ptr()),
+            lpParameters: PCWSTR(parameters.as_ptr()),
+            // Hiding it would also hide what `show_error` shows.
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let mut code = 0;
+        // SAFETY: the strings outlive the call, and the process handle is new and ours.
+        unsafe {
+            // Shell extensions may need it. Fails harmlessly if the thread has chosen already.
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            ShellExecuteExW(&mut info).map_err(|e| e.message())?;
+            let process = OwnedHandle::from_raw_handle(info.hProcess.0);
+            let process = HANDLE(process.as_raw_handle());
+            WaitForSingleObject(process, INFINITE);
+            GetExitCodeProcess(process, &mut code).map_err(|e| e.message())?;
+        }
+        match code {
+            0 => Ok(()),
+            code => Err(format!("Remote unlock was not changed (exit code {code})")),
+        }
+    }
+
+    /// Tells the user why an elevated copy of the app failed, which has no console to print to.
+    pub(crate) fn show_error(error: &str) {
+        unsafe {
+            if GetConsoleWindow().is_invalid() {
+                let style = MB_ICONERROR | MB_SETFOREGROUND;
+                MessageBoxW(None, &HSTRING::from(error), w!("Iris"), style);
+            }
+        }
+    }
+
+    /// The crate's own messages leave out the cause.
+    fn describe(doing: &str) -> impl Fn(windows_service::Error) -> String + '_ {
+        move |error| match error {
+            windows_service::Error::Winapi(e) => format!("{doing}: {e}"),
+            e => format!("{doing}: {e}"),
+        }
+    }
+
+    fn manager(access: ServiceManagerAccess) -> Result<ServiceManager, String> {
+        ServiceManager::local_computer(None::<&OsStr>, access)
+            .map_err(describe("opening the service manager"))
+    }
+
+    /// `None` if the service is not installed.
+    fn open(manager: &ServiceManager, access: ServiceAccess) -> Result<Option<Service>, String> {
+        if !crate::win_service::query_service_status()?.installed {
+            return Ok(None);
+        }
+        manager
+            .open_service(SERVICE_NAME, access)
+            .map(Some)
+            .map_err(describe("opening the service"))
+    }
+
+    fn stop(service: &Service) -> Result<(), String> {
+        let stopping = describe("stopping the service");
+        let state = || service.query_status().map(|s| s.current_state);
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        let mut asked = false;
+        loop {
+            match state().map_err(&stopping)? {
+                ServiceState::Stopped => return Ok(()),
+                ServiceState::Running if !asked => {
+                    service.stop().map_err(&stopping)?;
+                    asked = true;
+                }
+                _ if Instant::now() > deadline => return Err("the service does not stop".into()),
+                _ => thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    /// Asks Windows, because users can change the environment variables that also tell.
+    fn known_folder(id: &GUID) -> Result<PathBuf, String> {
+        // SAFETY: the path is a string that ends with a zero and is ours to free.
+        unsafe {
+            let path =
+                SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).map_err(|e| e.to_string())?;
+            let copy = path.to_string();
+            CoTaskMemFree(Some(path.0.cast()));
+            copy.map(PathBuf::from).map_err(|e| e.to_string())
+        }
+    }
+
+    fn installed_exe() -> Result<PathBuf, String> {
+        Ok(known_folder(&FOLDERID_ProgramFiles)?.join(r"Iris\iris-host.exe"))
+    }
+
+    fn when_released<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let deadline = Instant::now() + RELEASE_TIMEOUT;
+        loop {
+            match action() {
+                Err(e) if e.kind() != io::ErrorKind::NotFound && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn copy_program(from: &Path, to: &Path) -> Result<(), String> {
+        let same = to.canonicalize().is_ok_and(|to| {
+            from.canonicalize()
+                .is_ok_and(|from| from.as_os_str() == to.as_os_str())
+        });
+        if same {
+            return Ok(());
+        }
+        to.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| when_released(|| fs::copy(from, to)))
+            .map(drop)
+            .map_err(|e| format!("copying {} to {}: {e}", from.display(), to.display()))
+    }
+
+    /// Every user may create folders in ProgramData. One that somebody else prepared could hold
+    /// pairings of theirs, so only a folder that an installer of Iris made is used again.
+    fn prepare_data_dir(dir: &Path) -> Result<(), String> {
+        let failed = |e: windows::core::Error| format!("{}: {e}", dir.display());
+        match create_private(dir) {
+            Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+            result => return result.map_err(failed),
+        }
+        let link = fs::symlink_metadata(dir).map_or(true, |m| !m.is_dir());
+        if link || !is_private(&security(dir).map_err(failed)?) {
+            return Err(format!(
+                "{} was not made by Iris. Check what is in it, remove it, and try again",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Private from the start, so that nobody can put files in it first.
+    pub(super) fn create_private(dir: &Path) -> windows::core::Result<()> {
+        // SAFETY: the descriptor is made by the first call and freed after its last use.
+        unsafe {
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PRIVATE,
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )?;
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: false.into(),
+            };
+            let created = CreateDirectoryW(&HSTRING::from(dir.as_os_str()), Some(&attributes));
+            LocalFree(Some(HLOCAL(descriptor.0)));
+            created
+        }
+    }
+
+    /// The owner and access rules in Windows' text form.
+    pub(super) fn security(path: &Path) -> windows::core::Result<String> {
+        let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let mut text = PWSTR::null();
+        // SAFETY: Windows allocates both results, which are freed after their last use.
+        unsafe {
+            GetNamedSecurityInfoW(
+                &HSTRING::from(path.as_os_str()),
+                SE_FILE_OBJECT,
+                parts,
+                None,
+                None,
+                None,
+                None,
+                &mut descriptor,
+            )
+            .ok()?;
+            let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                parts,
+                &mut text,
+                None,
+            );
+            LocalFree(Some(HLOCAL(descriptor.0)));
+            converted?;
+            let copy = String::from_utf16_lossy(text.as_wide());
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            Ok(copy)
+        }
+    }
+
+    /// Whether administrators own it and it inherits no access rules.
+    pub(super) fn is_private(sddl: &str) -> bool {
+        sddl.strip_prefix("O:BAD:")
+            .and_then(|rules| rules.split('(').next())
+            .is_some_and(|flags| flags.contains('P'))
+    }
+
+    /// Lets services and accessibility programs send Ctrl+Alt+Del.
+    fn allow_sas() -> Result<(), String> {
+        let value = 3u32;
+        // SAFETY: the value is as long as said.
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_LOCAL_MACHINE,
+                w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"),
+                w!("SoftwareSASGeneration"),
+                REG_DWORD.0,
+                Some((&raw const value).cast()),
+                size_of::<u32>() as u32,
+            )
+        }
+        .ok()
+        .map_err(|e| format!("setting SoftwareSASGeneration: {e}"))
+    }
+
+    fn allow_in_firewall(exe: &Path) -> Result<(), String> {
+        // Rules with the same name add up.
+        let _ = firewall(&["delete", "rule", FIREWALL_RULE]);
+        firewall(&[
+            "add",
+            "rule",
+            FIREWALL_RULE,
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            &format!("localport={}", Options::default().port),
+            &format!("program={}", exe.display()),
+            "profile=domain,private",
+        ])
+    }
+
+    fn firewall(args: &[&str]) -> Result<(), String> {
+        // With its path, because Windows would look next to this program first.
+        let output = Command::new(known_folder(&FOLDERID_System)?.join("netsh.exe"))
+            .args(["advfirewall", "firewall"])
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("netsh: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&output.stdout);
+        Err(format!("changing the firewall: {}", said.trim()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::{
+        fs::{self, Permissions},
+        io::{self, Write},
+        os::unix::fs::{fchown, lchown, DirBuilderExt, MetadataExt, PermissionsExt},
+        path::{Path, PathBuf},
+        process::{Command, Output},
+        thread,
+        time::Duration,
+    };
+
+    use tempfile::NamedTempFile;
+
+    use super::{current_exe, read_pairings, AGENTS, SESSION_AGENT};
+
+    const PROGRAM: &str = "/usr/local/bin/iris-host";
+    const DATA_DIR: &str = "/Library/Application Support/Iris";
+    const LAUNCH_AGENTS: &str = "/Library/LaunchAgents";
+    /// Belongs to the user in front of the Mac.
+    const CONSOLE: &str = "/dev/console";
+    const ROOT: Owner = (0, 0);
+
+    /// User and group.
+    type Owner = (u32, u32);
+
+    /// Installs `exe_path`, which must be `iris-host`, for the login window and for the session of
+    /// the user who owns `import_pairings_from`, or who is logged in. Needs root.
+    ///
+    /// The service refuses clients that are not in `import_pairings_from`, a data directory whose
+    /// identity and pairings replace the service's. The user must still allow
+    /// `/usr/local/bin/iris-host` under Screen Recording and Accessibility.
+    pub fn install_remote_unlock(
+        exe_path: &Path,
+        import_pairings_from: Option<&Path>,
+    ) -> Result<(), String> {
+        let pairings = read_pairings(import_pairings_from)?;
+        let program = fs::read(exe_path).map_err(|e| format!("{}: {e}", exe_path.display()))?;
+        let user = owner(import_pairings_from.unwrap_or(Path::new(CONSOLE)))?;
+
+        // Files first: without root they fail before anything has changed.
+        place(Path::new(PROGRAM), &program, 0o755, ROOT)?;
+        // The session's iris-host runs as the user.
+        let data_dir = Path::new(DATA_DIR);
+        private_dir(data_dir, user)?;
+        private_dir(&data_dir.join("files"), user)?;
+        for (name, data) in pairings {
+            place(&data_dir.join(name), &data, 0o600, user)?;
+        }
+        for (label, plist) in AGENTS {
+            place(&plist_path(label), plist.as_bytes(), 0o644, ROOT)?;
+        }
+
+        // macOS starts the login window's the next time that appears.
+        let domain = format!("gui/{}", user.0);
+        stop_agent(user.0)?;
+        if launchctl(&["print", &domain])?.status.success() {
+            let plist = plist_path(SESSION_AGENT).display().to_string();
+            let started = launchctl(&["bootstrap", &domain, &plist])?;
+            if !started.status.success() {
+                return Err(format!("starting {SESSION_AGENT}: {}", said(&started)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes both jobs and their program. Needs root. Keeps the data directory, with pairings and
+    /// shared files.
+    pub fn uninstall_remote_unlock() -> Result<(), String> {
+        let mut files = vec![PathBuf::from(PROGRAM)];
+        files.extend(AGENTS.map(|(label, _)| plist_path(label)));
+        for file in files {
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {e}", file.display()));
+                }
+                _ => {}
+            }
+        }
+        let user = owner(Path::new(DATA_DIR)).or_else(|_| owner(Path::new(CONSOLE)))?;
+        stop_agent(user.0)
+    }
+
+    /// Installs the `iris-host` that comes with the app after macOS asks for a password or Touch
+    /// ID. Blocks until that is done, so don't call it on the UI thread. Stop sharing first: the
+    /// service uses the same port.
+    pub fn prompt_install_remote_unlock(import_pairings_from: &Path) -> Result<(), String> {
+        elevate(&[
+            "--install-service".as_ref(),
+            "--import-pairings-from".as_ref(),
+            import_pairings_from,
+        ])
+    }
+
+    /// Like [`prompt_install_remote_unlock`].
+    pub fn prompt_uninstall_remote_unlock() -> Result<(), String> {
+        elevate(&["--uninstall-service".as_ref()])
+    }
+
+    fn elevate(args: &[&Path]) -> Result<(), String> {
+        // AppleScript does the quoting.
+        let output = Command::new("/usr/bin/osascript")
+            .args(["-e", "on run argv"])
+            .args(["-e", "set command to \"\""])
+            .args(["-e", "repeat with arg in argv"])
+            .args(["-e", "set command to command & quoted form of arg & \" \""])
+            .args(["-e", "end repeat"])
+            .args([
+                "-e",
+                "do shell script command with administrator privileges",
+            ])
+            .args(["-e", "end run"])
+            .arg(host_program()?)
+            .args(args)
+            .output()
+            .map_err(|e| format!("osascript: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(said(&output))
+        }
+    }
+
+    /// `iris-host` itself, or the one that comes with the app: in Iris.app's `Resources`, or next to
+    /// the app in a build directory. The app can't stand in for it, because launchd starts the
+    /// program without a subcommand.
+    pub fn host_program() -> Result<PathBuf, String> {
+        let exe = current_exe()?;
+        if exe.file_name().is_some_and(|name| name == "iris-host") {
+            return Ok(exe);
+        }
+        let dir = exe.parent().unwrap_or(Path::new("/"));
+        [dir.join("../Resources/iris-host"), dir.join("iris-host")]
+            .into_iter()
+            .find(|path| path.is_file())
+            .ok_or_else(|| format!("no iris-host comes with {}", exe.display()))
+    }
+
+    fn plist_path(label: &str) -> PathBuf {
+        Path::new(LAUNCH_AGENTS).join(format!("{label}.plist"))
+    }
+
+    fn owner(path: &Path) -> Result<Owner, String> {
+        fs::metadata(path)
+            .map(|m| (m.uid(), m.gid()))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Replaces a file as a whole. A link in its place is replaced too, not followed.
+    fn place(path: &Path, data: &[u8], mode: u32, (user, group): Owner) -> Result<(), String> {
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        let write = || -> io::Result<()> {
+            fs::create_dir_all(dir)?;
+            let mut file = NamedTempFile::new_in(dir)?;
+            file.write_all(data)?;
+            fchown(file.as_file(), Some(user), Some(group))?;
+            // After the owner, whose change may clear bits.
+            file.as_file()
+                .set_permissions(Permissions::from_mode(mode))?;
+            file.as_file().sync_all()?;
+            file.persist(path)?;
+            Ok(())
+        };
+        write().map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Creates a directory that only `user` can open, or makes an existing one that.
+    fn private_dir(path: &Path, (user, group): Owner) -> Result<(), String> {
+        let make = || -> io::Result<()> {
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+            if !fs::symlink_metadata(path)?.is_dir() {
+                return Err(io::Error::other("not a directory"));
+            }
+            // While it still belongs to root, if it is new.
+            fs::set_permissions(path, Permissions::from_mode(0o700))?;
+            lchown(path, Some(user), Some(group))
+        };
+        make().map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Ends the session's job, if it runs, and waits until its port is free.
+    fn stop_agent(uid: u32) -> Result<(), String> {
+        let job = format!("gui/{uid}/{SESSION_AGENT}");
+        launchctl(&["bootout", &job])?;
+        for _ in 0..50 {
+            if !launchctl(&["print", &job])?.status.success() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        Err(format!("{SESSION_AGENT} does not stop"))
+    }
+
+    fn launchctl(args: &[&str]) -> Result<Output, String> {
+        Command::new("/bin/launchctl")
+            .args(args)
+            .output()
+            .map_err(|e| format!("launchctl: {e}"))
+    }
+
+    fn said(output: &Output) -> String {
+        String::from_utf8_lossy(&output.stderr).trim().into()
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use platform::host_program;
+
+/// Any program but the app's own, see the one for macOS.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn host_program() -> Result<PathBuf, String> {
+    current_exe()
+}
+
+#[cfg(any(target_os = "macos", test))]
+const SESSION_AGENT: &str = "com.iris.host.agent";
+
+/// The launchd jobs and their property lists. Both are in `/Library/LaunchAgents`, see
+/// `docs/MACOS_UNLOCK.md`.
+#[cfg(any(target_os = "macos", test))]
+const AGENTS: [(&str, &str); 2] = [
+    (
+        "com.iris.host.daemon",
+        include_str!("../../../scripts/macos/com.iris.host.daemon.plist"),
+    ),
+    (
+        SESSION_AGENT,
+        include_str!("../../../scripts/macos/com.iris.host.agent.plist"),
+    ),
+];
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod platform {
+    use std::path::Path;
+
+    const UNSUPPORTED: &str = "remote unlock needs Windows or macOS";
+
+    pub fn install_remote_unlock(_: &Path, _: Option<&Path>) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    pub fn uninstall_remote_unlock() -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    pub fn prompt_install_remote_unlock(_: &Path) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    pub fn prompt_uninstall_remote_unlock() -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairings_are_read_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_pairings(None), Ok(Vec::new()));
+        for name in ["identity.key", "tls.pem"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let error = read_pairings(Some(dir.path())).unwrap_err();
+        assert!(error.contains("trusted_clients.json"), "{error}");
+
+        std::fs::write(dir.path().join("trusted_clients.json"), "[]").unwrap();
+        let pairings = read_pairings(Some(dir.path())).unwrap();
+        assert_eq!(pairings.len(), 3);
+        assert_eq!(pairings[2], ("trusted_clients.json", b"[]".to_vec()));
+    }
+
+    #[test]
+    fn launchd_jobs_are_valid_xml_and_start_the_host_in_their_session() {
+        for ((label, plist), session) in AGENTS.into_iter().zip(["LoginWindow", "Aqua"]) {
+            let options = roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            };
+            let xml = roxmltree::Document::parse_with_options(plist, options).unwrap();
+            let value = |key: &str| {
+                let key = xml
+                    .descendants()
+                    .find(|n| n.has_tag_name("key") && n.text() == Some(key))
+                    .unwrap();
+                key.next_sibling_element().unwrap()
+            };
+            assert_eq!(value("Label").text(), Some(label));
+            assert_eq!(value("LimitLoadToSessionType").text(), Some(session));
+            assert!(value("RunAtLoad").has_tag_name("true"));
+            let program: Vec<_> = value("ProgramArguments")
+                .children()
+                .filter(|n| n.is_element())
+                .map(|n| n.text().unwrap())
+                .collect();
+            assert_eq!(
+                program,
+                [
+                    "/usr/local/bin/iris-host",
+                    "--data-dir",
+                    "/Library/Application Support/Iris"
+                ]
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_copy_gets_the_folder_whole() {
+        use windows::{core::HSTRING, Win32::UI::Shell::CommandLineToArgvW};
+
+        for dir in [r"C:\Users\Ana Lima\AppData\Roaming\Iris", r"D:\"] {
+            let mut line = std::ffi::OsString::from("iris-app.exe ");
+            line.push(platform::install_parameters(Path::new(dir)));
+            let args: Vec<String> = unsafe {
+                let mut count = 0;
+                let args = CommandLineToArgvW(&HSTRING::from(&line), &mut count);
+                (1..count as usize)
+                    .map(|i| (*args.add(i)).to_string().unwrap())
+                    .collect()
+            };
+            let options = crate::cli::Options::parse(args).unwrap().unwrap();
+            assert_eq!(options.mode, crate::cli::Mode::InstallService);
+            // Paths compare without the dot.
+            assert_eq!(
+                options.import_pairings_from.as_deref(),
+                Some(Path::new(dir))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_folders_that_administrators_made_private_are_reused() {
+        use windows::Win32::Foundation::ERROR_INVALID_OWNER;
+
+        // As `install-service.ps1` makes them.
+        assert!(platform::is_private("O:BAD:PAI(A;OICI;FA;;;SY)"));
+        assert!(!platform::is_private(
+            "O:BAD:AI(A;OICIID;FA;;;SY)(A;;FA;;;PU)"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!platform::is_private(
+            &platform::security(dir.path()).unwrap()
+        ));
+        let private = dir.path().join("private");
+        match platform::create_private(&private) {
+            Ok(()) => assert!(platform::is_private(&platform::security(&private).unwrap())),
+            // Without administrator rights.
+            Err(e) => assert_eq!(e.code(), ERROR_INVALID_OWNER.to_hresult()),
+        }
+    }
+}

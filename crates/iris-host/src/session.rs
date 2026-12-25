@@ -222,7 +222,12 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
     // Short, so that a slow connection skips pictures instead of piling up old ones.
     let (video, video_rx) = mpsc::channel(2);
     let generation = Arc::new(AtomicU32::new(0));
-    let writer = tokio::spawn(write(sink, out_rx, video_rx, generation.clone()));
+    let audio = client
+        .capabilities
+        .contains(Capabilities::AUDIO)
+        .then(|| host.backend.audio())
+        .flatten();
+    let writer = tokio::spawn(write(sink, out_rx, audio, video_rx, generation.clone()));
 
     let mut clipboard = host.backend.clipboard();
     let mut session = Session::new(host.clone(), client, out, video, generation);
@@ -285,10 +290,12 @@ async fn copied(clipboard: &mut watch::Receiver<Option<ClipboardContent>>) -> Cl
     pending().await
 }
 
-/// Sends control messages before video, so that a `display_changed` precedes its frames.
+/// Sends control messages before video, so that a `display_changed` precedes its frames. Sound goes
+/// before video too, because gaps in it are heard.
 async fn write(
     mut sink: SplitSink<WebSocket, Message>,
     mut out: mpsc::Receiver<String>,
+    mut audio: Option<mpsc::Receiver<BinaryFrame>>,
     mut video: mpsc::Receiver<BinaryFrame>,
     generation: Arc<AtomicU32>,
 ) {
@@ -302,6 +309,10 @@ async fn write(
                 None => break,
             },
             _ = ping.tick() => Message::Ping(Default::default()),
+            Some(frame) = async { audio.as_mut()?.recv().await } => {
+                frame.encode(&mut buffer);
+                Message::Binary(buffer.split().freeze())
+            }
             Some(frame) = video.recv() => {
                 // Left over from the display before a switch.
                 if matches!(frame, BinaryFrame::Video { display_gen, .. }
@@ -362,7 +373,12 @@ impl Drop for Session {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.release_all();
         let hash = content_sha256(self.token.as_bytes());
-        self.host.live.lock().retain(|l| l.token_hash != hash);
+        // Still locked while unmuting, so that this can't undo what a new session asks for.
+        let mut live = self.host.live.lock();
+        live.retain(|l| l.token_hash != hash);
+        if live.is_empty() {
+            self.host.backend.set_audio_muted(false);
+        }
     }
 }
 
@@ -640,6 +656,7 @@ impl Session {
             }
             ControlMessage::SendSas => self.host.backend.send_sas(),
             ControlMessage::WakeDisplay => self.host.backend.wake_display(),
+            ControlMessage::SetHostAudioMute { muted } => self.host.backend.set_audio_muted(muted),
             // Handshake messages that come too late, and those only a host sends.
             _ => log::debug!("ignored an unexpected message"),
         }

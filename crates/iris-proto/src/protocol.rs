@@ -23,6 +23,8 @@ impl Capabilities {
     pub const FULL_HOTKEY_CAPTURE: Self = Self(1 << 6);
     pub const HW_ENCODE: Self = Self(1 << 7);
     pub const AUTO_GAME_MODE: Self = Self(1 << 8);
+    pub const AUDIO: Self = Self(1 << 9);
+    pub const HOST_AUDIO_MUTE: Self = Self(1 << 10);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -129,6 +131,11 @@ pub enum ControlMessage {
     /// Ask the host to raise the Secure Attention Sequence (Ctrl+Alt+Del).
     SendSas,
     WakeDisplay,
+
+    /// Silence the host's own speakers. Clients still get the sound.
+    SetHostAudioMute {
+        muted: bool,
+    },
 
     Ping {
         client_ts_us: u64,
@@ -465,6 +472,10 @@ mod tests {
             ),
             (ControlMessage::SendSas, json!({"type": "send_sas"})),
             (ControlMessage::WakeDisplay, json!({"type": "wake_display"})),
+            (
+                ControlMessage::SetHostAudioMute { muted: true },
+                json!({"type": "set_host_audio_mute", "muted": true}),
+            ),
             (
                 ControlMessage::Ping { client_ts_us: 5 },
                 json!({"type": "ping", "client_ts_us": 5}),

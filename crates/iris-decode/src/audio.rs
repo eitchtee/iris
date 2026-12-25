@@ -9,6 +9,12 @@ use thiserror::Error;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
 
+/// The first byte of an audio packet with interleaved little-endian `i16` stereo.
+const PCM: u8 = 0x01;
+/// The first byte of an audio packet with an Opus packet.
+#[cfg(feature = "opus-audio")]
+const OPUS: u8 = 0x02;
+
 /// 100 ms. This is also the most delay that a backlog can add.
 const PLAYER_FRAMES: usize = SAMPLE_RATE as usize / 10;
 /// Per-frame decay of the step where sound stops or resumes: inaudible after about 5 ms.
@@ -151,6 +157,8 @@ pub enum AudioError {
     NoDevice,
     #[error("audio output: {0}")]
     Device(#[from] cpal::Error),
+    #[error("damaged audio packet, or a format this build cannot play")]
+    Packet,
     #[cfg(feature = "opus-audio")]
     #[error("Opus: {0}")]
     Opus(#[from] opus::Error),
@@ -258,7 +266,39 @@ fn apply_gain(pcm: &mut [f32], gain: &mut f32, target: f32) {
     }
 }
 
-/// Decodes the host's Opus packets to PCM for [`AudioPlayer::push_pcm`].
+/// Decodes the host's audio packets to PCM for [`AudioPlayer::push_pcm`].
+#[derive(Default)]
+pub struct PacketDecoder {
+    pcm: Vec<f32>,
+    #[cfg(feature = "opus-audio")]
+    opus: Option<OpusDecoder>,
+}
+
+impl PacketDecoder {
+    /// Decodes one packet to interleaved stereo.
+    pub fn decode(&mut self, packet: &[u8]) -> Result<&[f32], AudioError> {
+        match packet.split_first() {
+            Some((&PCM, data)) if data.len() % (2 * CHANNELS) == 0 => {
+                let (samples, _) = data.as_chunks::<2>();
+                self.pcm.clear();
+                self.pcm.extend(
+                    samples
+                        .iter()
+                        .map(|&s| f32::from(i16::from_le_bytes(s)) / 32768.0),
+                );
+                Ok(&self.pcm)
+            }
+            #[cfg(feature = "opus-audio")]
+            Some((&OPUS, data)) => match &mut self.opus {
+                Some(opus) => opus.decode(data),
+                none => none.insert(OpusDecoder::new()?).decode(data),
+            },
+            _ => Err(AudioError::Packet),
+        }
+    }
+}
+
+/// Decodes bare Opus packets.
 #[cfg(feature = "opus-audio")]
 pub struct OpusDecoder {
     decoder: opus::Decoder,
@@ -379,6 +419,18 @@ mod tests {
         assert_eq!(pcm[3999], 0.0);
     }
 
+    #[test]
+    fn decodes_pcm_packets_and_refuses_damaged_ones() {
+        let mut decoder = PacketDecoder::default();
+        // -32768, 16384, 0, 1.
+        let packet = [PCM, 0x00, 0x80, 0x00, 0x40, 0, 0, 1, 0];
+        let expected = [-1.0, 0.5, 0.0, 1.0 / 32768.0];
+        assert_eq!(decoder.decode(&packet).unwrap(), expected);
+        for bad in [&[][..], &packet[..4], &[0x7f, 0, 0, 0, 0]] {
+            assert!(decoder.decode(bad).is_err(), "{bad:?}");
+        }
+    }
+
     #[cfg(feature = "opus-audio")]
     #[test]
     fn decodes_an_opus_packet() {
@@ -389,9 +441,11 @@ mod tests {
         )
         .expect("encoder");
         let packet = encoder.encode_vec_float(&[0.0; 960], 4000).expect("packet");
-        let mut decoder = OpusDecoder::new().expect("decoder");
+        let packet = [&[OPUS], packet.as_slice()].concat();
+        let mut decoder = PacketDecoder::default();
+        // 480 frames of stereo.
         assert_eq!(decoder.decode(&packet).expect("decodes").len(), 960);
-        assert!(decoder.decode(&[0xff; 3]).is_err());
+        assert!(decoder.decode(&[OPUS, 0xff, 0xff, 0xff]).is_err());
     }
 
     #[test]
