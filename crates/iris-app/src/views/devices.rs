@@ -110,6 +110,11 @@ impl DevicesView {
         cx.notify();
     }
 
+    pub fn fail(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
+
     fn quick_connect(&mut self, cx: &mut Context<Self>) {
         let address = self.address.read(cx).text().to_owned();
         self.connect(&address, None, cx);

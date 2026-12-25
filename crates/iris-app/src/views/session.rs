@@ -7,16 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, prelude::*, px, rgb, rgba, Bounds, Context, Corners, Div, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
-    KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    NavigationDirection, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, Stateful,
-    Subscription, Task, Toggled, UTF16Selection, Window,
+    canvas, div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement,
+    Bounds, Context, Corners, Div, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, RenderImage,
+    Role, ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled,
+    UTF16Selection, Window,
 };
 use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
-use iris_proto::protocol::{Capabilities, InputEvent, MouseButton, VideoCodec};
+use iris_proto::protocol::{Capabilities, FollowMode, InputEvent, MouseButton, VideoCodec};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 
@@ -24,16 +25,22 @@ use crate::audio::Sound;
 use crate::capture_bridge::{native_window, CaptureFailure, SessionCaptureBridge};
 use crate::client::{ClientCommand, ClientEvent, ConnectOptions, ConnectedHost, IrisClient};
 use crate::clipboard::{self, ClipboardSync, ClipboardSyncGuard, SharedGuard};
+use crate::icons;
 use crate::integration::{
     DecodedFrame, DecoderFactory, FileSession, FileTransferBridge, FrameReceiver, VideoError,
 };
 use crate::keys::KeyForwarder;
-use crate::state::{follow_mode_label, Rect, SessionHudState};
-use crate::ui::{badge, banner, button, dot, muted, notice, theme, ButtonKind};
+use crate::state::{display_label, follow_mode_label, Rect, SessionHudState};
+use crate::ui::{
+    badge, banner, button, dot, icon, icon_button, muted, navigate_focus, notice, theme,
+    with_tooltip, ButtonKind,
+};
 use crate::views::devices::SessionTarget;
 use crate::views::files_drawer::{self, FilesDrawer};
 
 const ESCAPE_CHORD: &str = "Ctrl+Alt+Shift+G";
+/// Hosts with more displays get a menu instead of a button for each.
+const MAX_MONITOR_PILLS: usize = 6;
 /// Encoded frames waiting for the decoder before the host is slowed down.
 const EVENT_BUFFER: usize = 64;
 /// Between keyframe requests. The wait doubles until a picture arrives.
@@ -68,7 +75,11 @@ pub struct SessionEnv {
 
 pub enum SessionEvent {
     Connected(ConnectedHost),
-    Closed,
+    Ended,
+}
+
+pub fn session_title(host_name: &str) -> String {
+    format!("Iris — {host_name}")
 }
 
 enum Phase {
@@ -119,10 +130,14 @@ pub struct SessionView {
     /// Text an IME or dead key is still composing.
     composing: String,
     pressed: Vec<MouseButton>,
+    /// Has the focus while neither the screen nor a control does.
+    focus: FocusHandle,
     /// Focus of the remote screen: keys go to the host only while it is set.
     screen_focus: FocusHandle,
     hud_focus: FocusHandle,
     input_active: bool,
+    /// As of the last frame.
+    fullscreen: bool,
     screen_area: Rect,
     picture: Option<Picture>,
     files: Option<Entity<FilesDrawer>>,
@@ -168,12 +183,22 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let screen_focus = cx.focus_handle();
         let subscriptions = vec![
             cx.on_focus(&screen_focus, window, Self::sync_focus),
             cx.on_blur(&screen_focus, window, Self::sync_focus),
             cx.observe_window_activation(window, Self::sync_focus),
-            cx.on_release(|this, cx| this.drop_picture(cx)),
+            // Not left to the release of the view, which waits for the OS to let go of the window.
+            cx.on_window_closed({
+                let (view, window) = (cx.weak_entity(), window.window_handle().window_id());
+                move |cx, closed| {
+                    if closed == window {
+                        let _ = view.update(cx, |this, cx| this.closed(cx));
+                    }
+                }
+            }),
         ];
         Self {
             env,
@@ -187,9 +212,11 @@ impl SessionView {
             keys: KeyForwarder::default(),
             composing: String::new(),
             pressed: Vec::new(),
+            focus,
             screen_focus,
             hud_focus: cx.focus_handle().tab_stop(true),
             input_active: false,
+            fullscreen: false,
             screen_area: Rect {
                 x: 0.0,
                 y: 0.0,
@@ -207,11 +234,6 @@ impl SessionView {
             _pictures: connection.pictures,
             _subscriptions: subscriptions,
         }
-    }
-
-    /// Whether the picture should have the whole window.
-    pub fn immersive(&self) -> bool {
-        self.is_live() && (self.hud.game_mode || self.hud.collapsed)
     }
 
     pub fn is_live(&self) -> bool {
@@ -233,12 +255,6 @@ impl SessionView {
         self.hud = SessionHudState::default();
         self.notice = None;
         cx.notify();
-    }
-
-    fn close(&mut self, cx: &mut Context<Self>) {
-        self.stop_capture();
-        self.client.send(ClientCommand::Disconnect);
-        cx.emit(SessionEvent::Closed);
     }
 
     fn handle_update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
@@ -263,13 +279,16 @@ impl SessionView {
                             host_id: host_id.to_string(),
                         };
                     }
-                    ClientEvent::Connected(host) => self.connected(host, cx),
+                    ClientEvent::Connected(host) => self.connected(host, window, cx),
                     ClientEvent::ClipboardUpdate(update) => {
                         if let Some(clipboard) = &self.clipboard {
                             clipboard.apply(update);
                         }
                     }
-                    ClientEvent::Disconnected(reason) => self.ended(reason, cx),
+                    ClientEvent::Disconnected(reason) => {
+                        self.ended(reason, cx);
+                        self.focus.focus(window, cx);
+                    }
                     _ => {}
                 }
             }
@@ -277,9 +296,10 @@ impl SessionView {
         cx.notify();
     }
 
-    fn connected(&mut self, host: ConnectedHost, cx: &mut Context<Self>) {
+    fn connected(&mut self, host: ConnectedHost, window: &mut Window, cx: &mut Context<Self>) {
         self.phase = Phase::Live;
         self.target.name = host.name.clone();
+        window.set_window_title(&session_title(&host.name));
         // A later reconnect must reach this same host.
         self.target.pinned_cert = Some(host.cert_sha256);
         self.file_session = host
@@ -297,6 +317,7 @@ impl SessionView {
             .capabilities
             .contains(Capabilities::CLIPBOARD)
             .then(|| ClipboardSync::start(self.clipboard_guard.clone(), self.client.sender()));
+        self.back_to_screen(window, cx);
         cx.emit(SessionEvent::Connected(host));
     }
 
@@ -308,6 +329,12 @@ impl SessionView {
         self.input_active = false;
         self.forget_held();
         self.drop_picture(cx);
+        cx.emit(SessionEvent::Ended);
+    }
+
+    fn closed(&mut self, cx: &mut Context<Self>) {
+        self.ended("Closed".into(), cx);
+        self.client.send(ClientCommand::Disconnect);
     }
 
     fn drop_picture(&mut self, cx: &mut gpui::App) {
@@ -365,13 +392,6 @@ impl SessionView {
             self.forget_held();
             self.send_input(InputEvent::ReleaseAllKeys);
         }
-    }
-
-    /// For when the session is no longer visible. Call it after moving the focus away.
-    pub fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_focus(window, cx);
-        self.stop_capture();
-        cx.notify();
     }
 
     fn stop_capture(&mut self) {
@@ -446,12 +466,30 @@ impl SessionView {
     }
 
     /// Gives the keyboard to the remote screen, once there is one.
-    pub fn back_to_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn back_to_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_live() {
             return;
         }
         self.screen_focus.focus(window, cx);
         self.sync_focus(window, cx);
+    }
+
+    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.toggle_fullscreen();
+        self.back_to_screen(window, cx);
+        cx.notify();
+    }
+
+    /// Shortcuts that work wherever the focus is. Captured keys go to the host instead, except
+    /// for the escape chord.
+    fn shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control && modifiers.alt && modifiers.shift && event.keystroke.key == "f" {
+            if !event.is_held {
+                self.toggle_fullscreen(window, cx);
+            }
+            cx.stop_propagation();
+        }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -619,11 +657,11 @@ impl SessionView {
             .child(
                 button(
                     "leave",
-                    if ended { "Back to devices" } else { "Cancel" },
+                    if ended { "Close" } else { "Cancel" },
                     ButtonKind::Secondary,
                     true,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                .on_click(|_, window, _| window.remove_window()),
             );
         Some(
             div()
@@ -700,10 +738,11 @@ impl SessionView {
             .child(surface)
     }
 
-    fn stats(&self) -> Div {
-        let mut parts = Vec::new();
+    /// Everything known about the stream.
+    fn stream_details(&self) -> String {
+        let mut parts = vec![self.target.name.clone()];
         if let Some(stats) = self.hud.stats {
-            parts.push(format!("{:.0} FPS", stats.fps));
+            parts.push(format!("{:.0} fps", stats.fps));
             parts.push(format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0));
             parts.push(
                 match stats.codec {
@@ -717,37 +756,31 @@ impl SessionView {
         if let Some(rtt) = self.hud.rtt_ms {
             parts.push(format!("{rtt:.0} ms"));
         }
-        div()
+        parts.join(" · ")
+    }
+
+    fn stats(&self) -> Stateful<Div> {
+        let fps = self.hud.stats.map(|stats| format!("{:.0} fps", stats.fps));
+        let rtt = self.hud.rtt_ms.map(|rtt| format!("{rtt:.0} ms"));
+        let parts: Vec<_> = fps.into_iter().chain(rtt).collect();
+        let stats = div()
+            .id("stats")
             .flex()
             .flex_none()
             .items_center()
             .gap_2()
-            .px_2()
+            .px_1()
+            // Changing numbers must not move the buttons.
+            .w(px(124.))
             .text_size(px(12.))
             .text_color(rgb(theme::MUTED))
             .child(dot(theme::ONLINE))
-            .child(if parts.is_empty() {
-                self.target.name.clone()
+            .child(div().min_w_0().truncate().child(if parts.is_empty() {
+                "Connected".into()
             } else {
-                parts.join("  ·  ")
-            })
-    }
-
-    /// The way out of the current capture. It also shows while the toolbar has focus: a pill that
-    /// came and went would move the buttons under the pointer.
-    fn escape_pill(&self) -> Option<Div> {
-        let text = match self.hud.capture_mode() {
-            CaptureMode::GameMode => format!("🔒 Game Mode · {ESCAPE_CHORD} to release"),
-            CaptureMode::HotkeysOnly => format!("⌨ Hotkeys Captured · {ESCAPE_CHORD}"),
-            CaptureMode::Disabled => return None,
-        };
-        Some(
-            badge(text)
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(theme::ACCENT))
-                .text_color(rgb(theme::TEXT)),
-        )
+                parts.join(" · ")
+            }));
+        with_tooltip(stats, self.stream_details())
     }
 
     fn desktop_badge(&self) -> Option<Div> {
@@ -761,137 +794,277 @@ impl SessionView {
         )
     }
 
-    fn hud_bar(&self, cx: &mut Context<Self>) -> Div {
-        let bar = div()
-            .occlude()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_center()
-            .gap_1p5()
-            .p_1p5()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgba(0x151922F2))
-            .shadow_lg();
-        if self.hud.game_mode {
-            // The pointer is locked, so nothing here can be clicked.
-            return bar
-                .child(self.stats())
-                .children(self.desktop_badge())
-                .children(self.escape_pill());
+    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        // In game mode the pointer is locked, so nothing in the bar could be clicked.
+        if self.hud.collapsed || self.hud.game_mode {
+            self.collapsed_bar(cx).into_any_element()
+        } else {
+            self.full_bar(cx).into_any_element()
         }
-        let toggle_bar = hud_button(
-            "toggle-bar",
-            if self.hud.collapsed {
-                "Show controls"
-            } else {
-                "Hide"
-            },
-            ButtonKind::Secondary,
-        )
-        .track_focus(&self.hud_focus)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.hud.collapsed = !this.hud.collapsed;
-            this.hud.monitor_menu_open = false;
-            cx.notify();
-        }));
-        if self.hud.collapsed {
-            return bar
-                .child(self.stats())
-                .children(self.desktop_badge())
-                .children(self.escape_pill())
-                .child(toggle_bar);
-        }
+    }
 
-        let has = |capability| self.hud.capabilities.contains(capability);
-        let display = self.hud.streamed_display();
-        let capturing = self.hud.capture_hotkeys;
-        bar.when(!self.hud.displays.is_empty(), |bar| {
-            let name = display.map_or("Display", |display| display.name.as_str());
-            bar.child(
-                hud_button("displays", format!("{name} ▾"), ButtonKind::Secondary).on_click(
-                    cx.listener(|this, _, _, cx| {
+    fn collapsed_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let pill = glass()
+            .id("expand")
+            .debug_selector(|| "expand".into())
+            .track_focus(&self.hud_focus)
+            .role(Role::Button)
+            .aria_label("Expand toolbar")
+            .flex_none()
+            .h(px(24.))
+            .px_2()
+            .gap_1p5()
+            .rounded_full()
+            .cursor_pointer()
+            .text_size(px(11.))
+            .text_color(rgb(theme::MUTED))
+            .hover(|style| style.bg(rgb(theme::RAISED)))
+            .focus_visible(|style| style.border_color(rgb(0xFFFFFF)))
+            .child(dot(theme::ONLINE).size(px(6.)))
+            .children(self.hud.stats.map(|stats| format!("{:.0} fps", stats.fps)))
+            .children(self.desktop_badge().map(|badge| badge.py_0()))
+            .children(
+                self.hud
+                    .game_mode
+                    .then(|| format!("{ESCAPE_CHORD} to release")),
+            )
+            .child(icon(icons::CHEVRON_DOWN, 12., theme::MUTED))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.hud.collapsed = false;
+                cx.notify();
+            }));
+        with_tooltip(pill, "Expand toolbar")
+    }
+
+    fn full_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let groups = [
+            self.monitor_group(cx),
+            self.capture_group(cx),
+            self.tools_group(cx),
+            self.window_group(cx),
+        ];
+        let shown = groups.into_iter().filter(|group| !group.is_empty());
+        glass()
+            .id("toolbar")
+            .debug_selector(|| "toolbar".into())
+            // Beside the file drawer a small window has no room for all of it.
+            .max_w_full()
+            .overflow_x_scroll()
+            .flex_nowrap()
+            .h(px(36.))
+            .px_2()
+            .gap_1()
+            .rounded_xl()
+            .children(shown.enumerate().flat_map(|(index, group)| {
+                let divider = (index > 0).then(|| {
+                    div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(18.))
+                        .mx_1()
+                        .bg(rgba(theme::GLASS_BORDER))
+                        .into_any_element()
+                });
+                divider.into_iter().chain(group)
+            }))
+            .with_animation(
+                "expand-toolbar",
+                Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                |bar, progress| bar.opacity(progress),
+            )
+    }
+
+    fn monitor_group(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let streamed = self.hud.streamed_display();
+        let displays = &self.hud.displays;
+        let mut group = Vec::new();
+        if displays.len() > MAX_MONITOR_PILLS {
+            let number = displays
+                .iter()
+                .position(|display| streamed.is_some_and(|streamed| streamed.id == display.id))
+                .map(|index| (index + 1).to_string());
+            let name = streamed.map_or("Choose a display".into(), display_label);
+            let kind = on_or_quiet(self.hud.monitor_menu_open);
+            group.push(
+                icon_button("displays", icons::MONITOR, name, kind)
+                    .children(number)
+                    .child(icon(icons::CHEVRON_DOWN, 12., theme::MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.hud.monitor_menu_open = !this.hud.monitor_menu_open;
                         cx.notify();
-                    }),
-                ),
-            )
-        })
-        .when(has(Capabilities::AUTO_FOLLOW), |bar| {
-            let label = format!("Follow: {}", follow_mode_label(self.hud.follow_mode));
-            bar.child(
-                hud_button("follow", label, ButtonKind::Secondary).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let mode = this.hud.cycle_follow_mode();
-                        this.client.send(ClientCommand::SetFollowMode(mode));
-                        cx.notify();
-                    },
-                )),
-            )
-        })
-        .when(has(Capabilities::FULL_HOTKEY_CAPTURE), |bar| {
-            bar.child(
-                toggle("hotkeys", "Capture hotkeys", capturing)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_hotkeys(window, cx))),
-            )
-        })
-        .when(has(Capabilities::GAME_MODE), |bar| {
-            bar.child(
-                toggle("game-mode", "Game mode", false)
-                    .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx))),
-            )
-        })
-        .children(self.escape_pill())
-        .children(self.desktop_badge())
-        .when(has(Capabilities::REMOTE_UNLOCK_SAS), |bar| {
-            let kind = if self.hud.secure_desktop().is_some() {
-                ButtonKind::Primary
+                    }))
+                    .into_any_element(),
+            );
+        } else {
+            group.extend(displays.iter().enumerate().map(|(index, display)| {
+                let active = streamed.is_some_and(|streamed| streamed.id == display.id);
+                let kind = if active {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                };
+                let number = index + 1;
+                let id = display.id.clone();
+                icon_button(
+                    ("monitor", number),
+                    icons::MONITOR,
+                    display_label(display),
+                    kind,
+                )
+                .aria_selected(active)
+                .child(number.to_string())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_display(id.clone(), window, cx);
+                }))
+                .into_any_element()
+            }));
+        }
+        if self.hud.capabilities.contains(Capabilities::AUTO_FOLLOW) {
+            let mode = self.hud.follow_mode;
+            let label = follow_mode_label(mode);
+            group.push(
+                icon_button(
+                    "follow",
+                    icons::CROSSHAIR,
+                    format!("Auto-follow: {label}"),
+                    on_or_quiet(mode != FollowMode::Off),
+                )
+                // As wide as the longest label, so the button stays under the pointer.
+                .child(div().w(px(46.)).child(label))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let mode = this.hud.cycle_follow_mode();
+                    this.client.send(ClientCommand::SetFollowMode(mode));
+                    cx.notify();
+                }))
+                .into_any_element(),
+            );
+        }
+        group
+    }
+
+    fn capture_group(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let has = |capability| self.hud.capabilities.contains(capability);
+        let hotkeys = has(Capabilities::FULL_HOTKEY_CAPTURE).then(|| {
+            let on = self.hud.capture_hotkeys;
+            let name = if on {
+                format!("Capturing all OS hotkeys ({ESCAPE_CHORD} to release)")
             } else {
-                ButtonKind::Secondary
+                "Capture all OS hotkeys".into()
             };
-            bar.child(
-                hud_button("sas", "Ctrl+Alt+Del", kind).on_click(cx.listener(
-                    |this, _, window, cx| {
+            icon_toggle("hotkeys", icons::KEYBOARD, name, on)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_hotkeys(window, cx)))
+                .into_any_element()
+        });
+        let game_mode = has(Capabilities::GAME_MODE).then(|| {
+            let name = format!("Game Mode — Pointer Lock & raw input ({ESCAPE_CHORD} to exit)");
+            icon_toggle("game-mode", icons::GAMEPAD, name, self.hud.game_mode)
+                .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx)))
+                .into_any_element()
+        });
+        hotkeys.into_iter().chain(game_mode).collect()
+    }
+
+    fn tools_group(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let has = |capability| self.hud.capabilities.contains(capability);
+        let mut group = Vec::new();
+        if has(Capabilities::CLIPBOARD) {
+            let on = self.clipboard_enabled();
+            let name = if on {
+                "Clipboard sync: On"
+            } else {
+                "Clipboard sync: Off"
+            };
+            group.push(
+                icon_toggle("clipboard", icons::CLIPBOARD, name, on)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard(cx)))
+                    .into_any_element(),
+            );
+        }
+        let (path, name) = if self.muted.load(Relaxed) {
+            (icons::VOLUME_MUTED, "Unmute audio")
+        } else {
+            (icons::VOLUME, "Mute audio")
+        };
+        group.push(
+            icon_button("mute", path, name, ButtonKind::Secondary)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
+                .into_any_element(),
+        );
+        group.push(
+            icon_toggle("files", icons::FOLDER, "Files", self.hud.files_open)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx)))
+                .into_any_element(),
+        );
+        group.push(
+            icon_button(
+                "wake",
+                icons::SUN,
+                "Wake remote display",
+                ButtonKind::Secondary,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.client.send(ClientCommand::WakeDisplay);
+                this.back_to_screen(window, cx);
+            }))
+            .into_any_element(),
+        );
+        if has(Capabilities::REMOTE_UNLOCK_SAS) {
+            let secure = self.hud.secure_desktop();
+            let (name, kind) = match secure {
+                Some(state) => (format!("{state}: send Ctrl+Alt+Del"), ButtonKind::Warning),
+                None => ("Send Ctrl+Alt+Del".into(), ButtonKind::Secondary),
+            };
+            group.push(
+                icon_button("sas", icons::SHIELD_ALERT, name, kind)
+                    .when(secure.is_some(), |button| button.child("Ctrl+Alt+Del"))
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.client.send(ClientCommand::SendSas);
                         this.back_to_screen(window, cx);
-                    },
-                )),
+                    }))
+                    .into_any_element(),
+            );
+        } else {
+            group.extend(self.desktop_badge().map(IntoElement::into_any_element));
+        }
+        group
+    }
+
+    fn window_group(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (path, name) = if self.fullscreen {
+            (icons::MINIMIZE, "Exit fullscreen (Ctrl+Alt+Shift+F)")
+        } else {
+            (icons::MAXIMIZE, "Fullscreen (Ctrl+Alt+Shift+F)")
+        };
+        vec![
+            self.stats().into_any_element(),
+            icon_button("fullscreen", path, name, ButtonKind::Secondary)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx)))
+                .into_any_element(),
+            icon_button(
+                "collapse",
+                icons::CHEVRON_UP,
+                "Collapse toolbar",
+                ButtonKind::Secondary,
             )
-        })
-        .child(
-            hud_button("wake", "Wake Display", ButtonKind::Secondary).on_click(cx.listener(
-                |this, _, window, cx| {
-                    this.client.send(ClientCommand::WakeDisplay);
-                    this.back_to_screen(window, cx);
-                },
-            )),
-        )
-        .when(has(Capabilities::CLIPBOARD), |bar| {
-            bar.child(
-                toggle("clipboard", "Clipboard sync", self.clipboard_enabled())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard(cx))),
-            )
-        })
-        .child(
-            if self.muted.load(Relaxed) {
-                hud_button("mute", "Unmute", ButtonKind::On)
-            } else {
-                hud_button("mute", "Mute", ButtonKind::Secondary)
-            }
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
-        )
-        .child(
-            toggle("files", "Files", self.hud.files_open)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
-        )
-        .child(self.stats())
-        .child(
-            hud_button("disconnect", "Disconnect", ButtonKind::Danger)
-                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-        )
-        .child(toggle_bar)
+            .track_focus(&self.hud_focus)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.hud.collapsed = true;
+                this.hud.monitor_menu_open = false;
+                this.back_to_screen(window, cx);
+                cx.notify();
+            }))
+            .into_any_element(),
+            icon_button("disconnect", icons::POWER, "Disconnect", ButtonKind::Danger)
+                .on_click(|_, window, _| window.remove_window())
+                .into_any_element(),
+        ]
+    }
+
+    fn select_display(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.client.send(ClientCommand::SelectDisplay(id));
+        self.hud.monitor_menu_open = false;
+        self.back_to_screen(window, cx);
+        cx.notify();
     }
 
     fn toggle_files(&mut self, cx: &mut Context<Self>) {
@@ -928,8 +1101,7 @@ impl SessionView {
                     .enumerate()
                     .map(|(index, display)| {
                         let id = display.id.clone();
-                        let label =
-                            format!("{}  {}×{}", display.name, display.width, display.height);
+                        let label = format!("{}  {}", index + 1, display_label(display));
                         let kind = if streamed == Some(&display.id) {
                             ButtonKind::On
                         } else {
@@ -938,10 +1110,7 @@ impl SessionView {
                         button(("display", index), label, kind, true)
                             .justify_start()
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.client.send(ClientCommand::SelectDisplay(id.clone()));
-                                this.hud.monitor_menu_open = false;
-                                this.back_to_screen(window, cx);
-                                cx.notify();
+                                this.select_display(id.clone(), window, cx);
                             }))
                     }),
             )
@@ -950,7 +1119,11 @@ impl SessionView {
     fn overlay(&self, cx: &mut Context<Self>) -> Div {
         div()
             .absolute()
-            .top(px(12.))
+            .top(px(if self.hud.collapsed || self.hud.game_mode {
+                4.
+            } else {
+                10.
+            }))
             .left(px(12.))
             // The open drawer would cover the button that closes it.
             .right(px(if self.hud.files_open {
@@ -962,7 +1135,7 @@ impl SessionView {
             .flex_col()
             .items_center()
             .gap_2()
-            .child(self.hud_bar(cx))
+            .child(self.toolbar(cx))
             .when(self.hud.monitor_menu_open, |overlay| {
                 overlay.child(self.monitor_menu(cx))
             })
@@ -1004,9 +1177,13 @@ impl SessionView {
 }
 
 impl Render for SessionView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.is_live();
+        self.fullscreen = window.is_fullscreen();
         div()
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::shortcut))
+            .on_key_down(navigate_focus)
             .relative()
             .size_full()
             .overflow_hidden()
@@ -1259,26 +1436,36 @@ fn scroll_notches(delta: ScrollDelta, shift: bool) -> (f32, f32) {
     (-x, y)
 }
 
-/// Compact, so the whole toolbar fits one line at the default window size.
-fn hud_button(
-    id: &'static str,
-    label: impl Into<gpui::SharedString>,
-    kind: ButtonKind,
-) -> Stateful<Div> {
-    button(id, label, kind, true)
-        .debug_selector(|| id.into())
-        .h(px(28.))
-        .px_2()
-        .text_size(px(12.))
+fn glass() -> Div {
+    div()
+        .occlude()
+        .flex()
+        .items_center()
+        .border_1()
+        .border_color(rgba(theme::GLASS_BORDER))
+        .bg(rgba(theme::GLASS))
+        .shadow_md()
 }
 
-fn toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-    let kind = if on {
+fn on_or_quiet(on: bool) -> ButtonKind {
+    if on {
         ButtonKind::On
     } else {
         ButtonKind::Secondary
-    };
-    hud_button(id, label, kind).aria_toggled(if on { Toggled::True } else { Toggled::False })
+    }
+}
+
+fn icon_toggle(
+    id: &'static str,
+    path: &'static str,
+    name: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    icon_button(id, path, name, on_or_quiet(on)).aria_toggled(if on {
+        Toggled::True
+    } else {
+        Toggled::False
+    })
 }
 
 fn to_rect(bounds: Bounds<Pixels>) -> Rect {
@@ -1303,8 +1490,7 @@ mod tests {
 
     use gpui::{point, FileDropEvent, Modifiers, TestAppContext, VisualTestContext};
     use iris_input_capture::{CaptureError, WindowHandle};
-    use iris_proto::protocol::DesktopState;
-    use iris_proto::protocol::InputMode;
+    use iris_proto::protocol::{DesktopState, DisplayInfo, InputMode};
 
     use super::*;
     use crate::capture_bridge::Capture;
@@ -1541,11 +1727,6 @@ mod tests {
     #[gpui::test]
     fn the_toolbar_wakes_and_unlocks_the_host(cx: &mut TestAppContext) {
         let (view, mut receiver, cx) = live_view(None, cx);
-        view.update(cx, |view, cx| {
-            view.hud.collapsed = false;
-            view.hud.capabilities = Capabilities::REMOTE_UNLOCK_SAS;
-            cx.notify();
-        });
         for (state, marked) in [
             (DesktopState::UserDesktop, false),
             (DesktopState::LockScreen, true),
@@ -1559,6 +1740,12 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(cx.debug_bounds("desktop-badge").is_some(), marked);
         }
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            view.hud.capabilities = Capabilities::REMOTE_UNLOCK_SAS;
+            cx.notify();
+        });
+        cx.run_until_parked();
         for (button, command) in [
             ("wake", ClientCommand::WakeDisplay),
             ("sas", ClientCommand::SendSas),
@@ -1834,28 +2021,158 @@ mod tests {
     }
 
     #[gpui::test]
-    fn leaving_or_ending_the_session_drops_the_capture(cx: &mut TestAppContext) {
-        type End = fn(&mut SessionView, &mut Window, &mut Context<SessionView>);
-        let ends: [End; 3] = [
-            |view, window, cx| {
-                // The app's navigation takes the focus first.
-                cx.focus_handle().focus(window, cx);
-                view.leave(window, cx);
-            },
-            |view, _, cx| view.close(cx),
-            |view, _, cx| view.ended("gone".into(), cx),
-        ];
-        for (end, game) in ends.into_iter().flat_map(|end| [(end, false), (end, true)]) {
+    fn closing_or_ending_the_session_drops_the_capture(cx: &mut TestAppContext) {
+        for (close, game) in [(false, false), (false, true), (true, false), (true, true)] {
             let capture = FakeCapture::default();
             let (view, mut receiver, cx) = capturing_view(true, game, &capture, cx);
-            view.update_in(cx, end);
-            assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+            if close {
+                // Only the window keeps the view, as in the app.
+                drop(view);
+                cx.update(|window, _| window.remove_window());
+            } else {
+                view.update(cx, |view, cx| view.ended("gone".into(), cx));
+                assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+            }
+            cx.run_until_parked();
             assert_eq!(capture.take().last(), Some(&CaptureCall::Dropped));
             let sent = commands(&mut receiver);
             for command in released(InputMode::Desktop) {
                 assert!(sent.contains(&command), "{sent:?}");
             }
+            assert_eq!(sent.contains(&ClientCommand::Disconnect), close);
         }
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn numbered_pills_switch_monitors(cx: &mut TestAppContext) {
+        let displays = |count: usize| -> Vec<_> {
+            (1..=count)
+                .map(|number| DisplayInfo {
+                    id: format!("id{number}"),
+                    name: format!("Display {number}"),
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    scale_factor: 1.0,
+                    is_primary: number == 1,
+                })
+                .collect()
+        };
+        let (view, mut receiver, cx) = live_view(None, cx);
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            view.hud.displays = displays(MAX_MONITOR_PILLS);
+            cx.notify();
+        });
+        click("monitor-2", cx);
+        let second = ClientCommand::SelectDisplay("id2".into());
+        assert!(commands(&mut receiver).contains(&second));
+        assert!(cx.debug_bounds("monitor-6").is_some());
+        assert!(cx.debug_bounds("displays").is_none());
+
+        view.update(cx, |view, cx| {
+            view.hud.displays = displays(MAX_MONITOR_PILLS + 1);
+            cx.notify();
+        });
+        click("displays", cx);
+        assert!(cx.debug_bounds("monitor-1").is_none());
+        assert!(view.read_with(cx, |view, _| view.hud.monitor_menu_open));
+    }
+
+    #[gpui::test]
+    fn the_toolbar_collapses_to_a_pill_and_back(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, _commands, cx) = capturing_view(false, false, &capture, cx);
+        let shown = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            ["toolbar", "expand"].map(|selector| cx.debug_bounds(selector).is_some())
+        };
+        assert_eq!(shown(cx), [false, true]);
+        click("expand", cx);
+        assert_eq!(shown(cx), [true, false]);
+        view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
+        assert_eq!(shown(cx), [false, true]);
+        captured(&view, CapturedEvent::EscapeChordTriggered, cx);
+        assert_eq!(shown(cx), [true, false]);
+        click("collapse", cx);
+        assert_eq!(shown(cx), [false, true]);
+        // Typing goes on where it was.
+        assert!(view.read_with(cx, |view, _| view.input_active));
+    }
+
+    /// Every control is there, at the smallest size the window can have.
+    #[gpui::test]
+    fn the_toolbar_fits_a_small_window(cx: &mut TestAppContext) {
+        let (view, _commands, cx) = live_view(None, cx);
+        cx.simulate_resize(gpui::size(px(860.), px(520.)));
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            view.hud.capabilities = Capabilities(u32::MAX);
+            view.hud.desktop_state = DesktopState::SecureUac;
+            view.hud.displays = (0..3)
+                .map(|number| DisplayInfo {
+                    id: number.to_string(),
+                    name: "Display".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: 1.0,
+                    is_primary: number == 0,
+                })
+                .collect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bar = cx.debug_bounds("toolbar").unwrap();
+        let last = cx.debug_bounds("disconnect").unwrap();
+        assert!(last.right() <= bar.right(), "{last:?} is outside {bar:?}");
+        assert!(bar.left() >= px(0.) && bar.right() <= px(860.));
+    }
+
+    #[gpui::test]
+    fn fullscreen_toggles_from_the_toolbar_and_the_keyboard(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.hud.collapsed = false;
+            view.back_to_screen(window, cx);
+        });
+        let fullscreen = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.fullscreen)
+        };
+        click("fullscreen", cx);
+        assert!(fullscreen(cx));
+        commands(&mut receiver);
+        cx.simulate_keystrokes("ctrl-alt-shift-f");
+        assert!(!fullscreen(cx));
+        // The host does not get the F.
+        assert_eq!(sent(&mut receiver), []);
+        // Also away from the screen.
+        view.update_in(cx, |view, window, cx| view.hud_focus.focus(window, cx));
+        cx.simulate_keystrokes("ctrl-alt-shift-f");
+        assert!(fullscreen(cx));
+    }
+
+    #[gpui::test]
+    fn disconnect_closes_the_window(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            cx.notify();
+        });
+        drop(view);
+        click("disconnect", cx);
+        assert!(cx.windows().is_empty());
+        assert!(commands(&mut receiver).contains(&ClientCommand::Disconnect));
     }
 
     /// On Windows the window still sees the clicks that the capture reports.

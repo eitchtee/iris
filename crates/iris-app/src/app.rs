@@ -1,45 +1,56 @@
-//! Window, navigation rail and the wiring between views.
+//! The main window with its navigation rail, and a window for each session.
 
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, rgb, size, Bounds, Context, Div, Entity, FocusHandle, FontWeight,
-    KeyDownEvent, Role, SharedString, Stateful, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size, AnyWindowHandle, App, Bounds, Context, Div, ElementId, Entity,
+    FocusHandle, FontWeight, Role, SharedString, Stateful, Subscription, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowId, WindowOptions,
 };
 use tokio::runtime::Handle;
 
+use crate::icons::IrisAssets;
 use crate::integration::Integrations;
 use crate::state::Store;
 use crate::text_input;
-use crate::ui::{dot, muted, theme};
+use crate::ui::{dot, muted, navigate_focus, theme, window_frame};
 use crate::views::devices::{ConnectRequested, DevicesView, SessionTarget};
 use crate::views::host::{status_color, HostView};
-use crate::views::session::{SessionEnv, SessionEvent, SessionView};
+use crate::views::session::{session_title, SessionEnv, SessionEvent, SessionView};
 
-/// Opens the window and runs until it is closed.
+/// Opens the main window and runs until every window is closed.
 ///
 /// A host backend must use the identity from the same `store`: the UI shows its device ID.
 pub fn run(store: Store, runtime: Handle, integrations: Integrations) {
-    gpui_platform::application().run(move |cx| {
+    let application = gpui_platform::application().with_assets(IrisAssets);
+    application.run(move |cx| {
         text_input::bind_keys(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(820.), px(520.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Iris".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        cx.open_window(options, move |window, cx| {
+        // Sessions go on without the main window.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.open_window(window_options("Iris", cx), move |window, cx| {
             cx.new(|cx| Root::new(store, integrations, runtime, window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+fn window_options(title: impl Into<SharedString>, cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(860.), px(520.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 enum Root {
@@ -73,20 +84,10 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(rgb(theme::BACKGROUND))
-            .text_color(rgb(theme::TEXT))
-            .text_size(px(14.))
-            .font_family(if cfg!(target_os = "macos") {
-                ".SystemUIFont"
-            } else {
-                "Segoe UI"
-            })
-            .map(|root| match self {
-                Self::Ready(app) => root.child(app.clone()),
-                Self::Failed(error) => root.p_8().child(error.clone()),
-            })
+        window_frame().map(|root| match self {
+            Self::Ready(app) => root.child(app.clone()),
+            Self::Failed(error) => root.p_8().child(error.clone()),
+        })
     }
 }
 
@@ -94,12 +95,27 @@ impl Render for Root {
 enum Tab {
     Devices,
     Host,
-    Session,
 }
 
-struct Session {
-    view: Entity<SessionView>,
-    _subscriptions: [Subscription; 2],
+/// The root of a session's window.
+struct SessionWindow(Entity<SessionView>);
+
+impl Render for SessionWindow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        window_frame().child(self.0.clone())
+    }
+}
+
+struct OpenSession {
+    address: String,
+    /// `None` while the window is opening.
+    window: Option<SessionHandle>,
+}
+
+struct SessionHandle {
+    window: AnyWindowHandle,
+    view: WeakEntity<SessionView>,
+    _subscription: Subscription,
 }
 
 struct IrisApp {
@@ -107,9 +123,9 @@ struct IrisApp {
     tab: Tab,
     devices: Entity<DevicesView>,
     host: Entity<HostView>,
-    session: Option<Session>,
+    sessions: Vec<OpenSession>,
     focus: FocusHandle,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl IrisApp {
@@ -135,90 +151,110 @@ impl IrisApp {
         focus.focus(window, cx);
         Self {
             _subscriptions: [
-                cx.subscribe_in(&devices, window, |this, _, event, window, cx| {
-                    let ConnectRequested(target) = event;
-                    this.open_session(target.clone(), window, cx);
+                cx.subscribe(&devices, |this, _, ConnectRequested(target), cx| {
+                    this.open_session(target.clone(), cx);
                 }),
                 // The rail shows the sharing status.
                 cx.observe(&host, |_, _, cx| cx.notify()),
+                cx.on_window_closed({
+                    let app = cx.weak_entity();
+                    move |cx, closed| {
+                        let _ = app.update(cx, |app, cx| app.window_closed(closed, cx));
+                    }
+                }),
             ],
             env: Rc::new(env),
             tab: Tab::Devices,
             devices,
             host,
-            session: None,
+            sessions: Vec::new(),
             focus,
         }
     }
 
-    /// Replaces the session that is open, which ends it.
-    fn open_session(&mut self, target: SessionTarget, window: &mut Window, cx: &mut Context<Self>) {
-        let env = self.env.clone();
-        let view = cx.new(|cx| SessionView::new(env, target, window, cx));
-        self.session = Some(Session {
-            _subscriptions: [
-                cx.subscribe_in(&view, window, Self::session_event),
-                // The rail hides while the session is immersive.
-                cx.observe(&view, |_, _, cx| cx.notify()),
-            ],
-            view,
+    /// Opens a window for the session, or brings the one with the same address to the front.
+    fn open_session(&mut self, target: SessionTarget, cx: &mut Context<Self>) {
+        let mut sessions = self.sessions.iter();
+        if let Some(open) = sessions.find(|open| open.address == target.address) {
+            if let Some(handle) = &open.window {
+                activate(handle.window, cx);
+            }
+            return;
+        }
+        let address = target.address.clone();
+        self.sessions.push(OpenSession {
+            address: address.clone(),
+            window: None,
         });
-        self.show(Tab::Session, window, cx);
+        let app = cx.weak_entity();
+        let env = self.env.clone();
+        let options = window_options(session_title(&target.name), cx);
+        let opening = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| SessionView::new(env, target, window, cx));
+            let handle = window.window_handle();
+            // Fails if the main window was closed meanwhile; the session needs no one else.
+            let _ = app.update(cx, |app, cx| app.session_opened(&view, handle, cx));
+            cx.new(|_| SessionWindow(view))
+        });
+        cx.spawn(async move |this, cx| {
+            let Err(error) = opening.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.sessions.retain(|open| open.address != address);
+                this.devices.update(cx, |devices, cx| {
+                    devices.fail(format!("Could not open a window: {error}"), cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn session_opened(
+        &mut self,
+        view: &Entity<SessionView>,
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let address = &view.read(cx).target().address;
+        let mut sessions = self.sessions.iter_mut();
+        let Some(open) = sessions.find(|open| open.address == *address) else {
+            return;
+        };
+        open.window = Some(SessionHandle {
+            window,
+            view: view.downgrade(),
+            _subscription: cx.subscribe(view, Self::session_event),
+        });
+        cx.notify();
+    }
+
+    fn window_closed(&mut self, closed: WindowId, cx: &mut Context<Self>) {
+        self.sessions.retain(|open| {
+            let window = open.window.as_ref().map(|handle| handle.window.window_id());
+            window != Some(closed)
+        });
+        cx.notify();
     }
 
     fn session_event(
         &mut self,
-        session: &Entity<SessionView>,
+        session: Entity<SessionView>,
         event: &SessionEvent,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            SessionEvent::Connected(host) => {
-                let address = session.read(cx).target().address.clone();
-                self.devices.update(cx, |devices, cx| {
-                    devices.remember(address, host, cx);
-                });
-                if self.tab == Tab::Session {
-                    session.update(cx, |session, cx| session.back_to_screen(window, cx));
-                }
-            }
-            SessionEvent::Closed => {
-                self.session = None;
-                self.show(Tab::Devices, window, cx);
-            }
+        if let SessionEvent::Connected(host) = event {
+            let address = session.read(cx).target().address.clone();
+            self.devices.update(cx, |devices, cx| {
+                devices.remember(address, host, cx);
+            });
         }
+        // The rail shows names and which sessions are live.
+        cx.notify();
     }
 
     fn show(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
-        // Also takes the keyboard away from a session that is no longer visible.
         self.focus.focus(window, cx);
-        if let Some(session) = &self.session {
-            let view = session.view.clone();
-            view.update(cx, |session, cx| match tab {
-                Tab::Session => session.back_to_screen(window, cx),
-                Tab::Devices | Tab::Host => session.leave(window, cx),
-            });
-        }
         cx.notify();
-    }
-
-    fn navigate_focus(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.keystroke.key != "tab" {
-            return;
-        }
-        if event.keystroke.modifiers.shift {
-            window.focus_prev(cx);
-        } else {
-            window.focus_next(cx);
-        }
-        cx.stop_propagation();
     }
 
     fn rail(&self, cx: &mut Context<Self>) -> Div {
@@ -258,17 +294,7 @@ impl IrisApp {
             )
             .child(self.tab("tab-devices", "Devices", Tab::Devices, cx))
             .child(self.tab("tab-host", "Share this device", Tab::Host, cx))
-            .children(self.session.as_ref().map(|session| {
-                let session = session.view.read(cx);
-                let color = if session.is_live() {
-                    theme::ONLINE
-                } else {
-                    theme::FAINT
-                };
-                self.tab("tab-session", "Active session", Tab::Session, cx)
-                    .child(div().flex_1())
-                    .child(dot(color))
-            }))
+            .children(self.open_sessions(cx))
             .child(div().flex_1())
             .child(self.host_pill(cx))
     }
@@ -289,6 +315,38 @@ impl IrisApp {
             })
             .child(label)
             .on_click(cx.listener(move |this, _, window, cx| this.show(tab, window, cx)))
+    }
+
+    fn open_sessions(&self, cx: &App) -> Option<Div> {
+        let handles = self.sessions.iter().filter_map(|open| open.window.as_ref());
+        let items: Vec<_> = handles
+            .filter_map(|handle| Some((handle.window, handle.view.upgrade()?)))
+            .enumerate()
+            .map(|(index, (window, view))| {
+                let session = view.read(cx);
+                let name = session.target().name.clone();
+                rail_item(("open-session", index), name.clone())
+                    .role(Role::Button)
+                    .aria_description(session.target().address.clone())
+                    .debug_selector(|| format!("open-session-{index}"))
+                    .child(dot(if session.is_live() {
+                        theme::ONLINE
+                    } else {
+                        theme::FAINT
+                    }))
+                    .child(div().min_w_0().truncate().child(name))
+                    .on_click(move |_, _, cx| activate(window, cx))
+            })
+            .collect();
+        (!items.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pt_4()
+                .child(muted("Open sessions").px_3())
+                .children(items)
+        })
     }
 
     fn host_pill(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -314,7 +372,12 @@ impl IrisApp {
     }
 }
 
-fn rail_item(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+fn activate(window: AnyWindowHandle, cx: &mut App) {
+    // Fails only for a window that is closing, which leaves nothing to show.
+    let _ = window.update(cx, |_, window, _| window.activate_window());
+}
+
+fn rail_item(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .aria_label(label)
@@ -336,20 +399,98 @@ fn rail_item(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> 
 
 impl Render for IrisApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let session = self.session.as_ref().filter(|_| self.tab == Tab::Session);
-        let immersive = session.is_some_and(|session| session.view.read(cx).immersive());
-        let content = match (self.tab, session) {
-            (_, Some(session)) => session.view.clone().into_any_element(),
-            (Tab::Host, _) => self.host.clone().into_any_element(),
-            _ => self.devices.clone().into_any_element(),
+        let content = match self.tab {
+            Tab::Devices => self.devices.clone().into_any_element(),
+            Tab::Host => self.host.clone().into_any_element(),
         };
         div()
             .id("app")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::navigate_focus))
+            .on_key_down(navigate_focus)
             .size_full()
             .flex()
-            .when(!immersive, |app| app.child(self.rail(cx)))
+            .child(self.rail(cx))
             .child(div().flex_1().h_full().min_w_0().child(content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    #[gpui::test]
+    fn every_host_gets_a_window_of_its_own(cx: &mut TestAppContext) {
+        // It never runs what it is given, so the sessions stay at "Connecting".
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let main = cx
+            .add_window(|window, cx| Root::new(store, Integrations::default(), handle, window, cx));
+        let app = main
+            .read_with(cx, |root, _| match root {
+                Root::Ready(app) => app.clone(),
+                Root::Failed(error) => panic!("{error}"),
+            })
+            .unwrap();
+        let connect = |name: &str, cx: &mut TestAppContext| {
+            let target = SessionTarget {
+                name: name.into(),
+                address: format!("{name}:7890"),
+                pinned_cert: None,
+            };
+            let devices = app.read_with(cx, |app, _| app.devices.clone());
+            devices.update(cx, |_, cx| cx.emit(ConnectRequested(target)));
+        };
+        let window_of = |index: usize, cx: &TestAppContext| {
+            app.read_with(cx, |app, _| {
+                app.sessions[index].window.as_ref().unwrap().window
+            })
+        };
+
+        // The second request for `desk` comes before its window is there.
+        for name in ["desk", "desk", "attic"] {
+            connect(name, cx);
+        }
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 3);
+        let (desk, attic) = (window_of(0, cx), window_of(1, cx));
+        connect("desk", cx);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 3);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(desk));
+
+        let mut rail = VisualTestContext::from_window(main.into(), cx);
+        let entry = rail.debug_bounds("open-session-1").unwrap();
+        rail.simulate_click(entry.center(), Modifiers::none());
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(attic));
+
+        // Closed by the user, then opened again.
+        desk.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(window_of(0, cx), attic);
+        assert!(app.read_with(cx, |app, _| app.sessions.len() == 1));
+        connect("desk", cx);
+        cx.run_until_parked();
+        let desk = window_of(1, cx);
+
+        // Sessions outlive the main window.
+        drop(app);
+        main.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        for window in [desk, attic] {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
     }
 }
