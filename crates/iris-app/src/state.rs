@@ -1,0 +1,623 @@
+//! Persisted settings and UI state that needs no window to test.
+
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use iris_input_capture::CaptureMode;
+use iris_proto::auth::{DeviceId, DeviceIdentity};
+use iris_proto::protocol::{
+    Capabilities, DesktopState, DisplayInfo, FollowMode, InputMode, VideoCodec,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use crate::client::ClientEvent;
+
+pub const DEFAULT_PORT: u16 = 7890;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Port this device listens on while sharing.
+    pub host_port: u16,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            host_port: DEFAULT_PORT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOs {
+    #[serde(rename = "macos")]
+    MacOs,
+    Windows,
+}
+
+impl HostOs {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MacOs => "macOS",
+            Self::Windows => "Windows",
+        }
+    }
+}
+
+/// A host this device has been accepted by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDevice {
+    pub name: String,
+    /// `None` until discovery or the host's capabilities tell.
+    pub os: Option<HostOs>,
+    /// Normalized `host:port`.
+    pub address: String,
+    /// SHA-256 of the TLS certificate trusted on first use.
+    pub cert_sha256: [u8; 32],
+}
+
+/// Adds `device`, replacing the entry with the same address.
+pub fn upsert_device(devices: &mut Vec<SavedDevice>, device: SavedDevice) {
+    match devices.iter_mut().find(|d| d.address == device.address) {
+        Some(existing) => {
+            let os = device.os.or(existing.os);
+            *existing = SavedDevice { os, ..device };
+        }
+        None => devices.push(device),
+    }
+}
+
+/// Files in the OS configuration directory.
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn open_default() -> io::Result<Self> {
+        let base = dirs::config_dir()
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no configuration directory"))?;
+        Ok(Self::at(base.join("Iris")))
+    }
+
+    pub fn at(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn load_config(&self) -> io::Result<AppConfig> {
+        self.load("config.json")
+    }
+
+    pub fn save_config(&self, config: &AppConfig) -> io::Result<()> {
+        self.save("config.json", config)
+    }
+
+    pub fn load_devices(&self) -> io::Result<Vec<SavedDevice>> {
+        self.load("saved_devices.json")
+    }
+
+    pub fn save_devices(&self, devices: &[SavedDevice]) -> io::Result<()> {
+        self.save("saved_devices.json", devices)
+    }
+
+    /// Never replaces a damaged file: a new identity would lose every pairing.
+    //
+    // shortcut: the key is a file only this OS user can read, move it to the OS keychain when
+    // other processes of the same user are in the threat model.
+    pub fn load_or_create_identity(&self) -> io::Result<DeviceIdentity> {
+        let path = self.dir.join("identity.key");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let secret = bytes.as_slice().try_into().map_err(|_| {
+                    io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("{} is damaged", path.display()),
+                    )
+                })?;
+                Ok(DeviceIdentity::from_secret_bytes(secret))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let identity = DeviceIdentity::generate();
+                self.write(&path, &identity.secret_bytes())?;
+                Ok(identity)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A missing file gives the default. An unreadable one is set aside, so that the next save
+    /// cannot destroy it, and reported.
+    fn load<T: DeserializeOwned + Default>(&self, name: &str) -> io::Result<T> {
+        let path = self.dir.join(name);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(T::default()),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_slice(&bytes).map_err(|error| {
+            let aside = path.with_extension("json.damaged");
+            let kept = match fs::rename(&path, &aside) {
+                Ok(()) => format!("kept as {}", aside.display()),
+                Err(error) => format!("could not be set aside: {error}"),
+            };
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{name} is damaged ({error}); {kept}"),
+            )
+        })
+    }
+
+    fn save<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> io::Result<()> {
+        self.write(&self.dir.join(name), &serde_json::to_vec_pretty(value)?)
+    }
+
+    /// Writes beside the target and renames, so a crash leaves the old file.
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let temp = path.with_extension("tmp");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temp, path)
+    }
+}
+
+/// What the session toolbar shows and which input mode it asks for.
+#[derive(Debug, Clone)]
+pub struct SessionHudState {
+    pub collapsed: bool,
+    pub monitor_menu_open: bool,
+    pub files_open: bool,
+    pub displays: Vec<DisplayInfo>,
+    /// Set by `DisplayChanged`; until then the host streams its primary display.
+    streamed_display: Option<String>,
+    pub follow_mode: FollowMode,
+    pub capture_hotkeys: bool,
+    pub game_mode: bool,
+    pub clipboard_sync: bool,
+    /// Features both peers support.
+    pub capabilities: Capabilities,
+    pub desktop_state: DesktopState,
+    pub stats: Option<StreamStats>,
+    pub rtt_ms: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamStats {
+    pub fps: f32,
+    pub bitrate_kbps: u32,
+    pub codec: VideoCodec,
+}
+
+impl Default for SessionHudState {
+    fn default() -> Self {
+        Self {
+            collapsed: false,
+            monitor_menu_open: false,
+            files_open: false,
+            displays: Vec::new(),
+            streamed_display: None,
+            follow_mode: FollowMode::Off,
+            capture_hotkeys: false,
+            game_mode: false,
+            clipboard_sync: true,
+            capabilities: Capabilities::default(),
+            desktop_state: DesktopState::Unknown,
+            stats: None,
+            rtt_ms: None,
+        }
+    }
+}
+
+impl SessionHudState {
+    pub fn apply(&mut self, event: &ClientEvent) {
+        match event {
+            ClientEvent::Connected(host) => self.capabilities = host.capabilities,
+            ClientEvent::DisplayList(displays) => self.displays = displays.clone(),
+            ClientEvent::DisplayChanged(display) => {
+                self.streamed_display = Some(display.id.clone());
+                match self.displays.iter_mut().find(|d| d.id == display.id) {
+                    Some(known) => *known = display.clone(),
+                    None => self.displays.push(display.clone()),
+                }
+            }
+            ClientEvent::Pong { rtt_ms } => self.rtt_ms = Some(*rtt_ms),
+            ClientEvent::StreamStats(stats) => self.stats = Some(*stats),
+            ClientEvent::DesktopStateChanged(state) => self.desktop_state = *state,
+            _ => {}
+        }
+    }
+
+    pub fn streamed_display(&self) -> Option<&DisplayInfo> {
+        match &self.streamed_display {
+            Some(id) => self.displays.iter().find(|d| d.id == *id),
+            None => self.displays.iter().find(|d| d.is_primary),
+        }
+    }
+
+    pub fn cycle_follow_mode(&mut self) -> FollowMode {
+        self.follow_mode = match self.follow_mode {
+            FollowMode::Off => FollowMode::Cursor,
+            FollowMode::Cursor => FollowMode::ActiveWindow,
+            FollowMode::ActiveWindow => FollowMode::Both,
+            FollowMode::Both => FollowMode::Off,
+        };
+        self.follow_mode
+    }
+
+    /// The pointer is locked in game mode, so nothing clickable stays open.
+    pub fn enter_game_mode(&mut self) {
+        self.game_mode = true;
+        self.monitor_menu_open = false;
+        self.files_open = false;
+    }
+
+    /// The escape chord, or capture failing to start, gives all input back to this device.
+    pub fn release_capture(&mut self) {
+        self.capture_hotkeys = false;
+        self.game_mode = false;
+    }
+
+    pub fn capture_mode(&self) -> CaptureMode {
+        if self.game_mode {
+            CaptureMode::GameMode
+        } else if self.capture_hotkeys {
+            CaptureMode::HotkeysOnly
+        } else {
+            CaptureMode::Disabled
+        }
+    }
+
+    pub fn input_mode(&self) -> InputMode {
+        if self.game_mode {
+            InputMode::Game
+        } else {
+            InputMode::Desktop
+        }
+    }
+}
+
+pub fn follow_mode_label(mode: FollowMode) -> &'static str {
+    match mode {
+        FollowMode::Off => "Off",
+        FollowMode::Cursor => "Cursor",
+        FollowMode::ActiveWindow => "Active window",
+        FollowMode::Both => "Both",
+    }
+}
+
+/// A client asking to pair, or already trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerInfo {
+    pub name: String,
+    pub public_key: [u8; 32],
+}
+
+impl PeerInfo {
+    pub fn device_id(&self) -> DeviceId {
+        DeviceId::from_public_key(&self.public_key)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostStatus {
+    #[default]
+    Stopped,
+    Starting,
+    Listening {
+        port: u16,
+    },
+}
+
+/// Reported by the host backend on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsReadiness {
+    pub service_running: bool,
+    pub remote_unlock: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEvent {
+    Listening {
+        port: u16,
+    },
+    Stopped,
+    Failed(String),
+    Viewers(usize),
+    PairingRequested(PeerInfo),
+    /// The client gave up before anyone answered.
+    PairingCancelled {
+        public_key: [u8; 32],
+    },
+    TrustedClients(Vec<PeerInfo>),
+    WindowsReadiness(WindowsReadiness),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HostPanelState {
+    pub status: HostStatus,
+    pub viewers: usize,
+    pub pending: Vec<PeerInfo>,
+    pub trusted: Vec<PeerInfo>,
+    pub windows_readiness: Option<WindowsReadiness>,
+    pub error: Option<String>,
+}
+
+impl HostPanelState {
+    pub fn starting(&mut self) {
+        self.status = HostStatus::Starting;
+        self.error = None;
+    }
+
+    pub fn apply(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::Listening { port } => self.status = HostStatus::Listening { port },
+            HostEvent::Stopped => self.stopped(),
+            HostEvent::Failed(error) => {
+                self.stopped();
+                self.error = Some(error);
+            }
+            HostEvent::Viewers(viewers) => self.viewers = viewers,
+            HostEvent::PairingRequested(peer) => {
+                self.take_pending(&peer.public_key);
+                self.pending.push(peer);
+            }
+            HostEvent::PairingCancelled { public_key } => {
+                self.take_pending(&public_key);
+            }
+            HostEvent::TrustedClients(trusted) => self.trusted = trusted,
+            HostEvent::WindowsReadiness(readiness) => self.windows_readiness = Some(readiness),
+        }
+    }
+
+    pub fn take_pending(&mut self, public_key: &[u8; 32]) -> Option<PeerInfo> {
+        let index = self
+            .pending
+            .iter()
+            .position(|p| p.public_key == *public_key)?;
+        Some(self.pending.remove(index))
+    }
+
+    fn stopped(&mut self) {
+        self.status = HostStatus::Stopped;
+        self.viewers = 0;
+        self.pending.clear();
+    }
+
+    pub fn status_label(&self) -> String {
+        match self.status {
+            HostStatus::Stopped => "Stopped".into(),
+            HostStatus::Starting => "Starting…".into(),
+            HostStatus::Listening { port } if self.viewers == 0 => format!("Listening on :{port}"),
+            HostStatus::Listening { .. } => format!("Connected viewers: {}", self.viewers),
+        }
+    }
+}
+
+/// Rectangle in window pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    /// Largest centred rectangle with the picture's aspect ratio. `None` if either is empty.
+    pub fn fit(self, picture_width: u32, picture_height: u32) -> Option<Self> {
+        if picture_width == 0 || picture_height == 0 || self.width <= 0.0 || self.height <= 0.0 {
+            return None;
+        }
+        let (picture_width, picture_height) = (picture_width as f32, picture_height as f32);
+        let scale = (self.width / picture_width).min(self.height / picture_height);
+        let (width, height) = (picture_width * scale, picture_height * scale);
+        Some(Self {
+            x: self.x + (self.width - width) / 2.0,
+            y: self.y + (self.height - height) / 2.0,
+            width,
+            height,
+        })
+    }
+
+    /// Maps a window position to 0.0–1.0 on each axis. Positions on the black bars give `None`,
+    /// or the nearest edge with `clamp`, which keeps drags alive.
+    pub fn normalize(self, x: f32, y: f32, clamp: bool) -> Option<(f32, f32)> {
+        let position = ((x - self.x) / self.width, (y - self.y) / self.height);
+        let inside = |v: f32| (0.0..=1.0).contains(&v);
+        if clamp {
+            Some((position.0.clamp(0.0, 1.0), position.1.clamp(0.0, 1.0)))
+        } else {
+            (inside(position.0) && inside(position.1)).then_some(position)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(address: &str, os: Option<HostOs>) -> SavedDevice {
+        SavedDevice {
+            name: "Desk".into(),
+            os,
+            address: address.into(),
+            cert_sha256: [7; 32],
+        }
+    }
+
+    fn display(id: &str, is_primary: bool) -> DisplayInfo {
+        DisplayInfo {
+            id: id.into(),
+            name: id.into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary,
+        }
+    }
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("new"));
+        assert_eq!(store.load_config().unwrap(), AppConfig::default());
+        assert!(store.load_devices().unwrap().is_empty());
+
+        let config = AppConfig { host_port: 9000 };
+        let devices = vec![device("a:1", Some(HostOs::MacOs)), device("b:2", None)];
+        store.save_config(&config).unwrap();
+        store.save_devices(&devices).unwrap();
+        let id = store.load_or_create_identity().unwrap().device_id();
+
+        assert_eq!(store.load_config().unwrap(), config);
+        assert_eq!(store.load_devices().unwrap(), devices);
+        assert_eq!(store.load_or_create_identity().unwrap().device_id(), id);
+    }
+
+    #[test]
+    fn damaged_files_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        fs::write(dir.path().join("saved_devices.json"), "[{").unwrap();
+        fs::write(dir.path().join("identity.key"), "short").unwrap();
+
+        assert!(store.load_devices().is_err());
+        store.save_devices(&[]).unwrap();
+        let aside = dir.path().join("saved_devices.json.damaged");
+        assert_eq!(fs::read(aside).unwrap(), b"[{");
+
+        assert!(store.load_or_create_identity().is_err());
+        assert_eq!(fs::read(dir.path().join("identity.key")).unwrap(), b"short");
+    }
+
+    #[test]
+    fn reconnecting_updates_the_entry_and_keeps_a_known_os() {
+        let mut devices = vec![device("a:1", Some(HostOs::MacOs))];
+        let renamed = SavedDevice {
+            name: "Renamed".into(),
+            ..device("a:1", None)
+        };
+        upsert_device(&mut devices, renamed);
+        upsert_device(&mut devices, device("b:2", None));
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].name, "Renamed");
+        assert_eq!(devices[0].os, Some(HostOs::MacOs));
+    }
+
+    #[test]
+    fn hud_tracks_the_streamed_display() {
+        let mut hud = SessionHudState::default();
+        hud.apply(&ClientEvent::DisplayList(vec![
+            display("left", false),
+            display("main", true),
+        ]));
+        assert_eq!(hud.streamed_display().unwrap().id, "main");
+        hud.apply(&ClientEvent::DisplayChanged(display("left", false)));
+        assert_eq!(hud.streamed_display().unwrap().id, "left");
+        hud.apply(&ClientEvent::DisplayChanged(display("new", false)));
+        assert_eq!(hud.displays.len(), 3);
+        // Unplugged: the host has not said yet what it streams instead.
+        hud.apply(&ClientEvent::DisplayList(vec![display("main", true)]));
+        assert!(hud.streamed_display().is_none());
+    }
+
+    #[test]
+    fn hud_capture_transitions() {
+        let mut hud = SessionHudState {
+            files_open: true,
+            capture_hotkeys: true,
+            ..Default::default()
+        };
+        assert_eq!(hud.capture_mode(), CaptureMode::HotkeysOnly);
+        assert_eq!(hud.input_mode(), InputMode::Desktop);
+
+        hud.enter_game_mode();
+        assert_eq!(hud.capture_mode(), CaptureMode::GameMode);
+        assert_eq!(hud.input_mode(), InputMode::Game);
+        assert!(!hud.files_open);
+
+        hud.release_capture();
+        assert_eq!(hud.capture_mode(), CaptureMode::Disabled);
+        assert_eq!(hud.input_mode(), InputMode::Desktop);
+    }
+
+    #[test]
+    fn follow_mode_cycles_through_every_mode() {
+        let mut hud = SessionHudState::default();
+        let seen: Vec<_> = (0..4).map(|_| hud.cycle_follow_mode()).collect();
+        assert_eq!(
+            seen,
+            [
+                FollowMode::Cursor,
+                FollowMode::ActiveWindow,
+                FollowMode::Both,
+                FollowMode::Off
+            ]
+        );
+    }
+
+    #[test]
+    fn host_panel_follows_backend_events() {
+        let peer = |key: u8| PeerInfo {
+            name: format!("client {key}"),
+            public_key: [key; 32],
+        };
+        let mut panel = HostPanelState::default();
+        panel.starting();
+        panel.apply(HostEvent::Listening { port: 7890 });
+        assert_eq!(panel.status_label(), "Listening on :7890");
+        panel.apply(HostEvent::Viewers(2));
+        assert_eq!(panel.status_label(), "Connected viewers: 2");
+
+        // A client that retries is asked about once.
+        for key in [1, 2, 1] {
+            panel.apply(HostEvent::PairingRequested(peer(key)));
+        }
+        assert_eq!(panel.pending, [peer(2), peer(1)]);
+        assert_eq!(panel.take_pending(&[2; 32]), Some(peer(2)));
+
+        panel.apply(HostEvent::Failed("port in use".into()));
+        assert_eq!(panel.status, HostStatus::Stopped);
+        assert_eq!(panel.viewers, 0);
+        assert!(panel.pending.is_empty());
+        assert_eq!(panel.error.as_deref(), Some("port in use"));
+        panel.starting();
+        assert!(panel.error.is_none());
+    }
+
+    #[test]
+    fn letterboxed_positions_map_to_the_picture() {
+        let area = |width, height| Rect {
+            x: 100.0,
+            y: 50.0,
+            width,
+            height,
+        };
+        // Bars above and below.
+        let tall = area(1600.0, 1000.0).fit(1920, 1080).unwrap();
+        assert_eq!((tall.width, tall.height, tall.y), (1600.0, 900.0, 100.0));
+        assert_eq!(tall.normalize(900.0, 550.0, false), Some((0.5, 0.5)));
+        assert_eq!(tall.normalize(100.0, 100.0, false), Some((0.0, 0.0)));
+        assert_eq!(tall.normalize(900.0, 60.0, false), None);
+        assert_eq!(tall.normalize(900.0, 60.0, true), Some((0.5, 0.0)));
+
+        // Bars left and right.
+        let wide = area(1000.0, 500.0).fit(500, 500).unwrap();
+        assert_eq!((wide.x, wide.width), (350.0, 500.0));
+        assert_eq!(wide.normalize(100.0, 300.0, false), None);
+
+        assert_eq!(area(0.0, 10.0).fit(1, 1), None);
+        assert_eq!(area(10.0, 10.0).fit(0, 1), None);
+    }
+}
