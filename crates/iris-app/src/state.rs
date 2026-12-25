@@ -262,7 +262,16 @@ impl SessionHudState {
         self.files_open = false;
     }
 
-    /// The escape chord, or capture failing to start, gives all input back to this device.
+    /// The escape chord ends game mode and keeps hotkey capture; pressed again, it ends that too.
+    pub fn escape_capture(&mut self) {
+        if self.game_mode {
+            self.game_mode = false;
+        } else {
+            self.capture_hotkeys = false;
+        }
+    }
+
+    /// Gives all input back to this device.
     pub fn release_capture(&mut self) {
         self.capture_hotkeys = false;
         self.game_mode = false;

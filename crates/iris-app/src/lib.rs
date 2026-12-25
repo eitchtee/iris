@@ -6,6 +6,7 @@
 mod app;
 mod audio;
 pub mod backends;
+mod capture_bridge;
 pub mod client;
 pub mod clipboard;
 pub mod integration;
