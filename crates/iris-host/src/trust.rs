@@ -121,6 +121,23 @@ impl TrustStore {
         .map(drop)
     }
 
+    /// False if the client isn't paired.
+    pub fn rename_trusted(
+        &self,
+        public_key: &[u8; 32],
+        new_label: &str,
+    ) -> Result<bool, HostError> {
+        let key = BASE64_STANDARD.encode(public_key);
+        let mut found = false;
+        self.update(|clients| {
+            if let Some(client) = clients.iter_mut().find(|c| c.public_key_b64 == key) {
+                found = true;
+                client.label = new_label.into();
+            }
+        })?;
+        Ok(found)
+    }
+
     /// Unpairs a client, which also ends its running sessions. False if it wasn't paired.
     pub fn remove_trusted(&self, device_id: &str) -> Result<bool, HostError> {
         self.update(|clients| clients.retain(|c| c.device_id != device_id))
@@ -172,6 +189,24 @@ mod tests {
         assert_eq!(store.get_public_key(&a_id), Some(a.public_key()));
         let labels: Vec<_> = store.list_trusted().into_iter().map(|c| c.label).collect();
         assert_eq!(labels, ["new laptop"]);
+    }
+
+    #[test]
+    fn a_new_label_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, stranger] = [(); 3].map(|_| DeviceIdentity::generate().public_key());
+        let store = TrustStore::load(dir.path()).unwrap();
+        store.add_trusted(&a, "laptop").unwrap();
+        store.add_trusted(&b, "phone").unwrap();
+        let mut expected = store.list_trusted();
+        expected[0].label = "work laptop".into();
+
+        assert!(store.rename_trusted(&a, "work laptop").unwrap());
+        assert!(store.rename_trusted(&a, "work laptop").unwrap());
+        assert!(!store.rename_trusted(&stranger, "x").unwrap());
+
+        let store = TrustStore::load(dir.path()).unwrap();
+        assert_eq!(store.list_trusted(), expected);
     }
 
     #[test]

@@ -33,6 +33,7 @@ enum Command {
     Stop,
     Decide([u8; 32], bool),
     Revoke([u8; 32]),
+    Rename([u8; 32], String),
 }
 
 /// Hands every call to a task that owns the host.
@@ -80,6 +81,10 @@ impl HostBackendBridge for HostBridge {
 
     fn revoke(&self, public_key: [u8; 32]) {
         self.send(Command::Revoke(public_key));
+    }
+
+    fn rename(&self, public_key: [u8; 32], label: String) {
+        self.send(Command::Rename(public_key, label));
     }
 }
 
@@ -239,6 +244,14 @@ impl Sharing {
                 }
                 self.report_trusted();
             }
+            Command::Rename(key, label) => {
+                if let Err(error) = self.with_trust(|trust| trust.rename_trusted(&key, &label)) {
+                    self.emit(HostEvent::Error(format!(
+                        "Could not rename this device: {error}"
+                    )));
+                }
+                self.report_trusted();
+            }
         }
     }
 
@@ -329,5 +342,40 @@ impl Sharing {
             self.trusted = Some(trusted.clone());
             self.emit(HostEvent::TrustedClients(trusted));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn renaming_a_client_reports_and_keeps_the_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [7; 32];
+        let trust = TrustStore::load(dir.path()).unwrap();
+        trust.add_trusted(&key, "laptop").unwrap();
+        let settings = HostSettings {
+            data_dir: dir.path().into(),
+            files_root: dir.path().into(),
+            ip: Ipv4Addr::LOCALHOST.into(),
+        };
+        let bridge = HostBridge::new(&Handle::current(), settings);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        bridge.subscribe(sender);
+        bridge.rename(key, "work laptop".into());
+
+        let mut names = Vec::new();
+        while names.len() < 2 {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.recv());
+            if let HostEvent::TrustedClients(trusted) = event.await.unwrap().unwrap() {
+                names.extend(trusted.into_iter().map(|peer| peer.name));
+            }
+        }
+        assert_eq!(names, ["laptop", "work laptop"]);
+        let trust = TrustStore::load(dir.path()).unwrap();
+        assert_eq!(trust.list_trusted()[0].label, "work laptop");
     }
 }

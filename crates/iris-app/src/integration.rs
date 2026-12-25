@@ -52,6 +52,8 @@ pub trait HostBackendBridge {
     fn decide_pairing(&self, public_key: [u8; 32], accepted: bool);
     /// Answered by `TrustedClients`. Must also disconnect that client.
     fn revoke(&self, public_key: [u8; 32]);
+    /// Answered by `TrustedClients`.
+    fn rename(&self, _public_key: [u8; 32], _label: String) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
