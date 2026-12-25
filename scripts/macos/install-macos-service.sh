@@ -11,10 +11,12 @@ fail() {
 }
 
 here=$(cd "$(dirname "$0")" && pwd)
-# Next to Iris.app in the release archive.
-released=$here/../../iris-host
-[[ -f $released ]] || released=$here/../../target/release/iris-host
-host=${1:-$released}
+# In Iris.app, the scripts are in Contents/Resources/scripts/macos.
+for found in "$here/../../iris-host" "$here/../../target/release/iris-host" \
+    /Applications/Iris.app/Contents/Resources/iris-host; do
+    [[ ! -f $found ]] || break
+done
+host=${1:-$found}
 data="/Library/Application Support/Iris"
 agents=/Library/LaunchAgents
 login_label=com.iris.host.daemon
@@ -23,7 +25,7 @@ session_label=com.iris.host.agent
 [[ $(uname) == Darwin ]] || fail "this script is for macOS"
 [[ $EUID -eq 0 && -n ${SUDO_USER:-} && $SUDO_USER != root ]] ||
     fail "run it with sudo from the account that uses Iris"
-[[ -f $host ]] || fail "$host not found; build it with: cargo build --release -p iris-host"
+[[ -f $host ]] || fail "$host not found; move Iris to Applications, or run: cargo build --release -p iris-host"
 
 uid=$(id -u "$SUDO_USER")
 group=$(id -gn "$SUDO_USER")

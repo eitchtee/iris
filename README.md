@@ -22,6 +22,12 @@ account or a relay server.
 
 Connections use TLS, and clients pin the host's certificate the first time they connect.
 
+## Install on macOS
+
+Open `Iris-macos-arm64.dmg` from the [releases](../../releases) and drag Iris to Applications. It
+needs a Mac with Apple silicon and macOS 13 or newer. Iris is not notarized, so macOS blocks it the
+first time: allow it in System Settings > Privacy & Security.
+
 ## Build and run
 
 Iris needs Rust 1.101 or newer.

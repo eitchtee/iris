@@ -309,7 +309,7 @@ fn platform_checks(_: &HostPanelState) -> Vec<Check> {
             detail: if installed {
                 "Installed — allow iris-host under Screen Recording and Accessibility too"
             } else {
-                "User Mode — run scripts/macos/install-macos-service.sh with sudo"
+                "User Mode — see docs/MACOS_UNLOCK.md in Iris.app/Contents/Resources"
             },
             ready: Some(installed),
         },

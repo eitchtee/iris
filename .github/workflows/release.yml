@@ -23,9 +23,11 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: iris-windows-x86_64
+            artifact: iris-windows-x86_64.zip
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: iris-macos-arm64
+            archive: Iris-macos-arm64
+            artifact: Iris-macos-arm64.dmg
     name: ${{ matrix.archive }}
     runs-on: ${{ matrix.os }}
     env:
@@ -42,7 +44,8 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
 
-      # Both archives keep the repository's layout, which the install scripts and links rely on.
+      # The archive and Iris.app's Resources keep the repository's layout, which the install scripts
+      # and links rely on.
       - name: Package for Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -57,12 +60,13 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          app="$ARCHIVE/Iris.app"
-          mkdir -p "$app/Contents/MacOS" "$ARCHIVE/scripts/macos" "$ARCHIVE/docs"
+          app=Iris.app
+          resources="$app/Contents/Resources"
+          mkdir -p "$app/Contents/MacOS" "$resources/scripts/macos" "$resources/docs"
           cp target/release/iris-app "$app/Contents/MacOS/"
-          cp target/release/iris-host README.md "$ARCHIVE/"
-          cp scripts/macos/* "$ARCHIVE/scripts/macos/"
-          cp docs/MACOS_UNLOCK.md "$ARCHIVE/docs/"
+          cp target/release/iris-host "$resources/"
+          cp scripts/macos/*.plist scripts/macos/*-macos-service.sh "$resources/scripts/macos/"
+          cp docs/MACOS_UNLOCK.md "$resources/docs/"
 
           # Apple allows only numbers here, so v0.1.0-rc.1 becomes 0.1.0.
           version=${TAG#v}
@@ -80,6 +84,8 @@ jobs:
               <string>com.iris.app</string>
               <key>CFBundleExecutable</key>
               <string>iris-app</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
               <key>CFBundlePackageType</key>
               <string>APPL</string>
               <key>CFBundleShortVersionString</key>
@@ -98,14 +104,12 @@ jobs:
           </plist>
           EOF
           plutil -lint "$app/Contents/Info.plist"
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict "$app"
-          ditto -c -k --sequesterRsrc --keepParent "$ARCHIVE" "$ARCHIVE.zip"
+          scripts/macos/build-dmg.sh "$app" "$ARCHIVE.dmg"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}.zip
+          path: ${{ matrix.artifact }}
           if-no-files-found: error
 
   release:
@@ -114,7 +118,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
       - name: Publish
@@ -122,8 +126,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum ./*.zip | sed 's|\./||' > SHA256SUMS.txt
+          sha256sum ./*.zip ./*.dmg | sed 's|\./||' > SHA256SUMS.txt
           prerelease=false
           if [[ $TAG == v0.* || $TAG == *-* ]]; then prerelease=true; fi
-          gh release create "$TAG" ./*.zip SHA256SUMS.txt \
+          gh release create "$TAG" ./*.zip ./*.dmg SHA256SUMS.txt \
             --verify-tag --title "Iris $TAG" --generate-notes --prerelease="$prerelease"

@@ -9,24 +9,33 @@ service.
 
 ## Install
 
-1. Open Iris, start sharing, and approve each device that should be able to connect.
-2. Stop sharing in the app. The app and the service both use port 7890.
-3. Build and install, from the account that uses Iris. The release already has `iris-host`, so skip
-   the first line there:
+1. Open `Iris-macos-arm64.dmg` from the release and drag Iris to Applications. `iris-host` and the
+   scripts are inside the app.
+2. Open Iris, start sharing, and approve each device that should be able to connect.
+3. Stop sharing in the app. The app and the service both use port 7890.
+4. Install the service, from the account that uses Iris:
+
+   ```sh
+   sudo /Applications/Iris.app/Contents/Resources/scripts/macos/install-macos-service.sh
+   ```
+
+   From a source checkout instead:
 
    ```sh
    cargo build --release -p iris-host
    sudo scripts/macos/install-macos-service.sh
    ```
 
-4. Grant the [permissions](#permissions) it lists.
-5. Log out and connect from another device to check the login window.
+5. Grant the [permissions](#permissions) it lists.
+6. Log out and connect from another device to check the login window.
 
 The service has no window to approve devices in, so it refuses new ones. The installer copies the
 app's identity, certificate and pairings, and clients see the same host as before. **Run it again
-after you pair or revoke a device in the app**: until then, the service keeps the old list.
+after you pair or revoke a device in the app**, and after updating Iris: until then, the service
+keeps the old list and the old `iris-host`.
 
-`sudo scripts/macos/uninstall-macos-service.sh` removes the service.
+`uninstall-macos-service.sh`, in the same folder and also run with `sudo`, removes the service.
+Run it before you delete Iris.
 
 ## How it works
 
