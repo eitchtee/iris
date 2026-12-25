@@ -36,4 +36,5 @@ tokio-util = { version = "0.7", features = ["io", "rt"] }
 
 [dev-dependencies]
 futures-util = "0.3"
+iris-decode = { path = "../iris-decode" }
 tokio-tungstenite = "0.29"

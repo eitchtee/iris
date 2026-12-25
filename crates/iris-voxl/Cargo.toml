@@ -88,6 +88,8 @@ objc2-app-kit = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-video-toolbox = "0.3"
 block2 = "0.6"
 dispatch2 = "0.3"
 
@@ -101,6 +103,7 @@ windows = { version = "0.61", features = [
 	"Win32_Graphics_Dxgi_Common",
 	"Win32_Graphics_Gdi",
 	"Win32_Media_Audio",
+	"Win32_Media_MediaFoundation",
 	"Win32_Security",
 	"Win32_System_Com",
 	"Win32_System_Com_StructuredStorage",
@@ -116,6 +119,10 @@ windows = { version = "0.61", features = [
 	"Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.61"
+
+[dev-dependencies]
+# Proves that what the encoders make can be shown.
+iris-decode = { path = "../iris-decode" }
 
 [build-dependencies]
 bindgen = "0.72"

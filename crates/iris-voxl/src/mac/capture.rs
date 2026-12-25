@@ -89,7 +89,7 @@ pub struct Capturer {
 }
 
 /// Number from a CFNumber value of a frame-info dictionary.
-unsafe fn dict_i64(dict: CFDictionaryRef, key: *const c_void) -> Option<i64> {
+pub(crate) unsafe fn dict_i64(dict: CFDictionaryRef, key: *const c_void) -> Option<i64> {
     let v = CFDictionaryGetValue(dict, key);
     let mut out = 0i64;
     (!v.is_null() && CFNumberGetValue(v, kCFNumberSInt64Type, &mut out as *mut i64 as *mut c_void))

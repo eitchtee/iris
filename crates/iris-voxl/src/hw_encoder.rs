@@ -1,0 +1,1152 @@
+//! The operating system's own H.264 encoders, which need no extra toolchain: Media Foundation
+//! on Windows and VideoToolbox on macOS. Both use the GPU when it can encode.
+
+use crate::encoder_trait::{Frame, FrameFormat};
+
+#[cfg(target_os = "macos")]
+pub use mac::VideoToolboxEncoder;
+#[cfg(target_os = "windows")]
+pub use win::MediaFoundationEncoder;
+
+/// Whether this machine has a hardware H.264 encoder.
+pub fn hardware_available() -> bool {
+    #[cfg(target_os = "windows")]
+    return win::hardware_available();
+    // Every Mac that runs ScreenCaptureKit has one.
+    #[cfg(not(target_os = "windows"))]
+    cfg!(target_os = "macos")
+}
+
+/// Enough to convert 4K in time for 60 fps.
+const CONVERT_THREADS: usize = 4;
+
+/// Converts BGRA to NV12 (BT.601 limited range, which Iris clients expect). `width` and `height`
+/// are even, and `out` holds exactly `width * height * 3 / 2` bytes: Y, then interleaved UV.
+pub fn bgra_to_nv12(bgra: &[u8], stride: usize, width: usize, height: usize, out: &mut [u8]) {
+    assert_eq!(out.len(), width * height * 3 / 2);
+    let (y, uv) = out.split_at_mut(width * height);
+    // Even, so that no two bands share a chroma row.
+    let rows = height.div_ceil(CONVERT_THREADS).next_multiple_of(2);
+    std::thread::scope(|scope| {
+        let bands = bgra
+            .chunks(rows * stride)
+            .zip(y.chunks_mut(rows * width))
+            .zip(uv.chunks_mut(rows / 2 * width));
+        for ((bgra, y), uv) in bands {
+            scope.spawn(move || convert_band(bgra, stride, width, y, uv));
+        }
+    });
+}
+
+fn convert_band(bgra: &[u8], stride: usize, width: usize, y: &mut [u8], uv: &mut [u8]) {
+    let pairs = y
+        .chunks_exact_mut(width * 2)
+        .zip(uv.chunks_exact_mut(width));
+    for (row, (y, uv)) in pairs.enumerate() {
+        let top = &bgra[row * 2 * stride..][..width * 4];
+        let bottom = &bgra[(row * 2 + 1) * stride..][..width * 4];
+        let (y_top, y_bottom) = y.split_at_mut(width);
+        for (line, y) in [(top, y_top), (bottom, y_bottom)] {
+            for (p, y) in line.chunks_exact(4).zip(y) {
+                let [b, g, r] = [p[0] as i32, p[1] as i32, p[2] as i32];
+                *y = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+            }
+        }
+        let squares = top.chunks_exact(8).zip(bottom.chunks_exact(8));
+        for ((t, l), uv) in squares.zip(uv.chunks_exact_mut(2)) {
+            let sum = |i: usize| t[i] as i32 + t[i + 4] as i32 + l[i] as i32 + l[i + 4] as i32;
+            let (b, g, r) = (sum(0), sum(1), sum(2));
+            uv[0] = (((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128) as u8;
+            uv[1] = (((112 * r - 94 * g - 18 * b + 512) >> 10) + 128) as u8;
+        }
+    }
+}
+
+/// Fills `out`, laid out as for [`bgra_to_nv12`], from a validated frame of any format.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn frame_to_nv12(frame: &Frame, width: usize, height: usize, out: &mut [u8]) {
+    if frame.format == FrameFormat::Bgra {
+        let p = &frame.planes[0];
+        return bgra_to_nv12(p.data, p.stride, width, height, out);
+    }
+    let (y, uv) = out.split_at_mut(width * height);
+    let copy = |plane: usize, to: &mut [u8]| {
+        let p = &frame.planes[plane];
+        for (to, from) in to.chunks_exact_mut(width).zip(p.data.chunks(p.stride)) {
+            to.copy_from_slice(&from[..width]);
+        }
+    };
+    copy(0, y);
+    if frame.format == FrameFormat::Nv12 {
+        return copy(1, uv);
+    }
+    let [_, u, v] = frame.planes else {
+        unreachable!("validated I420 has three planes")
+    };
+    for (row, uv) in uv.chunks_exact_mut(width).enumerate() {
+        let chroma = u.data[row * u.stride..]
+            .iter()
+            .zip(&v.data[row * v.stride..]);
+        for (uv, (&u, &v)) in uv.chunks_exact_mut(2).zip(chroma) {
+            uv.copy_from_slice(&[u, v]);
+        }
+    }
+}
+
+const NAL_SLICE: u8 = 1;
+const NAL_IDR: u8 = 5;
+#[cfg(any(target_os = "windows", test))]
+const NAL_SPS: u8 = 7;
+
+/// The types of the NAL units in Annex B data, up to and including the first slice.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn leading_nal_types(annex_b: &[u8]) -> Vec<u8> {
+    let mut types = Vec::new();
+    for w in annex_b.windows(4).filter(|w| w[..3] == [0, 0, 1]) {
+        types.push(w[3] & 0x1f);
+        if matches!(w[3] & 0x1f, NAL_SLICE | NAL_IDR) {
+            break;
+        }
+    }
+    types
+}
+
+/// Appends NAL units with 4-byte length prefixes to `out` as Annex B.
+#[cfg(any(target_os = "macos", test))]
+fn avcc_to_annex_b(mut avcc: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    while let Some((len, rest)) = avcc.split_first_chunk::<4>() {
+        let nal = rest
+            .get(..u32::from_be_bytes(*len) as usize)
+            .ok_or("the encoder returned a truncated NAL unit")?;
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+        avcc = &rest[nal.len()..];
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod win {
+    use std::collections::VecDeque;
+    use std::mem::ManuallyDrop;
+    use std::time::{Duration, Instant};
+
+    use windows::core::{Interface, GUID, PWSTR};
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        D3D11_SDK_VERSION,
+    };
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::System::Com::{
+        CoDecrementMTAUsage, CoIncrementMTAUsage, CoTaskMemFree, CO_MTA_USAGE_COOKIE,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+
+    use super::{frame_to_nv12, leading_nal_types, NAL_IDR, NAL_SPS};
+    use crate::encoder_trait::{EncodedPacket, EncoderConfig, Frame, VideoEncoder};
+
+    /// A hardware encoder that takes longer than this for a frame is given up on. The first
+    /// frame, which sets up the GPU, can take a few hundred milliseconds.
+    const TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Names the step that failed.
+    trait Context<T> {
+        fn context(self, operation: &str) -> Result<T, String>;
+    }
+
+    impl<T> Context<T> for windows::core::Result<T> {
+        fn context(self, operation: &str) -> Result<T, String> {
+            self.map_err(|e| format!("{operation}: {e}"))
+        }
+    }
+
+    /// Keeps COM and Media Foundation running. Both are counted per process, so unlike
+    /// `CoInitializeEx` this may end on another thread.
+    struct MfSession(CO_MTA_USAGE_COOKIE);
+
+    impl MfSession {
+        fn start() -> Result<Self, String> {
+            unsafe {
+                let cookie = CoIncrementMTAUsage().context("CoIncrementMTAUsage")?;
+                if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
+                    let _ = CoDecrementMTAUsage(cookie);
+                    return Err(e).context("MFStartup");
+                }
+                Ok(Self(cookie))
+            }
+        }
+    }
+
+    impl Drop for MfSession {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = MFShutdown();
+                let _ = CoDecrementMTAUsage(self.0);
+            }
+        }
+    }
+
+    /// The installed NV12 to H.264 encoders, best first.
+    fn encoders(kind: MFT_ENUM_FLAG) -> Vec<IMFActivate> {
+        let video = |format| MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: format,
+        };
+        let (mut list, mut count) = (std::ptr::null_mut(), 0);
+        unsafe {
+            let found = MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                kind | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&video(MFVideoFormat_NV12)),
+                Some(&video(MFVideoFormat_H264)),
+                &mut list,
+                &mut count,
+            );
+            if found.is_err() || list.is_null() {
+                return Vec::new();
+            }
+            let encoders = (0..count as usize)
+                .filter_map(|i| list.add(i).read())
+                .collect();
+            CoTaskMemFree(Some(list.cast()));
+            encoders
+        }
+    }
+
+    pub fn hardware_available() -> bool {
+        MfSession::start().is_ok_and(|_session| !encoders(MFT_ENUM_FLAG_HARDWARE).is_empty())
+    }
+
+    /// H.264 from the GPU vendor's encoder, or from Microsoft's software one if none works.
+    pub struct MediaFoundationEncoder {
+        cfg: EncoderConfig,
+        encoder: Transform,
+        /// Which of the installed encoders `encoder` is.
+        index: usize,
+    }
+
+    impl MediaFoundationEncoder {
+        pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
+            cfg.validate()?;
+            Self::open(cfg, 0)
+        }
+
+        /// Opens the first encoder that accepts `cfg`, leaving out the best `skip`.
+        pub(super) fn open(cfg: &EncoderConfig, skip: usize) -> Result<Self, String> {
+            // Outlives the list.
+            let _session = MfSession::start()?;
+            let mut all = encoders(MFT_ENUM_FLAG_HARDWARE);
+            all.extend(encoders(MFT_ENUM_FLAG_SYNCMFT));
+            let mut why = "no H.264 encoder is left to try".to_string();
+            for (index, activate) in all.iter().enumerate().skip(skip) {
+                match Transform::open(activate, cfg) {
+                    Ok(encoder) => {
+                        let (w, h) = (cfg.width, cfg.height);
+                        log::info!("encoding {w}x{h} with {}", encoder.name);
+                        return Ok(Self {
+                            cfg: cfg.clone(),
+                            encoder,
+                            index,
+                        });
+                    }
+                    Err(e) => {
+                        log::debug!("{e}");
+                        why = e;
+                    }
+                }
+            }
+            Err(why)
+        }
+
+        /// The name its vendor gave the encoder in use.
+        pub fn name(&self) -> &str {
+            &self.encoder.name
+        }
+    }
+
+    impl VideoEncoder for MediaFoundationEncoder {
+        fn encode(&mut self, frame: &Frame) -> Result<Option<EncodedPacket>, String> {
+            frame.validate(&self.cfg)?;
+            loop {
+                match self.encoder.encode(frame, &self.cfg) {
+                    Ok(packet) => return Ok(packet),
+                    // Some accept a size or a bitrate and then fail to encode, and a driver
+                    // can go away at any time.
+                    Err(e) => {
+                        log::warn!("{} failed: {e}", self.encoder.name);
+                        *self = Self::open(&self.cfg, self.index + 1).map_err(|_| e)?;
+                    }
+                }
+            }
+        }
+
+        fn request_keyframe(&mut self) {
+            self.encoder.keyframe = true;
+        }
+
+        fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), String> {
+            cfg.validate()?;
+            let same_picture =
+                (cfg.width, cfg.height, cfg.fps) == (self.cfg.width, self.cfg.height, self.cfg.fps);
+            if same_picture && self.encoder.set_bitrate(cfg).is_ok() {
+                self.cfg = cfg.clone();
+            } else {
+                *self = Self::open(cfg, 0)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// One encoder that has been set up for a size.
+    struct Transform {
+        transform: IMFTransform,
+        codec: ICodecAPI,
+        name: String,
+        /// Hardware encoders are asynchronous: they say when they want input or have output.
+        events: Option<IMFMediaEventGenerator>,
+        inputs_wanted: u32,
+        outputs_ready: u32,
+        keyframe: bool,
+        /// Sample time of the next input. A counter, because encoders want it to increase.
+        next_time: i64,
+        /// `timestamp_us` of the frames with no packet yet.
+        pending: VecDeque<u64>,
+        // Last, so that it outlives the transform.
+        _session: MfSession,
+    }
+
+    // SAFETY: Media Foundation's encoders and their objects are free-threaded, and `MfSession`
+    // keeps the multithreaded apartment alive. `&mut self` rules out concurrent calls.
+    unsafe impl Send for Transform {}
+
+    impl Drop for Transform {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                // Asynchronous encoders hold on to the GPU until told to stop.
+                if let Ok(s) = self.transform.cast::<IMFShutdown>() {
+                    let _ = s.Shutdown();
+                }
+            }
+        }
+    }
+
+    fn set(codec: &ICodecAPI, setting: &GUID, value: impl Into<VARIANT>) -> Result<(), String> {
+        unsafe { codec.SetValue(setting, &value.into()) }.map_err(|e| e.to_string())
+    }
+
+    fn text(from: &IMFActivate, key: &GUID) -> Option<String> {
+        let (mut text, mut len) = (PWSTR::null(), 0);
+        unsafe {
+            from.GetAllocatedString(key, &mut text, &mut len).ok()?;
+            let copy = text.to_string().ok();
+            CoTaskMemFree(Some(text.0.cast()));
+            copy
+        }
+    }
+
+    /// Gives a hardware encoder a device on its vendor's GPU. AMD's doesn't start without one.
+    unsafe fn attach_gpu(activate: &IMFActivate, transform: &IMFTransform) -> Result<(), String> {
+        // Such as VEN_1002.
+        let vendor = text(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("VEN_"), 16).ok())
+            .ok_or("no vendor")?;
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
+        let adapter = (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .find(|a| a.GetDesc1().is_ok_and(|d| d.VendorId == vendor))
+            .ok_or("its GPU is not there")?;
+        let mut device: Option<ID3D11Device> = None;
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .context("D3D11CreateDevice")?;
+        let device = device.ok_or("no D3D11 device")?;
+        // The encoder calls it from its own threads.
+        let threads: ID3D11Multithread = device.cast().context("ID3D11Multithread")?;
+        let _ = threads.SetMultithreadProtected(true);
+        let (mut token, mut manager) = (0, None);
+        MFCreateDXGIDeviceManager(&mut token, &mut manager).context("MFCreateDXGIDeviceManager")?;
+        let manager = manager.ok_or("no device manager")?;
+        manager.ResetDevice(&device, token).context("ResetDevice")?;
+        // The transform takes its own reference.
+        transform
+            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+            .context("MFT_MESSAGE_SET_D3D_MANAGER")
+    }
+
+    fn video_type(cfg: &EncoderConfig, format: &GUID) -> windows::core::Result<IMFMediaType> {
+        let pair = |a: u32, b: u32| (a as u64) << 32 | b as u64;
+        unsafe {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, format)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, pair(cfg.width, cfg.height))?;
+            t.SetUINT64(&MF_MT_FRAME_RATE, pair(cfg.fps, 1))?;
+            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            // What `bgra_to_nv12` makes from an sRGB desktop.
+            t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32)?;
+            t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_sRGB.0 as u32)?;
+            Ok(t)
+        }
+    }
+
+    fn bits_per_second(cfg: &EncoderConfig) -> u32 {
+        cfg.max_kbps.saturating_mul(1000)
+    }
+
+    impl Transform {
+        fn open(activate: &IMFActivate, cfg: &EncoderConfig) -> Result<Self, String> {
+            let name = text(activate, &MFT_FRIENDLY_NAME_Attribute)
+                .unwrap_or_else(|| "an unnamed encoder".into());
+            Self::start(activate, cfg, &name).map_err(|e| format!("{name}: {e}"))
+        }
+
+        fn start(activate: &IMFActivate, cfg: &EncoderConfig, name: &str) -> Result<Self, String> {
+            let session = MfSession::start()?;
+            unsafe {
+                let transform: IMFTransform =
+                    activate.ActivateObject().context("ActivateObject")?;
+                let codec: ICodecAPI = transform.cast().context("ICodecAPI")?;
+                let mut events = None;
+                if let Ok(attributes) = transform.GetAttributes() {
+                    if attributes.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+                        attributes
+                            .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                            .context("unlocking")?;
+                        events = Some(transform.cast().context("IMFMediaEventGenerator")?);
+                    }
+                }
+                // Made here so that it is shut down if a later step fails.
+                let encoder = Self {
+                    transform,
+                    codec,
+                    name: name.into(),
+                    events,
+                    inputs_wanted: 0,
+                    outputs_ready: 0,
+                    keyframe: false,
+                    next_time: 0,
+                    pending: VecDeque::new(),
+                    _session: session,
+                };
+                if encoder.events.is_some() {
+                    if let Err(e) = attach_gpu(activate, &encoder.transform) {
+                        log::debug!("{name} gets no GPU device: {e}");
+                    }
+                }
+                encoder.tune(cfg);
+
+                let output = video_type(cfg, &MFVideoFormat_H264).context("output type")?;
+                output
+                    .SetUINT32(&MF_MT_AVG_BITRATE, bits_per_second(cfg))
+                    .and_then(|()| {
+                        output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
+                    })
+                    .context("output type")?;
+                let input = video_type(cfg, &MFVideoFormat_NV12).context("input type")?;
+                let transform = &encoder.transform;
+                // Encoders want the output type first.
+                transform
+                    .SetOutputType(0, &output, 0)
+                    .context("SetOutputType")?;
+                transform
+                    .SetInputType(0, &input, 0)
+                    .context("SetInputType")?;
+                for message in [
+                    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+                    MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+                ] {
+                    transform.ProcessMessage(message, 0).context("starting")?;
+                }
+                Ok(encoder)
+            }
+        }
+
+        /// Asks for low delay. Every encoder supports some of this, so nothing here is fatal.
+        fn tune(&self, cfg: &EncoderConfig) {
+            let try_set = |what: &str, result: Result<(), String>| {
+                if let Err(e) = result {
+                    log::debug!("{} has no {what}: {e}", self.name);
+                }
+            };
+            let mode = |m: eAVEncCommonRateControlMode| {
+                set(
+                    &self.codec,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    m.0 as u32,
+                )
+            };
+            try_set(
+                "rate control",
+                // With its small buffer, this keeps the delay low. The mode named "low delay" is
+                // a last resort: AMD's pads every frame to the full bitrate, and decoders hold
+                // such a frame back until the next one.
+                mode(eAVEncCommonRateControlMode_PeakConstrainedVBR)
+                    .or_else(|_| mode(eAVEncCommonRateControlMode_LowDelayVBR)),
+            );
+            try_set("bitrate control", self.set_bitrate(cfg));
+            try_set(
+                "low latency mode",
+                set(&self.codec, &CODECAPI_AVLowLatencyMode, true),
+            );
+            try_set(
+                "B-frame control",
+                set(&self.codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32),
+            );
+            // Clients ask for the keyframes they need; others only cost a burst of data.
+            try_set(
+                "keyframe interval",
+                set(&self.codec, &CODECAPI_AVEncMPVGOPSize, u32::MAX)
+                    .or_else(|_| set(&self.codec, &CODECAPI_AVEncMPVGOPSize, cfg.fps * 60)),
+            );
+        }
+
+        fn set_bitrate(&self, cfg: &EncoderConfig) -> Result<(), String> {
+            let rate = bits_per_second(cfg);
+            // Not every encoder has these.
+            let _ = set(&self.codec, &CODECAPI_AVEncCommonMaxBitRate, rate);
+            // An eighth of a second, which bounds how long a keyframe takes to send.
+            let _ = set(&self.codec, &CODECAPI_AVEncCommonBufferSize, rate / 8);
+            set(&self.codec, &CODECAPI_AVEncCommonMeanBitRate, rate)
+        }
+
+        fn encode(
+            &mut self,
+            frame: &Frame,
+            cfg: &EncoderConfig,
+        ) -> Result<Option<EncodedPacket>, String> {
+            if self.keyframe {
+                set(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1u32)
+                    .map_err(|e| format!("forcing a keyframe: {e}"))?;
+            }
+            let sample = self.input_sample(frame, cfg).context("filling the input")?;
+            self.wait(METransformNeedInput)?;
+            unsafe { self.transform.ProcessInput(0, &sample, 0) }.context("ProcessInput")?;
+            self.pending.push_back(frame.timestamp_us);
+
+            let Some(mut data) = self.output()? else {
+                return Ok(None);
+            };
+            let types = leading_nal_types(&data);
+            let is_keyframe = types.last() == Some(&NAL_IDR);
+            if is_keyframe {
+                self.keyframe = false;
+                if !types.contains(&NAL_SPS) {
+                    let header = self.sequence_header().context("reading SPS and PPS")?;
+                    data.splice(..0, header);
+                }
+            }
+            Ok(Some(EncodedPacket {
+                data: data.into(),
+                is_keyframe,
+                timestamp_us: self.pending.pop_front().ok_or("a packet without a frame")?,
+            }))
+        }
+
+        fn input_sample(
+            &mut self,
+            frame: &Frame,
+            cfg: &EncoderConfig,
+        ) -> windows::core::Result<IMFSample> {
+            let (w, h) = (cfg.width as usize, cfg.height as usize);
+            let len = w * h * 3 / 2;
+            // 100 ns units.
+            let duration = 10_000_000 / cfg.fps as i64;
+            unsafe {
+                let buffer = MFCreateMemoryBuffer(len as u32)?;
+                let mut start = std::ptr::null_mut();
+                buffer.Lock(&mut start, None, None)?;
+                // SAFETY: the buffer was created with `len` bytes and is locked.
+                frame_to_nv12(frame, w, h, std::slice::from_raw_parts_mut(start, len));
+                buffer.Unlock()?;
+                buffer.SetCurrentLength(len as u32)?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buffer)?;
+                sample.SetSampleTime(self.next_time)?;
+                sample.SetSampleDuration(duration)?;
+                self.next_time += duration;
+                Ok(sample)
+            }
+        }
+
+        /// Waits until an asynchronous encoder has raised `event` once more than it was used.
+        fn wait(&mut self, event: MF_EVENT_TYPE) -> Result<(), String> {
+            let Some(events) = &self.events else {
+                return Ok(());
+            };
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let count = if event == METransformNeedInput {
+                    &mut self.inputs_wanted
+                } else {
+                    &mut self.outputs_ready
+                };
+                if *count > 0 {
+                    *count -= 1;
+                    return Ok(());
+                }
+                match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(e) => unsafe {
+                        e.GetStatus()
+                            .and_then(|status| status.ok())
+                            .context("the encoder reported")?;
+                        let kind = MF_EVENT_TYPE(e.GetType().context("GetType")? as i32);
+                        self.inputs_wanted += (kind == METransformNeedInput) as u32;
+                        self.outputs_ready += (kind == METransformHaveOutput) as u32;
+                    },
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                        if Instant::now() > deadline {
+                            return Err("the encoder stopped responding".into());
+                        }
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    Err(e) => return Err(e).context("GetEvent"),
+                }
+            }
+        }
+
+        /// The next packet, or `None` when the encoder needs more input first.
+        fn output(&mut self) -> Result<Option<Vec<u8>>, String> {
+            // The first change is the encoder settling on its format. A second in a row would
+            // mean that it refuses the type it offered.
+            for _ in 0..3 {
+                self.wait(METransformHaveOutput)?;
+                let (result, sample) = unsafe {
+                    let info = self
+                        .transform
+                        .GetOutputStreamInfo(0)
+                        .context("GetOutputStreamInfo")?;
+                    let allocates = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                        as u32;
+                    let sample = if info.dwFlags & allocates != 0 {
+                        None
+                    } else {
+                        let sample = MFCreateSample().context("MFCreateSample")?;
+                        MFCreateMemoryBuffer(info.cbSize)
+                            .and_then(|buffer| sample.AddBuffer(&buffer))
+                            .context("allocating output")?;
+                        Some(sample)
+                    };
+                    let mut output = [MFT_OUTPUT_DATA_BUFFER {
+                        pSample: ManuallyDrop::new(sample),
+                        ..Default::default()
+                    }];
+                    let result = self.transform.ProcessOutput(0, &mut output, &mut 0);
+                    let [output] = output;
+                    drop(ManuallyDrop::into_inner(output.pEvents));
+                    (result, ManuallyDrop::into_inner(output.pSample))
+                };
+                match result {
+                    Ok(()) => {
+                        let sample = sample.ok_or("the encoder returned no sample")?;
+                        return read(&sample).context("reading a packet").map(Some);
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => unsafe {
+                        self.transform
+                            .GetOutputAvailableType(0, 0)
+                            .and_then(|t| self.transform.SetOutputType(0, &t, 0))
+                            .context("changing the output type")?;
+                    },
+                    Err(e) => return Err(e).context("ProcessOutput"),
+                }
+            }
+            Err("the output format keeps changing".into())
+        }
+
+        /// SPS and PPS, from encoders that keep them out of the stream.
+        fn sequence_header(&self) -> windows::core::Result<Vec<u8>> {
+            unsafe {
+                let output = self.transform.GetOutputCurrentType(0)?;
+                let mut header = vec![0; output.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)? as usize];
+                output.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut header, None)?;
+                Ok(header)
+            }
+        }
+    }
+
+    fn read(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
+        unsafe {
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            let (mut start, mut len) = (std::ptr::null_mut(), 0);
+            buffer.Lock(&mut start, None, Some(&mut len))?;
+            // SAFETY: locked, with `len` valid bytes.
+            let data = std::slice::from_raw_parts(start, len as usize).to_vec();
+            buffer.Unlock()?;
+            Ok(data)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut, NonNull};
+
+    use objc2_core_foundation::{
+        kCFBooleanFalse, kCFBooleanTrue, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString,
+        CFType,
+    };
+    use objc2_core_media::{
+        kCMTimeInvalid, kCMVideoCodecType_H264, CMFormatDescription, CMSampleBuffer, CMTime,
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+    };
+    use objc2_core_video::{
+        kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_sRGB,
+        kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
+        CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+        CVPixelBufferUnlockBaseAddress,
+    };
+    use objc2_video_toolbox::{
+        kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
+        kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
+        kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
+        kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+        kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
+        kVTProfileLevel_H264_High_AutoLevel, VTCompressionSession, VTEncodeInfoFlags,
+        VTSessionSetProperty,
+    };
+
+    use super::{avcc_to_annex_b, frame_to_nv12, leading_nal_types, NAL_IDR};
+    use crate::encoder_trait::{EncodedPacket, EncoderConfig, Frame, VideoEncoder};
+
+    /// H.264 from VideoToolbox, one packet for every frame.
+    pub struct VideoToolboxEncoder {
+        cfg: EncoderConfig,
+        session: Session,
+        keyframe: bool,
+        nv12: Vec<u8>,
+    }
+
+    struct Session(CFRetained<VTCompressionSession>);
+
+    // SAFETY: VideoToolbox sessions may be used from any thread, and `&mut self` in
+    // `VideoToolboxEncoder` rules out concurrent calls.
+    unsafe impl Send for Session {}
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe { self.0.invalidate() }
+        }
+    }
+
+    /// What the output callback reports for one frame.
+    #[derive(Default)]
+    struct Output {
+        status: i32,
+        sample: Option<CFRetained<CMSampleBuffer>>,
+    }
+
+    unsafe extern "C-unwind" fn on_output(
+        _session_context: *mut c_void,
+        output: *mut c_void,
+        status: i32,
+        _info: VTEncodeInfoFlags,
+        sample: *mut CMSampleBuffer,
+    ) {
+        // SAFETY: `output` is the `Output` that `encode` keeps alive until every callback has
+        // run, and VideoToolbox passes a valid sample, which we retain to keep.
+        unsafe {
+            if let Some(output) = output.cast::<Output>().as_mut() {
+                output.status = status;
+                output.sample = NonNull::new(sample).map(|s| CFRetained::retain(s));
+            }
+        }
+    }
+
+    fn check(operation: &str, status: i32) -> Result<(), String> {
+        match status {
+            0 => Ok(()),
+            status => Err(format!("{operation} failed: {status}")),
+        }
+    }
+
+    impl Session {
+        fn open(cfg: &EncoderConfig) -> Result<Self, String> {
+            let mut session = null_mut();
+            let status = unsafe {
+                VTCompressionSession::create(
+                    None,
+                    cfg.width as i32,
+                    cfg.height as i32,
+                    kCMVideoCodecType_H264,
+                    None,
+                    None,
+                    None,
+                    Some(on_output),
+                    null_mut(),
+                    NonNull::from(&mut session),
+                )
+            };
+            check("VTCompressionSessionCreate", status)?;
+            let session = NonNull::new(session).ok_or("VTCompressionSessionCreate: no session")?;
+            // SAFETY: a Create function returned it, so the reference is ours.
+            let session = Self(unsafe { CFRetained::from_raw(session) });
+            session.set_bitrate(cfg)?;
+            unsafe {
+                session.set(kVTCompressionPropertyKey_RealTime, yes())?;
+                let no = kCFBooleanFalse.expect("a constant");
+                session.set(kVTCompressionPropertyKey_AllowFrameReordering, no)?;
+                session.set(
+                    kVTCompressionPropertyKey_ProfileLevel,
+                    kVTProfileLevel_H264_High_AutoLevel,
+                )?;
+                let fps = CFNumber::new_i32(cfg.fps as i32);
+                session.set(kVTCompressionPropertyKey_ExpectedFrameRate, &fps)?;
+                // Clients ask for the keyframes they need; others only cost a burst of data.
+                let never = CFNumber::new_i32(i32::MAX);
+                session.set(kVTCompressionPropertyKey_MaxKeyFrameInterval, &never)?;
+                // What `bgra_to_nv12` makes from an sRGB desktop.
+                session.set(
+                    kVTCompressionPropertyKey_ColorPrimaries,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                )?;
+                session.set(
+                    kVTCompressionPropertyKey_TransferFunction,
+                    kCVImageBufferTransferFunction_sRGB,
+                )?;
+                session.set(
+                    kVTCompressionPropertyKey_YCbCrMatrix,
+                    kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                )?;
+            }
+            log::info!("encoding {}x{} with VideoToolbox", cfg.width, cfg.height);
+            Ok(session)
+        }
+
+        fn set(&self, key: &CFString, value: &CFType) -> Result<(), String> {
+            let status = unsafe { VTSessionSetProperty(&self.0, key, Some(value)) };
+            check(&format!("setting {key}"), status)
+        }
+
+        fn set_bitrate(&self, cfg: &EncoderConfig) -> Result<(), String> {
+            let rate = CFNumber::new_i64(cfg.max_kbps as i64 * 1000);
+            self.set(unsafe { kVTCompressionPropertyKey_AverageBitRate }, &rate)
+        }
+    }
+
+    fn yes() -> &'static CFBoolean {
+        unsafe { kCFBooleanTrue }.expect("a constant")
+    }
+
+    /// Copies packed NV12 into a new pixel buffer, whose rows may be padded.
+    fn pixel_buffer(
+        nv12: &[u8],
+        width: usize,
+        height: usize,
+    ) -> Result<CFRetained<CVPixelBuffer>, String> {
+        unsafe {
+            let mut buffer = null_mut();
+            let status = CVPixelBufferCreate(
+                None,
+                width,
+                height,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                None,
+                NonNull::from(&mut buffer),
+            );
+            check("CVPixelBufferCreate", status)?;
+            let buffer = NonNull::new(buffer).ok_or("CVPixelBufferCreate: no buffer")?;
+            let buffer = CFRetained::from_raw(buffer);
+            let flags = CVPixelBufferLockFlags(0);
+            check(
+                "CVPixelBufferLockBaseAddress",
+                CVPixelBufferLockBaseAddress(&buffer, flags),
+            )?;
+            let (y, uv) = nv12.split_at(width * height);
+            for (plane, data) in [y, uv].into_iter().enumerate() {
+                let to = CVPixelBufferGetBaseAddressOfPlane(&buffer, plane).cast::<u8>();
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, plane);
+                for (row, line) in data.chunks_exact(width).enumerate() {
+                    // SAFETY: while locked, each plane has these rows of `stride` bytes.
+                    std::ptr::copy_nonoverlapping(line.as_ptr(), to.add(row * stride), width);
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(&buffer, flags);
+            Ok(buffer)
+        }
+    }
+
+    /// Appends SPS and PPS to `out`.
+    fn parameter_sets(format: &CMFormatDescription, out: &mut Vec<u8>) -> Result<(), String> {
+        for index in 0..2 {
+            let (mut data, mut len) = (null(), 0);
+            let status = unsafe {
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    format,
+                    index,
+                    &mut data,
+                    &mut len,
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            check("reading SPS and PPS", status)?;
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            // SAFETY: valid for as long as `format`.
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+        }
+        Ok(())
+    }
+
+    impl VideoToolboxEncoder {
+        pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
+            cfg.validate()?;
+            Ok(Self {
+                cfg: cfg.clone(),
+                session: Session::open(cfg)?,
+                keyframe: true,
+                nv12: Vec::new(),
+            })
+        }
+    }
+
+    impl VideoEncoder for VideoToolboxEncoder {
+        fn encode(&mut self, frame: &Frame) -> Result<Option<EncodedPacket>, String> {
+            frame.validate(&self.cfg)?;
+            let (w, h) = (self.cfg.width as usize, self.cfg.height as usize);
+            self.nv12.resize(w * h * 3 / 2, 0);
+            frame_to_nv12(frame, w, h, &mut self.nv12);
+            let picture = pixel_buffer(&self.nv12, w, h)?;
+
+            let options = self.keyframe.then(|| {
+                let key = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
+                CFDictionary::<CFString, CFBoolean>::from_slices(&[key], &[yes()])
+            });
+            let mut output = Output::default();
+            let status = unsafe {
+                let status = self.session.0.encode_frame(
+                    &picture,
+                    CMTime::new(frame.timestamp_us as i64, 1_000_000),
+                    kCMTimeInvalid,
+                    options.as_ref().map(|o| o.as_opaque()),
+                    (&raw mut output).cast(),
+                    null_mut(),
+                );
+                // Encodes everything it holds, so the callback is done with `output`.
+                let completed = self.session.0.complete_frames(kCMTimeInvalid);
+                if status == 0 {
+                    completed
+                } else {
+                    status
+                }
+            };
+            check("VTCompressionSessionEncodeFrame", status)?;
+            check("encoding a frame", output.status)?;
+            // A frame the encoder dropped to keep its bitrate.
+            let Some(sample) = output.sample else {
+                return Ok(None);
+            };
+
+            let mut avcc = Vec::new();
+            let block = unsafe { sample.data_buffer() }.ok_or("a packet without data")?;
+            avcc.resize(unsafe { block.data_length() }, 0u8);
+            if let Some(to) = NonNull::new(avcc.as_mut_ptr().cast()) {
+                let status = unsafe { block.copy_data_bytes(0, avcc.len(), to) };
+                check("CMBlockBufferCopyDataBytes", status)?;
+            }
+            let mut data = Vec::with_capacity(avcc.len() + 128);
+            avcc_to_annex_b(&avcc, &mut data)?;
+            let is_keyframe = leading_nal_types(&data).last() == Some(&NAL_IDR);
+            if is_keyframe {
+                self.keyframe = false;
+                let format = unsafe { sample.format_description() }.ok_or("no packet format")?;
+                let mut header = Vec::new();
+                parameter_sets(&format, &mut header)?;
+                data.splice(..0, header);
+            }
+            Ok(Some(EncodedPacket {
+                data: data.into(),
+                is_keyframe,
+                timestamp_us: frame.timestamp_us,
+            }))
+        }
+
+        fn request_keyframe(&mut self) {
+            self.keyframe = true;
+        }
+
+        fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), String> {
+            cfg.validate()?;
+            if (cfg.width, cfg.height, cfg.fps) == (self.cfg.width, self.cfg.height, self.cfg.fps) {
+                self.session.set_bitrate(cfg)?;
+            } else {
+                self.session = Session::open(cfg)?;
+                self.keyframe = true;
+            }
+            self.cfg = cfg.clone();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_reference_colours() {
+        // BGR and the BT.601 limited-range Y, U, V it stands for.
+        for (bgr, yuv) in [
+            ([0, 0, 0], [16, 128, 128]),
+            ([255, 255, 255], [235, 128, 128]),
+            ([0, 0, 255], [82, 90, 240]),
+            ([0, 255, 0], [144, 54, 34]),
+            ([255, 0, 0], [41, 240, 110]),
+        ] {
+            let [b, g, r] = bgr;
+            let mut out = [0; 6];
+            bgra_to_nv12(&[b, g, r, 7].repeat(4), 8, 2, 2, &mut out);
+            let [y, u, v] = yuv;
+            for (got, want) in out.iter().zip([y, y, y, y, u, v]) {
+                assert!(got.abs_diff(want) <= 1, "{bgr:?}: {out:?}, want {yuv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn conversion_skips_padding_and_lines_up_rows_across_bands() {
+        // Every pair of rows has its own grey, and the padding is white.
+        let (width, height, stride) = (6, 22, 32);
+        let mut bgra = vec![255; stride * height];
+        for (row, line) in bgra.chunks_exact_mut(stride).enumerate() {
+            line[..width * 4].fill((row / 2 * 20) as u8);
+        }
+        // As a capture without padding after its last row.
+        bgra.truncate(stride * (height - 1) + width * 4);
+        let mut out = vec![0; width * height * 3 / 2];
+        bgra_to_nv12(&bgra, stride, width, height, &mut out);
+        let (y, uv) = out.split_at(width * height);
+        for (row, line) in y.chunks_exact(width).enumerate() {
+            let grey = (row / 2 * 20) as i32;
+            let want = (((220 * grey + 128) >> 8) + 16) as u8;
+            assert_eq!(line, vec![want; width], "row {row}");
+        }
+        assert!(uv.iter().all(|&c| c == 128), "{uv:?}");
+    }
+
+    #[test]
+    fn length_prefixed_units_become_annex_b() {
+        let mut out = Vec::new();
+        avcc_to_annex_b(&[0, 0, 0, 2, 0x06, 9, 0, 0, 0, 1, 0x65], &mut out).unwrap();
+        assert_eq!(out, [0, 0, 0, 1, 0x06, 9, 0, 0, 0, 1, 0x65]);
+        assert_eq!(leading_nal_types(&out), [6, NAL_IDR]);
+        assert!(avcc_to_annex_b(&[0, 0, 0, 9, 1], &mut Vec::new()).is_err());
+    }
+
+    /// Encodes real pictures with every installed encoder, down to Microsoft's software one,
+    /// and has the client's decoder show them again.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn media_foundation_h264_decodes_to_the_same_picture() {
+        let mut encoders = 0;
+        while check_encoder(encoders) {
+            encoders += 1;
+        }
+        assert!(encoders > 0, "no encoder works");
+    }
+
+    /// Returns false if there are not that many encoders.
+    #[cfg(target_os = "windows")]
+    fn check_encoder(skip: usize) -> bool {
+        use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
+        use iris_decode::video::{create_default_decoder, FrameBuffer};
+
+        let mut cfg = EncoderConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            max_kbps: 20_000,
+            min_kbps: 500,
+        };
+        let Ok(mut encoder) = MediaFoundationEncoder::open(&cfg, skip) else {
+            return false;
+        };
+        let mut decoder = create_default_decoder();
+        for (i, (w, h)) in [
+            (1280, 720),
+            (1280, 720),
+            (1280, 720),
+            (1920, 1080),
+            (1920, 1080),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if (cfg.width, cfg.height) != (w, h) {
+                (cfg.width, cfg.height) = (w, h);
+                encoder.reconfigure(&cfg).unwrap();
+            }
+            if i == 2 {
+                encoder.request_keyframe();
+            }
+            // Colour bars that move with every frame.
+            let (width, height) = (w as usize, h as usize);
+            let bar = |x: usize| match (x / 160 + i) % 4 {
+                0 => [200, 40, 40, 255],
+                1 => [40, 180, 40, 255],
+                2 => [40, 40, 200, 255],
+                _ => [220, 220, 220, 255],
+            };
+            let row: Vec<u8> = (0..width).flat_map(bar).collect();
+            let packet = encoder
+                .encode(&Frame {
+                    format: FrameFormat::Bgra,
+                    planes: &[Plane {
+                        data: &row.repeat(height),
+                        stride: width * 4,
+                    }],
+                    timestamp_us: i as u64,
+                })
+                .unwrap()
+                .expect("a packet for every frame");
+            println!("{}: {} bytes", encoder.name(), packet.data.len());
+            assert!(
+                packet.data.len() < 20_000,
+                "padded, or the bars cost too much"
+            );
+            assert_eq!(packet.timestamp_us, i as u64);
+            assert_eq!(packet.is_keyframe, [0, 2, 3].contains(&i), "frame {i}");
+            if packet.is_keyframe {
+                let types = leading_nal_types(&packet.data);
+                let at = |t: u8| types.iter().position(|&x| x == t).expect("missing NAL");
+                assert!(at(NAL_SPS) < at(8) && at(8) < at(NAL_IDR), "{types:?}");
+            }
+
+            let picture = decoder
+                .decode(&packet.data, i as u64, 0, packet.is_keyframe)
+                .unwrap()
+                .expect("a picture for every packet");
+            assert_eq!((picture.width, picture.height), (w, h));
+            let FrameBuffer::BgraCpu { data, stride } = picture.buffer;
+            for x in (80..width).step_by(160) {
+                for y in [1, height / 2, height - 2] {
+                    let got = &data[y * stride as usize + x * 4..][..3];
+                    let want = bar(x);
+                    let close = got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 12);
+                    assert!(close, "frame {i} at {x},{y}: {got:?}, want {want:?}");
+                }
+            }
+        }
+        true
+    }
+}

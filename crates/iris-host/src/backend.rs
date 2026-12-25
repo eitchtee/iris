@@ -1,13 +1,21 @@
 //! The seam between the server and the machine it runs on.
 
 use std::{
+    sync::{mpsc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
-use iris_proto::protocol::{Capabilities, ClipboardContent, DisplayInfo, FollowMode, InputEvent};
-use iris_voxl::encoder_trait::FrameFormat;
+use iris_proto::protocol::{Capabilities, ClipboardContent, DisplayInfo, InputEvent};
+use iris_voxl::{
+    clipboard,
+    encoder_trait::FrameFormat,
+    follow::{sample_focus_displays, FocusSample},
+    hw_encoder,
+    live_capture::ScreenCapturer,
+};
+use tokio::sync::watch;
 
 /// What sessions do to the host machine. Sessions share one backend.
 ///
@@ -24,23 +32,38 @@ pub trait HostBackend: Send + Sync {
         iris_voxl::displays::list_displays()
     }
 
-    /// Starts capturing a display. Runs on a thread of its own.
+    /// Starts capturing a display. Runs on the thread that will use the source.
     fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String>;
 
-    /// The ID of the display `mode` points at now, if the backend can tell.
-    fn followed_display(&self, _mode: FollowMode) -> Option<String> {
-        None
+    /// Which of `displays` have the cursor and the active window now.
+    fn focus(&self, _displays: &[DisplayInfo]) -> FocusSample {
+        FocusSample::default()
     }
 
     /// Applies input that the session's input mode allows. `display` is the streamed one, which
     /// absolute positions (already clamped) refer to.
-    fn input(&self, event: InputEvent, display: Option<&DisplayInfo>);
+    fn input(&self, event: InputEvent, _display: Option<&DisplayInfo>) {
+        // Not the event itself, which may be part of a password.
+        log::trace!("ignored {:?}", std::mem::discriminant(&event));
+    }
 
-    fn set_clipboard(&self, content: ClipboardContent);
+    fn set_clipboard(&self, _: ClipboardContent) {
+        log::debug!("ignored a clipboard update");
+    }
 
-    fn send_sas(&self);
+    /// Changes whenever something lands on the clipboard, also through
+    /// [`set_clipboard`](Self::set_clipboard). What it holds already counts as seen.
+    fn clipboard(&self) -> watch::Receiver<Option<ClipboardContent>> {
+        watch::channel(None).1
+    }
 
-    fn wake_display(&self);
+    fn send_sas(&self) {
+        log::warn!("Ctrl+Alt+Del requested, which this host cannot send yet");
+    }
+
+    fn wake_display(&self) {
+        log::warn!("display wake requested, which this host cannot do yet");
+    }
 }
 
 /// A picture of the display. Both sides must be even.
@@ -60,38 +83,107 @@ pub struct CapturedPlane {
     pub stride: usize,
 }
 
-pub trait FrameSource: Send {
+/// Stays on the thread that opened it.
+pub trait FrameSource {
     /// Waits for the next frame. `None` means nothing changed for a while; return it at least
-    /// every few hundred milliseconds, so that an unwanted stream can stop.
+    /// every few hundred milliseconds, so that the stream can switch or stop.
     fn next_frame(&mut self) -> Result<Option<CapturedFrame>, String>;
+
+    /// Moves on to another display, or to the same one after its geometry changed. The next frame
+    /// is a whole picture of it, even if nothing on it changes.
+    fn switch_display(&mut self, display: &DisplayInfo) -> Result<(), String>;
 }
 
-/// Lists the real displays, but streams a grey picture and only logs everything else: OS
-/// capture and input injection are not connected yet.
-#[derive(Debug, Default)]
-pub struct DefaultBackend;
+/// Shares the real screen and clipboard. Input injection is not connected yet.
+pub struct LiveHostBackend {
+    /// To the thread that owns the clipboard, which ends with this.
+    set_clipboard: Option<mpsc::Sender<ClipboardContent>>,
+    clipboard: watch::Receiver<Option<ClipboardContent>>,
+    hardware: OnceLock<bool>,
+}
 
-impl HostBackend for DefaultBackend {
+impl LiveHostBackend {
+    pub fn new() -> Self {
+        let (changes, clipboard) = watch::channel(None);
+        let set_clipboard = clipboard::sync(move |content| {
+            changes.send_replace(Some(content));
+        });
+        Self {
+            set_clipboard: set_clipboard
+                .inspect_err(|e| log::warn!("no clipboard sharing: {e}"))
+                .ok(),
+            clipboard,
+            hardware: OnceLock::new(),
+        }
+    }
+}
+
+impl Default for LiveHostBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostBackend for LiveHostBackend {
+    fn capabilities(&self) -> Capabilities {
+        let mut all = Capabilities::AUTO_FOLLOW;
+        if self.set_clipboard.is_some() {
+            all = all | Capabilities::CLIPBOARD;
+        }
+        if *self.hardware.get_or_init(hw_encoder::hardware_available) {
+            all = all | Capabilities::HW_ENCODE;
+        }
+        all
+    }
+
     fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
-        log::warn!("no screen capture: streaming a blank {}", display.name);
+        Ok(Box::new(ScreenCapturer::new(&display.id)?))
+    }
+
+    fn focus(&self, displays: &[DisplayInfo]) -> FocusSample {
+        sample_focus_displays(displays)
+    }
+
+    fn set_clipboard(&self, content: ClipboardContent) {
+        if let Some(sender) = &self.set_clipboard {
+            let _ = sender.send(content);
+        }
+    }
+
+    fn clipboard(&self) -> watch::Receiver<Option<ClipboardContent>> {
+        let mut clipboard = self.clipboard.clone();
+        clipboard.mark_unchanged();
+        clipboard
+    }
+}
+
+impl FrameSource for ScreenCapturer {
+    fn next_frame(&mut self) -> Result<Option<CapturedFrame>, String> {
+        let frame = ScreenCapturer::next_frame(self)?;
+        Ok(frame.map(|f| CapturedFrame {
+            format: FrameFormat::Bgra,
+            width: f.width,
+            height: f.height,
+            planes: vec![CapturedPlane {
+                data: f.bgra.into(),
+                stride: f.stride,
+            }],
+            timestamp_us: f.timestamp_us,
+        }))
+    }
+
+    fn switch_display(&mut self, display: &DisplayInfo) -> Result<(), String> {
+        ScreenCapturer::switch_display(self, &display.id)
+    }
+}
+
+/// Lists the real displays but streams a grey picture, and leaves the machine alone. For tests.
+#[derive(Debug, Default)]
+pub struct StubBackend;
+
+impl HostBackend for StubBackend {
+    fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
         Ok(Box::new(BlankSource::new(display.width, display.height)))
-    }
-
-    fn input(&self, event: InputEvent, _: Option<&DisplayInfo>) {
-        // Not the event itself, which may be part of a password.
-        log::trace!("ignored {:?}", std::mem::discriminant(&event));
-    }
-
-    fn set_clipboard(&self, _: ClipboardContent) {
-        log::debug!("ignored a clipboard update");
-    }
-
-    fn send_sas(&self) {
-        log::warn!("Ctrl+Alt+Del requested, which this host cannot send yet");
-    }
-
-    fn wake_display(&self) {
-        log::warn!("display wake requested, which this host cannot do yet");
     }
 }
 
@@ -127,5 +219,10 @@ impl FrameSource for BlankSource {
         thread::sleep(Duration::from_millis(33));
         self.frame.timestamp_us = self.started.elapsed().as_micros() as u64;
         Ok(Some(self.frame.clone()))
+    }
+
+    fn switch_display(&mut self, display: &DisplayInfo) -> Result<(), String> {
+        self.frame = Self::new(display.width, display.height).frame;
+        Ok(())
     }
 }

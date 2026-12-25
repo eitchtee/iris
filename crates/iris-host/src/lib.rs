@@ -13,7 +13,9 @@ mod storage;
 pub mod tls;
 pub mod trust;
 
-pub use backend::{CapturedFrame, CapturedPlane, DefaultBackend, FrameSource, HostBackend};
+pub use backend::{
+    CapturedFrame, CapturedPlane, FrameSource, HostBackend, LiveHostBackend, StubBackend,
+};
 pub use error::HostError;
 pub use server::{HostConfig, HostHandle, HostServer, HostStatus};
 pub use storage::default_data_dir;

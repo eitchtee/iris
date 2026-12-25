@@ -151,6 +151,9 @@ negative.
 | `active_window` | The display with the focused window |
 | `both` | Whichever of the two changed last |
 
+The cursor or window has to stay on another display for 120 ms to count, so grazing the edge
+between two does nothing.
+
 A `select_display` sent while following takes effect at once, and following continues from there.
 
 Whenever the streamed display or its geometry changes, for any reason, the host:
@@ -169,6 +172,9 @@ drops moves from older generations, so they cannot land on the wrong display.
 
 `clipboard_update` carries `text` or `image_png` content, a `sequence` that increases with each
 update from that sender, and `content_hash`: the SHA-256 of the UTF-8 text or PNG bytes.
+
+A host sends only what is copied while the session lasts, not what was on its clipboard before. It
+passes an update from one client on to the others.
 
 To prevent loops, a peer remembers the hash of the last content it applied or sent, and does not
 send content with that same hash. It ignores updates whose sequence is not newer than the last
@@ -198,5 +204,5 @@ turns on a sleeping display.
 ## Keepalive and statistics
 
 The host answers each `ping` with a `pong` that copies `client_ts_us`, so the client can measure
-round-trip time on its own clock. `stream_stats` reports frame rate, bitrate, encode time and codec
-(`h264`, `hevc` or `av1`). Version 1 video frames carry H.264 only.
+round-trip time on its own clock. About once a second, `stream_stats` reports frame rate, bitrate,
+encode time and codec (`h264`, `hevc` or `av1`). Version 1 video frames carry H.264 only.

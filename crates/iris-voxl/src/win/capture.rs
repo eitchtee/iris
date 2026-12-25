@@ -69,17 +69,20 @@ pub struct Capturer {
 }
 
 /// What the capture thread needs, all of it created on that thread.
-struct Dup {
+pub(crate) struct Dup {
     device: ID3D11Device,
-    ctx: ID3D11DeviceContext,
-    dup: IDXGIOutputDuplication,
-    staging: ID3D11Texture2D,
-    width: u32,
-    height: u32,
+    pub(crate) ctx: ID3D11DeviceContext,
+    pub(crate) dup: IDXGIOutputDuplication,
+    pub(crate) staging: ID3D11Texture2D,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
-fn open_dup() -> Result<Dup, String> {
-    let out = super::output().ok_or("no display attached to the desktop")?;
+fn open_selected() -> Result<Dup, String> {
+    open_dup(&super::output().ok_or("no display attached to the desktop")?)
+}
+
+pub(crate) fn open_dup(out: &super::Output) -> Result<Dup, String> {
     let mut device: Option<ID3D11Device> = None;
     let mut ctx: Option<ID3D11DeviceContext> = None;
     unsafe {
@@ -261,7 +264,7 @@ fn capture_thread(mut d: Dup, shared: Arc<Mutex<Shared>>, wake: Arc<Wake>, stop:
                     }
                     std::thread::sleep(Duration::from_millis(100));
                     super::follow_input_desktop();
-                    match open_dup() {
+                    match open_selected() {
                         Ok(n) => {
                             d = n;
                             break;
@@ -328,7 +331,7 @@ impl Capturer {
                 .name("capture".into())
                 .spawn(move || {
                     super::follow_input_desktop();
-                    match open_dup() {
+                    match open_selected() {
                         Ok(d) => {
                             shared.lock().buf = vec![0; d.width as usize * d.height as usize * 4];
                             let _ = tx.send(Ok((d.width, d.height)));

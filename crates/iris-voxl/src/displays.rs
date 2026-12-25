@@ -13,6 +13,9 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, String> {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) use platform::{monitor_id, PhysicalPixels};
+
+#[cfg(target_os = "windows")]
 mod platform {
     use super::DisplayInfo;
     use crate::win::from_wide;
@@ -28,10 +31,10 @@ mod platform {
     use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 
     /// Makes this thread see physical pixels, whatever the process is set to.
-    struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+    pub(crate) struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
 
     impl PhysicalPixels {
-        fn enter() -> Self {
+        pub(crate) fn enter() -> Self {
             Self(unsafe {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             })
@@ -72,13 +75,22 @@ mod platform {
         true.into()
     }
 
-    fn describe(monitor: HMONITOR) -> Option<DisplayInfo> {
+    fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         let ptr = &mut info as *mut MONITORINFOEXW as *mut MONITORINFO;
-        if !unsafe { GetMonitorInfoW(monitor, ptr) }.as_bool() {
-            return None;
-        }
+        unsafe { GetMonitorInfoW(monitor, ptr) }
+            .as_bool()
+            .then_some(info)
+    }
+
+    /// The [`DisplayInfo::id`] of a monitor.
+    pub(crate) fn monitor_id(monitor: HMONITOR) -> Option<String> {
+        Some(from_wide(&monitor_info(monitor)?.szDevice))
+    }
+
+    fn describe(monitor: HMONITOR) -> Option<DisplayInfo> {
+        let info = monitor_info(monitor)?;
         let r = info.monitorInfo.rcMonitor;
         // The GDI device name (\\.\DISPLAY1), which is also how capture finds the display.
         let id = from_wide(&info.szDevice);

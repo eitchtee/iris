@@ -2,10 +2,13 @@
 //! `docs/PROTOCOL.md` is the specification.
 
 use std::{
+    future::pending,
     sync::{
         atomic::{AtomicU32, Ordering},
+        mpsc::{channel, Receiver, Sender, TryRecvError},
         Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -17,21 +20,24 @@ use iris_proto::{
     auth::{content_sha256, verify_challenge, DeviceId},
     frame::BinaryFrame,
     protocol::{
-        AuthStatus, Capabilities, ClientHello, ControlMessage, DisplayInfo, FollowMode, InputEvent,
-        InputMode, ServerHello, PROTOCOL_VERSION,
+        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DisplayInfo,
+        FollowMode, InputEvent, InputMode, ServerHello, VideoCodec, PROTOCOL_VERSION,
     },
 };
-use iris_voxl::encoder_trait::{create_encoder, EncoderConfig, Frame, Plane, VideoEncoder};
+use iris_voxl::{
+    encoder_trait::{create_encoder, EncoderConfig, Frame, Plane, VideoEncoder},
+    follow::FollowController,
+};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{interval, timeout},
+    time::{interval, timeout, MissedTickBehavior},
 };
 
 use crate::{
     clean_name,
     server::{Host, Live},
-    HostBackend, PairingPrompt,
+    CapturedFrame, HostBackend, PairingPrompt,
 };
 
 /// For each step of the handshake that a program answers.
@@ -41,8 +47,11 @@ const PERSON_TIMEOUT: Duration = Duration::from_secs(120);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// Clients answer pings, so one that is silent for this long is gone.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
-/// How often displays, the followed display and the pairing are checked.
+/// How often displays and the pairing are checked.
 const TICK: Duration = Duration::from_millis(500);
+/// How often the cursor and the active window are looked up while following them.
+const FOLLOW_TICK: Duration = Duration::from_millis(50);
+const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const STREAM_RETRY: Duration = Duration::from_secs(2);
 
 const FPS: u32 = 60;
@@ -70,7 +79,7 @@ pub(crate) async fn run(host: Arc<Host>, mut socket: WebSocket) {
     let id = DeviceId::from_public_key(&client.public_key);
     let name = clean_name(&client.device_name);
     log::info!("{name} ({id}) connected");
-    let why = serve(host, socket, client.public_key).await;
+    let why = serve(host, socket, client).await;
     log::info!("{name} ({id}) disconnected: {why}");
 }
 
@@ -200,7 +209,7 @@ async fn pair(host: &Host, socket: &mut WebSocket, client: &ClientHello) -> Resu
         })
 }
 
-async fn serve(host: Arc<Host>, socket: WebSocket, client_key: [u8; 32]) -> Ended {
+async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended {
     let (sink, mut incoming) = socket.split();
     // A client that doesn't even read this many replies is not worth keeping.
     let (out, out_rx) = mpsc::channel(64);
@@ -209,10 +218,13 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client_key: [u8; 32]) -> Ende
     let generation = Arc::new(AtomicU32::new(0));
     let writer = tokio::spawn(write(sink, out_rx, video_rx, generation.clone()));
 
-    let mut session = Session::new(host.clone(), client_key, out, video, generation);
+    let mut clipboard = host.backend.clipboard();
+    let mut session = Session::new(host.clone(), client, out, video, generation);
     let why: Result<(), Ended> = async {
         session.start()?;
         let mut tick = interval(TICK);
+        let mut follow_tick = interval(FOLLOW_TICK);
+        follow_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut heard = Instant::now();
         loop {
             tokio::select! {
@@ -223,6 +235,10 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client_key: [u8; 32]) -> Ende
                     }
                     session.tick()?;
                 }
+                _ = follow_tick.tick(), if session.follow.mode() != FollowMode::Off => {
+                    session.follow()?;
+                }
+                content = copied(&mut clipboard) => session.share_clipboard(content)?,
                 message = incoming.next() => {
                     heard = Instant::now();
                     match message {
@@ -242,6 +258,17 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client_key: [u8; 32]) -> Ende
         abort.abort();
     }
     why.err().unwrap_or_default()
+}
+
+/// Waits for something new on the host's clipboard.
+async fn copied(clipboard: &mut watch::Receiver<Option<ClipboardContent>>) -> ClipboardContent {
+    while clipboard.changed().await.is_ok() {
+        if let Some(content) = clipboard.borrow_and_update().clone() {
+            return content;
+        }
+    }
+    // The backend has no clipboard.
+    pending().await
 }
 
 /// Sends control messages before video, so that a `display_changed` precedes its frames.
@@ -279,22 +306,36 @@ async fn write(
     let _ = sink.close().await;
 }
 
+/// What a stream shows from now on.
+struct Show {
+    display: DisplayInfo,
+    generation: u32,
+}
+
+/// The thread that captures and encodes. It ends when this is dropped.
+struct Stream {
+    show: Sender<Show>,
+    task: JoinHandle<()>,
+    since: Instant,
+}
+
 struct Session {
     host: Arc<Host>,
-    client_key: [u8; 32],
+    client: ClientHello,
     token: String,
     out: mpsc::Sender<String>,
     video: mpsc::Sender<BinaryFrame>,
-    /// `display_gen` of the current stream. A stream stops once this moves on.
+    /// `display_gen` of the current picture. Frames from before it moved on are dropped.
     generation: Arc<AtomicU32>,
     displays: Vec<DisplayInfo>,
     active: Option<DisplayInfo>,
-    stream: Option<(JoinHandle<()>, Instant)>,
-    follow: FollowMode,
-    /// Where `follow` last pointed. The stream moves only when this changes.
-    followed: Option<String>,
+    stream: Option<Stream>,
+    follow: FollowController,
     mode: InputMode,
+    /// Of the client's last update, and of ours.
     clipboard_sequence: Option<u64>,
+    clipboard_sent: u64,
+    /// Of what was last applied or sent, so that it doesn't go back and forth.
     clipboard_hash: Option<[u8; 32]>,
 }
 
@@ -311,7 +352,7 @@ impl Drop for Session {
 impl Session {
     fn new(
         host: Arc<Host>,
-        client_key: [u8; 32],
+        client: ClientHello,
         out: mpsc::Sender<String>,
         video: mpsc::Sender<BinaryFrame>,
         generation: Arc<AtomicU32>,
@@ -323,7 +364,7 @@ impl Session {
         });
         Self {
             host,
-            client_key,
+            client,
             token,
             out,
             video,
@@ -331,10 +372,10 @@ impl Session {
             displays: Vec::new(),
             active: None,
             stream: None,
-            follow: FollowMode::Off,
-            followed: None,
+            follow: FollowController::default(),
             mode: InputMode::Desktop,
             clipboard_sequence: None,
+            clipboard_sent: 0,
             clipboard_hash: None,
         }
     }
@@ -366,7 +407,7 @@ impl Session {
     }
 
     fn tick(&mut self) -> Result<(), Ended> {
-        if !self.host.trust.is_trusted(&self.client_key) {
+        if !self.host.trust.is_trusted(&self.client.public_key) {
             return Err("unpaired".into());
         }
 
@@ -385,25 +426,22 @@ impl Session {
             }
         }
 
-        if self.follow != FollowMode::Off {
-            let target = self.host.backend.followed_display(self.follow);
-            if target.is_some() && target != self.followed {
-                if let Some(id) = &target {
-                    self.select(id)?;
-                }
-                self.followed = target;
-            }
-        }
-
-        // It failed, or the picture changed size.
         let stopped = self
             .stream
             .as_ref()
-            .is_some_and(|(task, since)| task.is_finished() && since.elapsed() > STREAM_RETRY);
+            .is_some_and(|s| s.task.is_finished() && s.since.elapsed() > STREAM_RETRY);
         if stopped {
             self.restart_stream()?;
         }
         Ok(())
+    }
+
+    fn follow(&mut self) -> Result<(), Ended> {
+        let sample = self.host.backend.focus(&self.displays);
+        match self.follow.update(&sample, Instant::now()) {
+            Some(id) => self.select(&id),
+            None => Ok(()),
+        }
     }
 
     /// Streams the active display again as it is now, or the primary one if it is gone.
@@ -433,10 +471,10 @@ impl Session {
     }
 
     fn stream(&mut self, display: Option<DisplayInfo>) -> Result<(), Ended> {
-        // Also makes the previous stream stop.
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.stream = None;
         self.active = display.clone();
+        self.follow
+            .set_current(display.as_ref().map(|d| d.id.clone()));
         let hash = content_sha256(self.token.as_bytes());
         for live in self.host.live.lock().iter_mut() {
             if live.token_hash == hash {
@@ -444,21 +482,59 @@ impl Session {
             }
         }
         let Some(display) = display else {
+            self.stream = None;
             return Ok(());
         };
         self.send(&ControlMessage::DisplayChanged {
             display: display.clone(),
         })?;
+        let mut show = Show {
+            display,
+            generation,
+        };
+        if let Some(stream) = &mut self.stream {
+            match stream.show.send(show) {
+                Ok(()) => {
+                    stream.since = Instant::now();
+                    return Ok(());
+                }
+                // It has failed meanwhile.
+                Err(unsent) => show = unsent.0,
+            }
+        }
         let backend = self.host.backend.clone();
-        let current = self.generation.clone();
         let video = self.video.clone();
+        // Weak, because the writer finishes once the session has dropped its sender.
+        let out = self.out.downgrade();
+        let (sender, shows) = channel();
         let task = tokio::task::spawn_blocking(move || {
-            if let Err(e) = capture(&*backend, &display, generation, &current, &video) {
-                log::warn!("streaming {}: {e}", display.name);
+            if let Err(e) = stream(&*backend, show, &shows, &video, &out) {
+                log::warn!("streaming stopped: {e}");
             }
         });
-        self.stream = Some((task, Instant::now()));
+        self.stream = Some(Stream {
+            show: sender,
+            task,
+            since: Instant::now(),
+        });
         Ok(())
+    }
+
+    /// Sends the client what was copied on the host, unless it is what the client just sent.
+    fn share_clipboard(&mut self, content: ClipboardContent) -> Result<(), Ended> {
+        if !self.client.capabilities.contains(Capabilities::CLIPBOARD) {
+            return Ok(());
+        }
+        let content_hash = hash(&content);
+        if self.clipboard_hash.replace(content_hash) == Some(content_hash) {
+            return Ok(());
+        }
+        self.clipboard_sent += 1;
+        self.send(&ControlMessage::ClipboardUpdate {
+            sequence: self.clipboard_sent,
+            content_hash,
+            content,
+        })
     }
 
     fn receive(&mut self, message: Message) -> Result<(), Ended> {
@@ -491,11 +567,12 @@ impl Session {
                 client_ts_us,
                 server_ts_us: self.host.started.elapsed().as_micros() as u64,
             })?,
-            ControlMessage::SelectDisplay { display_id } => self.select(&display_id)?,
-            ControlMessage::SetFollowMode { mode } => {
-                self.follow = mode;
-                self.followed = None;
+            ControlMessage::SelectDisplay { display_id } => {
+                let sample = self.host.backend.focus(&self.displays);
+                self.follow.settle(&sample);
+                self.select(&display_id)?;
             }
+            ControlMessage::SetFollowMode { mode } => self.follow.set_mode(mode),
             // Every stream starts with a keyframe, even if the picture never changes again.
             ControlMessage::RequestKeyframe => self.restart_stream()?,
             ControlMessage::SetInputMode { mode } => {
@@ -510,11 +587,7 @@ impl Session {
                 content_hash,
                 content,
             } => {
-                use iris_proto::protocol::ClipboardContent::{ImagePng, Text};
-                let actual = match &content {
-                    Text(text) => content_sha256(text.as_bytes()),
-                    ImagePng(png) => content_sha256(png),
-                };
+                let actual = hash(&content);
                 if actual != content_hash {
                     return Err("a clipboard update does not match its hash".into());
                 }
@@ -561,34 +634,112 @@ impl Session {
     }
 }
 
-/// Streams a display until `current` moves on from `generation` or the picture changes size.
-fn capture(
-    backend: &dyn HostBackend,
-    display: &DisplayInfo,
-    generation: u32,
-    current: &AtomicU32,
-    video: &mpsc::Sender<BinaryFrame>,
-) -> Result<(), String> {
-    let mut source = backend.open_display(display)?;
-    let mut encoder: Option<(Box<dyn VideoEncoder>, (u32, u32))> = None;
-    while current.load(Ordering::Relaxed) == generation {
-        let Some(frame) = source.next_frame()? else {
-            continue;
+fn hash(content: &ClipboardContent) -> [u8; 32] {
+    match content {
+        ClipboardContent::Text(text) => content_sha256(text.as_bytes()),
+        ClipboardContent::ImagePng(png) => content_sha256(png),
+    }
+}
+
+/// Counts what is streamed and reports it about once a second.
+struct Stats {
+    since: Instant,
+    frames: u32,
+    bytes: usize,
+    encoding: Duration,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            bytes: 0,
+            encoding: Duration::ZERO,
+        }
+    }
+
+    fn report(&mut self, out: &mpsc::WeakSender<String>) {
+        let elapsed = self.since.elapsed();
+        if elapsed < STATS_INTERVAL {
+            return;
+        }
+        let message = ControlMessage::StreamStats {
+            fps: self.frames as f32 / elapsed.as_secs_f32(),
+            bitrate_kbps: (self.bytes as f32 / 125.0 / elapsed.as_secs_f32()) as u32,
+            encode_ms: self.encoding.as_secs_f32() * 1000.0 / self.frames.max(1) as f32,
+            codec: VideoCodec::H264,
         };
-        let size = (frame.width, frame.height);
-        let encoder = match &mut encoder {
-            Some((encoder, old)) if *old == size => encoder,
-            Some(_) => return Ok(()),
-            none => {
-                let config = EncoderConfig {
-                    width: frame.width,
-                    height: frame.height,
-                    fps: FPS,
-                    max_kbps: MAX_KBPS,
-                    min_kbps: MIN_KBPS,
-                };
-                &mut none.insert((create_encoder(&config)?, size)).0
+        *self = Self::new();
+        // Clients that read too slowly can do without.
+        if let (Some(out), Ok(text)) = (out.upgrade(), json(&message)) {
+            let _ = out.try_send(text);
+        }
+    }
+}
+
+/// Streams what `shows` says until its sender is gone, starting with `show`.
+fn stream(
+    backend: &dyn HostBackend,
+    mut show: Show,
+    shows: &Receiver<Show>,
+    video: &mpsc::Sender<BinaryFrame>,
+    out: &mpsc::WeakSender<String>,
+) -> Result<(), String> {
+    let mut source = backend.open_display(&show.display)?;
+    let mut encoder: Option<(Box<dyn VideoEncoder>, EncoderConfig)> = None;
+    let mut last: Option<CapturedFrame> = None;
+    // This generation still needs its keyframe.
+    let mut starting = true;
+    let mut stats = Stats::new();
+    loop {
+        let mut next = None;
+        loop {
+            match shows.try_recv() {
+                Ok(show) => next = Some(show),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
             }
+        }
+        if let Some(next) = next {
+            if next.display != show.display {
+                last = None;
+                source.switch_display(&next.display)?;
+            }
+            if let Some((encoder, _)) = &mut encoder {
+                encoder.request_keyframe();
+            }
+            starting = true;
+            show = next;
+        }
+        stats.report(out);
+
+        let began = Instant::now();
+        // The keyframe can't wait for a picture that may never change again.
+        if !starting || last.is_none() {
+            match source.next_frame()? {
+                Some(frame) => last = Some(frame),
+                None => continue,
+            }
+        }
+        let Some(frame) = &last else { continue };
+
+        let config = EncoderConfig {
+            width: frame.width,
+            height: frame.height,
+            fps: FPS,
+            max_kbps: MAX_KBPS,
+            min_kbps: MIN_KBPS,
+        };
+        let encoder = match &mut encoder {
+            Some((encoder, old)) => {
+                if *old != config {
+                    encoder.reconfigure(&config)?;
+                    *old = config;
+                }
+                encoder
+            }
+            none => &mut none.insert((create_encoder(&config)?, config)).0,
         };
         let planes: Vec<Plane> = frame
             .planes
@@ -598,22 +749,28 @@ fn capture(
                 stride: p.stride,
             })
             .collect();
+        let encoding = Instant::now();
         let packet = encoder.encode(&Frame {
             format: frame.format,
             planes: &planes,
             timestamp_us: frame.timestamp_us,
         })?;
-        if let Some(packet) = packet {
+        stats.encoding += encoding.elapsed();
+        // While starting, a packet that isn't a keyframe belongs to the display before.
+        if let Some(packet) = packet.filter(|p| p.is_keyframe || !starting) {
+            starting = false;
+            stats.frames += 1;
+            stats.bytes += packet.data.len();
             let sent = video.blocking_send(BinaryFrame::Video {
                 keyframe: packet.is_keyframe,
                 timestamp_us: packet.timestamp_us,
-                display_gen: generation,
+                display_gen: show.generation,
                 data: packet.data,
             });
             if sent.is_err() {
                 return Ok(());
             }
         }
+        thread::sleep((Duration::from_secs(1) / FPS).saturating_sub(began.elapsed()));
     }
-    Ok(())
 }

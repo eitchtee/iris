@@ -136,6 +136,12 @@ extern "C" {
     pub fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, value: i64);
     pub fn CGEventKeyboardSetUnicodeString(e: CGEventRef, len: usize, s: *const u16);
     pub fn CGEventPost(tap: u32, e: CGEventRef);
+    pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    pub fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
+    pub fn CGGetDisplaysWithPoint(at: CGPoint, max: u32, ids: *mut u32, count: *mut u32) -> i32;
+    pub fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> CFArrayRef;
+    pub static kCGWindowLayer: CFStringRef;
+    pub static kCGWindowBounds: CFStringRef;
 
     pub fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
     pub fn CGColorSpaceRelease(cs: CGColorSpaceRef);
@@ -154,6 +160,8 @@ extern "C" {
 
 pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 pub const kCGHIDEventTap: u32 = 0;
+pub const kCGWindowListOptionOnScreenOnly: u32 = 1;
+pub const kCGWindowListExcludeDesktopElements: u32 = 1 << 4;
 pub const kCGConfigureForAppOnly: u32 = 0;
 
 pub const kCGEventLeftMouseDown: u32 = 1;
@@ -218,6 +226,8 @@ extern "C" {
     pub fn CVPixelBufferUnlockBaseAddress(pb: CVPixelBufferRef, flags: u64) -> i32;
     pub fn CVPixelBufferGetBaseAddressOfPlane(pb: CVPixelBufferRef, plane: usize) -> *const u8;
     pub fn CVPixelBufferGetBytesPerRowOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
+    pub fn CVPixelBufferGetBaseAddress(pb: CVPixelBufferRef) -> *const c_void;
+    pub fn CVPixelBufferGetBytesPerRow(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetWidth(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetHeight(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetPixelFormatType(pb: CVPixelBufferRef) -> u32;
@@ -225,6 +235,7 @@ extern "C" {
 pub const kCVPixelBufferLock_ReadOnly: u64 = 1;
 /// '420v': NV12, video range.
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: u32 = 0x3432_3076;
+pub const kCVPixelFormatType_32BGRA: u32 = 0x4247_5241;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

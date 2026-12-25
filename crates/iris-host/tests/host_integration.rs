@@ -1,11 +1,16 @@
 //! A client on this machine talking to a real host over TLS.
 
-use std::{path::Path, sync::Arc, thread, time::Duration};
+use std::{
+    path::Path,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use futures_util::{SinkExt, StreamExt};
 use iris_host::{
     tls::certificate_fingerprint, CapturedFrame, CapturedPlane, FrameSource, HostBackend,
-    HostConfig, HostHandle, HostServer, PairingPrompt,
+    HostConfig, HostHandle, HostServer, LiveHostBackend, PairingPrompt,
 };
 use iris_proto::{
     auth::{content_sha256, DeviceIdentity},
@@ -13,16 +18,16 @@ use iris_proto::{
     hid::HidUsage,
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DisplayInfo,
-        FollowMode, InputEvent, InputMode, PROTOCOL_VERSION,
+        FollowMode, InputEvent, InputMode, VideoCodec, PROTOCOL_VERSION,
     },
 };
-use iris_voxl::encoder_trait::FrameFormat;
+use iris_voxl::{encoder_trait::FrameFormat, follow::FocusSample};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::timeout,
 };
 use tokio_rustls::{
@@ -43,7 +48,8 @@ use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 struct TestBackend {
     done: Mutex<Vec<String>>,
     unplugged: Mutex<bool>,
-    followed: Mutex<Option<String>>,
+    focus: Mutex<FocusSample>,
+    clipboard: watch::Sender<Option<ClipboardContent>>,
 }
 
 fn display(id: &str, width: u32) -> DisplayInfo {
@@ -71,11 +77,11 @@ impl HostBackend for TestBackend {
     }
 
     fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
-        Ok(Box::new(TestSource(display.width, display.height)))
+        Ok(Box::new(StillSource(Some(display.clone()))))
     }
 
-    fn followed_display(&self, _: FollowMode) -> Option<String> {
-        self.followed.lock().clone()
+    fn focus(&self, _: &[DisplayInfo]) -> FocusSample {
+        self.focus.lock().clone()
     }
 
     fn input(&self, event: InputEvent, display: Option<&DisplayInfo>) {
@@ -85,6 +91,11 @@ impl HostBackend for TestBackend {
 
     fn set_clipboard(&self, content: ClipboardContent) {
         self.done.lock().push(format!("{content:?}"));
+        self.clipboard.send_replace(Some(content));
+    }
+
+    fn clipboard(&self) -> watch::Receiver<Option<ClipboardContent>> {
+        self.clipboard.subscribe()
     }
 
     fn send_sas(&self) {
@@ -96,23 +107,32 @@ impl HostBackend for TestBackend {
     }
 }
 
-struct TestSource(u32, u32);
+/// A display on which nothing changes, so it has only one frame each time it is opened.
+struct StillSource(Option<DisplayInfo>);
 
-impl FrameSource for TestSource {
+impl FrameSource for StillSource {
     fn next_frame(&mut self) -> Result<Option<CapturedFrame>, String> {
         thread::sleep(Duration::from_millis(5));
-        let (w, h) = (self.0 as usize, self.1 as usize);
+        let Some(display) = self.0.take() else {
+            return Ok(None);
+        };
+        let (w, h) = (display.width as usize, display.height as usize);
         let plane = |stride: usize, rows: usize| CapturedPlane {
             data: vec![128; stride * rows].into(),
             stride,
         };
         Ok(Some(CapturedFrame {
             format: FrameFormat::I420,
-            width: self.0,
-            height: self.1,
+            width: display.width,
+            height: display.height,
             planes: vec![plane(w, h), plane(w / 2, h / 2), plane(w / 2, h / 2)],
             timestamp_us: 1,
         }))
+    }
+
+    fn switch_display(&mut self, display: &DisplayInfo) -> Result<(), String> {
+        self.0 = Some(display.clone());
+        Ok(())
     }
 }
 
@@ -221,7 +241,8 @@ async fn http(host: &HostHandle, request: &str, token: Option<&str>, body: &str)
     (status, body.into())
 }
 
-struct Client(WebSocketStream<TlsStream<TcpStream>>);
+/// A connection, and what the host can do.
+struct Client(WebSocketStream<TlsStream<TcpStream>>, Capabilities);
 
 impl Client {
     /// Connects and sends the hello of `identity`, returning the host's key and nonce.
@@ -230,20 +251,20 @@ impl Client {
             tokio_tungstenite::client_async("wss://localhost/ws", connect(host).await)
                 .await
                 .unwrap();
-        let mut client = Self(socket);
+        let mut client = Self(socket, Capabilities::default());
         client
             .send(ControlMessage::ClientHello(ClientHello {
                 protocol_version: PROTOCOL_VERSION,
                 public_key: identity.public_key(),
                 device_name: "Laptop\u{1b}[2J".into(),
-                capabilities: Capabilities::default(),
+                capabilities: Capabilities::CLIPBOARD,
             }))
             .await;
         let ControlMessage::ServerHello(hello) = client.control().await else {
             panic!("no server hello");
         };
         assert_eq!(hello.device_name, "Desk");
-        assert!(hello.capabilities.contains(Capabilities::GAME_MODE));
+        client.1 = hello.capabilities;
         let ControlMessage::AuthChallenge { nonce } = client.control().await else {
             panic!("no challenge");
         };
@@ -263,10 +284,14 @@ impl Client {
 
     /// Connects as an already paired client and reads the first display list.
     async fn paired(f: &Fixture) -> (Self, String) {
+        Self::paired_with(&f.host).await
+    }
+
+    async fn paired_with(host: &HostHandle) -> (Self, String) {
         let identity = DeviceIdentity::generate();
         let key = identity.public_key();
-        f.host.trust().add_trusted(&key, "test").unwrap();
-        let (mut client, verdict) = Self::authenticate(&f.host, &identity).await;
+        host.trust().add_trusted(&key, "test").unwrap();
+        let (mut client, verdict) = Self::authenticate(host, &identity).await;
         assert_eq!(verdict["status"], "accepted");
         assert!(matches!(
             client.control().await,
@@ -298,10 +323,25 @@ impl Client {
         }
     }
 
+    /// Skips the statistics, which can come at any time.
     async fn text(&mut self) -> Value {
         loop {
             if let Message::Text(text) = self.next().await.expect("the host hung up") {
-                return serde_json::from_str(&text).unwrap();
+                let message: Value = serde_json::from_str(&text).unwrap();
+                if message["type"] != "stream_stats" {
+                    return message;
+                }
+            }
+        }
+    }
+
+    async fn stats(&mut self) -> ControlMessage {
+        loop {
+            if let Message::Text(text) = self.next().await.expect("the host hung up") {
+                let message = serde_json::from_str(&text).unwrap();
+                if matches!(message, ControlMessage::StreamStats { .. }) {
+                    return message;
+                }
             }
         }
     }
@@ -362,6 +402,8 @@ async fn unknown_client_pairs_and_stays_paired_across_restarts() {
     let mut f = start().await;
     let identity = DeviceIdentity::generate();
     let (mut client, verdict) = Client::authenticate(&f.host, &identity).await;
+    let promised = Capabilities::GAME_MODE | Capabilities::MULTI_MONITOR;
+    assert_eq!(client.1, promised | Capabilities::FILE_TRANSFER);
     assert_eq!(verdict["status"], "pairing_required");
     assert_eq!(f.host.status().connected_clients, 0);
     client.send(ControlMessage::PairRequest).await;
@@ -521,13 +563,21 @@ async fn stream_moves_between_displays() {
     assert_eq!(client.video().await, (true, first + 1));
     assert_eq!(f.host.status().active_display_id.as_deref(), Some("two"));
 
-    *f.backend.followed.lock() = Some("one".into());
+    f.backend.focus.lock().cursor_display = Some("one".into());
     let mode = FollowMode::Cursor;
     client.send(ControlMessage::SetFollowMode { mode }).await;
     assert_eq!(client.control().await, changed("one", 64));
     assert_eq!(client.video().await, (true, first + 2));
     client.send(two()).await;
     assert_eq!(client.control().await, changed("two", 128));
+
+    // Grazing the other display does nothing, and going there does.
+    f.backend.focus.lock().cursor_display = Some("two".into());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    f.backend.focus.lock().cursor_display = Some("one".into());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    f.backend.focus.lock().cursor_display = Some("two".into());
+    client.sync().await;
 
     // Unplugged: the next message is the new list, so following left the choice alone.
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -542,6 +592,174 @@ async fn stream_moves_between_displays() {
     client.send(ControlMessage::RequestKeyframe).await;
     assert_eq!(client.control().await, changed("one", 64));
     while client.video().await != (true, first + 5) {}
+}
+
+#[tokio::test]
+async fn follow_modes_choose_what_to_follow() {
+    let f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    let shown = async |client: &mut Client| {
+        let ControlMessage::DisplayChanged { display } = client.control().await else {
+            panic!("no display change");
+        };
+        display.id
+    };
+    assert_eq!(shown(&mut client).await, "one");
+    *f.backend.focus.lock() = FocusSample {
+        cursor_display: Some("one".into()),
+        active_window_display: Some("two".into()),
+    };
+    let set = |mode| ControlMessage::SetFollowMode { mode };
+
+    client.send(set(FollowMode::ActiveWindow)).await;
+    assert_eq!(shown(&mut client).await, "two");
+    client.send(set(FollowMode::Cursor)).await;
+    assert_eq!(shown(&mut client).await, "one");
+
+    // Whichever moved last.
+    client.send(set(FollowMode::Both)).await;
+    assert_eq!(shown(&mut client).await, "two");
+    f.backend.focus.lock().cursor_display = Some("two".into());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.backend.focus.lock().cursor_display = Some("one".into());
+    assert_eq!(shown(&mut client).await, "one");
+
+    // Off: only what the client asks for, which is the next message.
+    client.send(set(FollowMode::Off)).await;
+    client.sync().await;
+    f.backend.focus.lock().cursor_display = Some("two".into());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.sync().await;
+    assert_eq!(f.host.status().active_display_id.as_deref(), Some("one"));
+}
+
+#[tokio::test]
+async fn statistics_arrive_every_second() {
+    let f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    let connected = Instant::now();
+    let ControlMessage::StreamStats {
+        fps,
+        bitrate_kbps: _,
+        encode_ms,
+        codec,
+    } = client.stats().await
+    else {
+        unreachable!()
+    };
+    assert_eq!(codec, VideoCodec::H264);
+    // The one frame that a still display has.
+    assert!(fps > 0.0 && fps <= 1.0, "{fps}");
+    assert!(encode_ms > 0.0);
+    client.stats().await;
+    let elapsed = connected.elapsed().as_secs_f32();
+    assert!((1.5..4.0).contains(&elapsed), "{elapsed}");
+}
+
+#[tokio::test]
+async fn clipboard_goes_both_ways_without_echo() {
+    let f = start().await;
+    let old = ClipboardContent::Text("copied before anyone connected".into());
+    f.backend.clipboard.send_replace(Some(old));
+    let (mut a, _) = Client::paired(&f).await;
+    let (mut b, _) = Client::paired(&f).await;
+    for client in [&mut a, &mut b] {
+        let first = client.control().await;
+        assert!(matches!(first, ControlMessage::DisplayChanged { .. }));
+    }
+    let update = |sequence, text: &str| ControlMessage::ClipboardUpdate {
+        sequence,
+        content_hash: content_sha256(text.as_bytes()),
+        content: ClipboardContent::Text(text.into()),
+    };
+    let copy = |text: &str| {
+        let content = ClipboardContent::Text(text.into());
+        f.backend.clipboard.send_replace(Some(content));
+    };
+
+    // Copied on the host: both get it, and what was there before stays private.
+    copy("from the host");
+    assert_eq!(a.control().await, update(1, "from the host"));
+    assert_eq!(b.control().await, update(1, "from the host"));
+
+    // From one client: applied, and passed on to the other one only.
+    a.send(update(9, "from a")).await;
+    assert_eq!(b.control().await, update(2, "from a"));
+    assert_eq!(*f.backend.done.lock(), [r#"Text("from a")"#]);
+
+    // The next thing `a` hears of is something else.
+    copy("from a");
+    copy("more from the host");
+    assert_eq!(a.control().await, update(2, "more from the host"));
+    assert_eq!(b.control().await, update(3, "more from the host"));
+}
+
+/// The real thing: this machine's displays, through its encoder and the client's decoder.
+#[tokio::test]
+#[ignore = "needs a desktop that is not locked"]
+async fn live_backend_streams_every_display() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = HostConfig::new(dir.path().into(), mpsc::channel(1).0);
+    config.bind_addr = ([127, 0, 0, 1], 0).into();
+    config.device_name = "Desk".into();
+    config.backend = Arc::new(LiveHostBackend::new());
+    let displays = config.backend.displays().unwrap();
+    let host = HostServer::start(config).await.unwrap();
+    let (mut client, _) = Client::paired_with(&host).await;
+    let live = Capabilities::AUTO_FOLLOW | Capabilities::CLIPBOARD | Capabilities::HW_ENCODE;
+    assert!(client.1.contains(live));
+
+    let mut decoder = iris_decode::video::create_default_decoder();
+    for (i, display) in displays.iter().enumerate() {
+        let started = Instant::now();
+        if i > 0 {
+            let display_id = display.id.clone();
+            client
+                .send(ControlMessage::SelectDisplay { display_id })
+                .await;
+        }
+        let changed = ControlMessage::DisplayChanged {
+            display: display.clone(),
+        };
+        assert_eq!(client.control().await, changed);
+        let mut first = true;
+        while started.elapsed() < Duration::from_millis(2500) {
+            let Ok(message) = timeout(Duration::from_millis(500), client.next()).await else {
+                continue; // a still display
+            };
+            let data = match message.expect("the host hung up") {
+                Message::Binary(data) => data,
+                Message::Text(text) => {
+                    println!("{text}");
+                    continue;
+                }
+                _ => continue,
+            };
+            let BinaryFrame::Video {
+                keyframe,
+                data,
+                display_gen,
+                timestamp_us,
+            } = BinaryFrame::decode(data).unwrap()
+            else {
+                panic!("not video");
+            };
+            assert_eq!((keyframe, display_gen), (first, i as u32 + 1));
+            let picture = decoder
+                .decode(&data, timestamp_us, display_gen, keyframe)
+                .unwrap()
+                .expect("a picture for every packet");
+            if std::mem::take(&mut first) {
+                let (w, h) = (picture.width, picture.height);
+                println!("{}: {w}x{h} after {:?}", display.id, started.elapsed());
+                let bgra = picture.buffer.into_packed_bgra(w).unwrap();
+                let black = bgra.chunks(4).all(|p| p[..3].iter().all(|&c| c < 8));
+                assert!(!black, "a black picture");
+            }
+        }
+        assert!(!first, "no video from {}", display.id);
+    }
+    host.shutdown().await;
 }
 
 #[tokio::test]
