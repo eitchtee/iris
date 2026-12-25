@@ -4,8 +4,10 @@
 //! real ones are in [`backends`].
 
 mod app;
+mod audio;
 pub mod backends;
 pub mod client;
+pub mod clipboard;
 pub mod integration;
 mod keys;
 pub mod state;

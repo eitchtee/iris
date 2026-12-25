@@ -135,6 +135,10 @@ impl HostView {
             )
             .child(detail("Device ID", self.device_id.to_string()))
             .child(detail("Name", self.device_name.clone()))
+            .children(self.backend.as_ref().map(|backend| {
+                let folder = backend.shared_folder().display().to_string();
+                detail("Shared folder", folder)
+            }))
             .child(row(false).child(label_cell("Port")).child(if stopped {
                 div().w(px(120.)).child(self.port.clone())
             } else {
@@ -219,7 +223,9 @@ fn label_cell(label: &'static str) -> Div {
 }
 
 fn detail(label: &'static str, value: String) -> Div {
-    row(false).child(label_cell(label)).child(value)
+    row(false)
+        .child(label_cell(label))
+        .child(div().flex_1().min_w_0().child(value))
 }
 
 fn peer_name(peer: &PeerInfo) -> Div {

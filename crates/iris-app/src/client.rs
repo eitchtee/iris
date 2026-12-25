@@ -6,7 +6,7 @@ use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use iris_proto::auth::{content_sha256, DeviceId, DeviceIdentity};
 use iris_proto::frame::BinaryFrame;
@@ -24,6 +24,7 @@ use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::{self, http::uri::Authority, Message};
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 
+use crate::clipboard::ClipboardUpdate;
 use crate::state::{StreamStats, DEFAULT_PORT};
 
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,11 +74,13 @@ pub enum ClientEvent {
     DisplayList(Vec<DisplayInfo>),
     DisplayChanged(DisplayInfo),
     VideoFrame(BinaryFrame),
+    /// One Opus packet.
+    AudioPacket(Bytes),
     Pong {
         rtt_ms: f32,
     },
     StreamStats(StreamStats),
-    ClipboardUpdate(ClipboardContent),
+    ClipboardUpdate(ClipboardUpdate),
     DesktopStateChanged(DesktopState),
     /// Always the last event.
     Disconnected(String),
@@ -93,7 +96,7 @@ pub enum ClientCommand {
     SendRawMouse { dx: i32, dy: i32 },
     SendRawKey { hid_usage: HidUsage, down: bool },
     SendSas,
-    SendClipboard(ClipboardContent),
+    SendClipboard(ClipboardUpdate),
     Disconnect,
 }
 
@@ -355,7 +358,7 @@ where
         let event = match message {
             Message::Binary(data) => match BinaryFrame::decode(data)? {
                 frame @ BinaryFrame::Video { .. } => ClientEvent::VideoFrame(frame),
-                // Audio playback is not part of the app yet.
+                BinaryFrame::Audio { data, .. } => ClientEvent::AudioPacket(data),
                 _ => continue,
             },
             Message::Text(json) => match serde_json::from_str(&json)? {
@@ -378,10 +381,16 @@ where
                     codec,
                 }),
                 ControlMessage::ClipboardUpdate {
-                    sequence, content, ..
+                    sequence,
+                    content_hash,
+                    content,
                 } if clipboard_sequence.is_none_or(|last| sequence > last) => {
                     clipboard_sequence = Some(sequence);
-                    ClientEvent::ClipboardUpdate(content)
+                    ClientEvent::ClipboardUpdate(ClipboardUpdate {
+                        sequence,
+                        content_hash,
+                        content,
+                    })
                 }
                 _ => continue,
             },
@@ -403,7 +412,6 @@ where
     S: Sink<Message, Error = tungstenite::Error> + Unpin,
 {
     let mut pings = interval(PING_INTERVAL);
-    let mut clipboard_sequence = 0;
     loop {
         let message = tokio::select! {
             command = commands.recv() => match command {
@@ -412,7 +420,7 @@ where
                     let _ = timeout(PING_INTERVAL, sink.close()).await;
                     return Ok(());
                 }
-                Some(command) => encode(command, &mut clipboard_sequence)?,
+                Some(command) => encode(command)?,
             },
             _ = pings.tick() => text(&ControlMessage::Ping { client_ts_us: micros(started) })?,
         };
@@ -428,7 +436,7 @@ where
     }
 }
 
-fn encode(command: ClientCommand, clipboard_sequence: &mut u64) -> Result<Message, ClientError> {
+fn encode(command: ClientCommand) -> Result<Message, ClientError> {
     let binary = |frame: BinaryFrame| {
         let mut buffer = BytesMut::new();
         frame.encode(&mut buffer);
@@ -447,17 +455,11 @@ fn encode(command: ClientCommand, clipboard_sequence: &mut u64) -> Result<Messag
         ClientCommand::SetInputMode(mode) => ControlMessage::SetInputMode { mode },
         ClientCommand::SendInput(event) => ControlMessage::InputEvent { event },
         ClientCommand::SendSas => ControlMessage::SendSas,
-        ClientCommand::SendClipboard(content) => {
-            *clipboard_sequence += 1;
-            ControlMessage::ClipboardUpdate {
-                sequence: *clipboard_sequence,
-                content_hash: match &content {
-                    ClipboardContent::Text(text) => content_sha256(text.as_bytes()),
-                    ClipboardContent::ImagePng(png) => content_sha256(png),
-                },
-                content,
-            }
-        }
+        ClientCommand::SendClipboard(update) => ControlMessage::ClipboardUpdate {
+            sequence: update.sequence,
+            content_hash: update.content_hash,
+            content: update.content,
+        },
         ClientCommand::Disconnect => return Ok(Message::Close(None)),
     };
     text(&message)
@@ -719,13 +721,19 @@ mod tests {
             display_gen: 3,
             data: bytes::Bytes::from_static(&[1, 2]),
         };
-        let mut encoded = BytesMut::new();
-        video.encode(&mut encoded);
-        socket
-            .send(Message::Binary(encoded.freeze()))
-            .await
-            .unwrap();
+        let packet = Bytes::from_static(&[7, 8]);
+        let audio = BinaryFrame::Audio {
+            timestamp_us: 1,
+            data: packet.clone(),
+        };
+        for frame in [&video, &audio] {
+            let mut encoded = BytesMut::new();
+            frame.encode(&mut encoded);
+            let message = Message::Binary(encoded.freeze());
+            socket.send(message).await.unwrap();
+        }
         assert_eq!(events.recv().await, Some(ClientEvent::VideoFrame(video)));
+        assert_eq!(events.recv().await, Some(ClientEvent::AudioPacket(packet)));
 
         // The repeated sequence number is stale.
         for (sequence, content) in [(4, "new"), (4, "stale"), (5, "newer")] {
@@ -739,11 +747,15 @@ mod tests {
             )
             .await;
         }
-        for expected in ["new", "newer"] {
-            let content = ClipboardContent::Text(expected.into());
+        for (sequence, expected) in [(4, "new"), (5, "newer")] {
+            let update = ClipboardUpdate {
+                sequence,
+                content_hash: [0; 32],
+                content: ClipboardContent::Text(expected.into()),
+            };
             assert_eq!(
                 events.recv().await,
-                Some(ClientEvent::ClipboardUpdate(content))
+                Some(ClientEvent::ClipboardUpdate(update))
             );
         }
 

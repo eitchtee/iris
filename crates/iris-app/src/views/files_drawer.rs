@@ -5,14 +5,16 @@ use std::time::Duration;
 
 use gpui::{
     div, ease_out_quint, prelude::*, px, relative, rgb, Animation, AnimationExt, Context, Div,
-    PathPromptOptions, Role, Task, Window,
+    ExternalPaths, PathPromptOptions, Role, Task, Window,
 };
 use tokio::sync::mpsc;
 
 use crate::integration::{FileRequests, FileSession, FileTransferBridge};
-use crate::ui::{self, button, notice, row, theme, ButtonKind};
+use crate::ui::{self, banner, button, row, theme, ButtonKind};
 
 pub const WIDTH: f32 = 380.;
+/// How long good news stays. Errors stay until dismissed.
+const TOAST_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
@@ -52,6 +54,8 @@ pub enum FileTransferEvent {
         name: String,
         direction: Direction,
         total_bytes: u64,
+        /// Remote folder of an upload, local path of a download.
+        destination: String,
     },
     Progress {
         id: u64,
@@ -70,6 +74,7 @@ struct Transfer {
     direction: Direction,
     done_bytes: u64,
     total_bytes: u64,
+    destination: String,
     result: Option<Result<(), String>>,
 }
 
@@ -81,6 +86,29 @@ impl Transfer {
             (_, total) => (self.done_bytes as f32 / total as f32).min(1.0),
         }
     }
+
+    fn end(&mut self, result: Result<(), String>) -> Toast {
+        let Self {
+            name, destination, ..
+        } = self;
+        let toast = Toast {
+            failed: result.is_err(),
+            text: match (&result, self.direction) {
+                (Ok(()), Direction::Upload) => format!("Uploaded {name} to {destination}"),
+                (Ok(()), Direction::Download) => format!("Downloaded to {destination}"),
+                (Err(error), Direction::Upload) => format!("Could not upload {name}: {error}"),
+                (Err(error), Direction::Download) => format!("Could not download {name}: {error}"),
+            },
+        };
+        self.result = Some(result);
+        toast
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Toast {
+    text: String,
+    failed: bool,
 }
 
 #[derive(Default)]
@@ -91,6 +119,7 @@ struct DrawerState {
     /// Name of the chosen file in the current folder.
     selected: Option<String>,
     transfers: Vec<Transfer>,
+    toast: Option<Toast>,
 }
 
 impl DrawerState {
@@ -111,12 +140,14 @@ impl DrawerState {
                 name,
                 direction,
                 total_bytes,
+                destination,
             } => self.transfers.push(Transfer {
                 id,
                 name,
                 direction,
                 done_bytes: 0,
                 total_bytes,
+                destination,
                 result: None,
             }),
             FileTransferEvent::Progress { id, done_bytes } => {
@@ -125,14 +156,23 @@ impl DrawerState {
                 }
             }
             FileTransferEvent::Ended { id, result } => {
-                let uploaded = result.is_ok();
                 if let Some(transfer) = self.transfer(id) {
-                    transfer.result = Some(result);
-                    return uploaded && transfer.direction == Direction::Upload;
+                    let direction = transfer.direction;
+                    let toast = transfer.end(result);
+                    let uploaded = !toast.failed && direction == Direction::Upload;
+                    self.show_toast(toast);
+                    return uploaded;
                 }
             }
         }
         false
+    }
+
+    /// The rest of a batch must not hide that one of its files failed.
+    fn show_toast(&mut self, toast: Toast) {
+        if toast.failed || self.toast.as_ref().is_none_or(|old| !old.failed) {
+            self.toast = Some(toast);
+        }
     }
 
     fn transfer(&mut self, id: u64) -> Option<&mut Transfer> {
@@ -144,7 +184,8 @@ pub struct FilesDrawer {
     state: DrawerState,
     /// `None` when this build or the host has no file transfer.
     requests: Option<FileRequests>,
-    error: Option<String>,
+    /// Hides the toast unless it is about a failure.
+    toast_timer: Task<()>,
     _events: Task<()>,
 }
 
@@ -157,12 +198,16 @@ impl FilesDrawer {
         let drawer = Self {
             state: DrawerState::default(),
             requests: bridge.map(|(bridge, session)| bridge.open(session, sender)),
-            error: None,
+            toast_timer: Task::ready(()),
             _events: cx.spawn(async move |this, cx| {
                 while let Some(event) = events.recv().await {
                     let update = this.update(cx, |this, cx| {
+                        let ended = matches!(event, FileTransferEvent::Ended { .. });
                         if this.state.apply(event) {
                             this.request(FileTransferRequest::List(this.state.path.clone()));
+                        }
+                        if ended {
+                            this.start_toast_timer(cx);
                         }
                         cx.notify();
                     });
@@ -188,6 +233,51 @@ impl FilesDrawer {
         cx.notify();
     }
 
+    fn start_toast_timer(&mut self, cx: &mut Context<Self>) {
+        self.toast_timer = match &self.state.toast {
+            Some(toast) if !toast.failed => cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(TOAST_TIME).await;
+                let _ = this.update(cx, |this, cx| this.dismiss_toast(cx));
+            }),
+            _ => Task::ready(()),
+        };
+    }
+
+    fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.state.toast = None;
+        cx.notify();
+    }
+
+    /// Shown by the session, so that it is seen while the drawer is closed too.
+    pub fn toast(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let toast = self.state.toast.clone()?;
+        let color = if toast.failed {
+            theme::DANGER
+        } else {
+            theme::ONLINE
+        };
+        let dismiss = cx.listener(|this, _, _, cx| this.dismiss_toast(cx));
+        Some(banner("dismiss-toast", toast.text, color, dismiss))
+    }
+
+    /// Whether files can be uploaded.
+    pub fn available(&self) -> bool {
+        self.requests.is_some()
+    }
+
+    /// Uploads files dropped on the window to the open folder.
+    pub fn drop_files(&mut self, dropped: &ExternalPaths, cx: &mut Context<Self>) {
+        self.upload_all(dropped.paths().to_vec(), self.state.path.clone(), cx);
+    }
+
+    fn upload_all(&mut self, files: Vec<PathBuf>, to: Vec<String>, cx: &mut Context<Self>) {
+        self.dismiss_toast(cx);
+        for from in files {
+            let to_folder = to.clone();
+            self.request(FileTransferRequest::Upload { from, to_folder });
+        }
+    }
+
     fn upload(&mut self, cx: &mut Context<Self>) {
         let to_folder = self.state.path.clone();
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -199,12 +289,8 @@ impl FilesDrawer {
         cx.spawn(async move |this, cx| {
             let Ok(picked) = picked.await else { return };
             let _ = this.update(cx, |this, cx| match picked {
-                Ok(paths) => {
-                    for from in paths.into_iter().flatten() {
-                        let to_folder = to_folder.clone();
-                        this.request(FileTransferRequest::Upload { from, to_folder });
-                    }
-                }
+                Ok(Some(files)) => this.upload_all(files, to_folder, cx),
+                Ok(None) => {}
                 Err(error) => this.fail(error.to_string(), cx),
             });
         })
@@ -219,7 +305,10 @@ impl FilesDrawer {
         cx.spawn(async move |this, cx| {
             let Ok(picked) = picked.await else { return };
             let _ = this.update(cx, |this, cx| match picked {
-                Ok(Some(to)) => this.request(FileTransferRequest::Download { from, to }),
+                Ok(Some(to)) => {
+                    this.dismiss_toast(cx);
+                    this.request(FileTransferRequest::Download { from, to });
+                }
                 Ok(None) => {}
                 Err(error) => this.fail(error.to_string(), cx),
             });
@@ -228,7 +317,11 @@ impl FilesDrawer {
     }
 
     fn fail(&mut self, error: String, cx: &mut Context<Self>) {
-        self.error = Some(error);
+        self.state.show_toast(Toast {
+            text: error,
+            failed: true,
+        });
+        self.toast_timer = Task::ready(());
         cx.notify();
     }
 
@@ -360,7 +453,7 @@ impl FilesDrawer {
 
 impl Render for FilesDrawer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let available = self.requests.is_some();
+        let available = self.available();
         let selected = self.state.selected.clone();
         let list = match &self.state.entries {
             _ if !available => ui::muted("File transfer is not available with this host.").p_4(),
@@ -380,6 +473,15 @@ impl Render for FilesDrawer {
             .bg(rgb(theme::SURFACE))
             .border_l_1()
             .border_color(rgb(theme::BORDER))
+            .when(available, |drawer| {
+                drawer
+                    .drag_over::<ExternalPaths>(|style, _, _, _| {
+                        style
+                            .bg(rgb(theme::RAISED))
+                            .border_color(rgb(theme::ACCENT))
+                    })
+                    .on_drop(cx.listener(|this, dropped, _, cx| this.drop_files(dropped, cx)))
+            })
             .child(div().p_3().child(self.breadcrumbs(cx)))
             .child(
                 div()
@@ -391,7 +493,6 @@ impl Render for FilesDrawer {
                     .border_color(rgb(theme::BORDER))
                     .child(list),
             )
-            .children(self.error.clone().map(|e| notice(e, theme::DANGER).m_3()))
             .child(
                 div()
                     .id("transfers")
@@ -400,6 +501,9 @@ impl Render for FilesDrawer {
                     .overflow_y_scroll()
                     .child(self.transfers()),
             )
+            .when(available, |drawer| {
+                drawer.child(ui::muted("Drop files here to upload them to this folder.").px_3())
+            })
             .child(
                 div()
                     .flex()
@@ -475,6 +579,7 @@ mod tests {
                 name: "a.txt".into(),
                 direction,
                 total_bytes: 200,
+                destination: "Documents".into(),
             });
         }
         state.apply(FileTransferEvent::Progress {
@@ -488,6 +593,43 @@ mod tests {
         assert!(state.apply(ended(1, Ok(()))));
         assert_eq!(state.transfers[0].fraction(), 1.0);
         assert!(!state.apply(ended(2, Ok(()))));
+    }
+
+    #[test]
+    fn toasts_tell_how_transfers_ended() {
+        let mut state = DrawerState::default();
+        let mut end = |id, direction, destination: &str, result: Result<(), &str>| {
+            state.apply(FileTransferEvent::Started {
+                id,
+                name: "a.txt".into(),
+                direction,
+                total_bytes: 1,
+                destination: destination.into(),
+            });
+            let result = result.map_err(String::from);
+            state.apply(FileTransferEvent::Ended { id, result });
+            state.toast.clone().unwrap()
+        };
+        let toast = |text: &str, failed| Toast {
+            text: text.into(),
+            failed,
+        };
+        assert_eq!(
+            end(1, Direction::Download, "C:/Downloads/a.txt", Ok(())),
+            toast("Downloaded to C:/Downloads/a.txt", false)
+        );
+        assert_eq!(
+            end(2, Direction::Upload, "Documents", Ok(())),
+            toast("Uploaded a.txt to Documents", false)
+        );
+        let failure = toast("Could not upload a.txt: it exists", true);
+        assert_eq!(
+            end(3, Direction::Upload, "Documents", Err("it exists")),
+            failure
+        );
+        assert_eq!(end(4, Direction::Upload, "Documents", Ok(())), failure);
+        let newer = toast("Could not download a.txt: gone", true);
+        assert_eq!(end(5, Direction::Download, "", Err("gone")), newer);
     }
 
     #[test]

@@ -186,7 +186,6 @@ pub struct SessionHudState {
     pub follow_mode: FollowMode,
     pub capture_hotkeys: bool,
     pub game_mode: bool,
-    pub clipboard_sync: bool,
     /// Features both peers support.
     pub capabilities: Capabilities,
     pub desktop_state: DesktopState,
@@ -212,7 +211,6 @@ impl Default for SessionHudState {
             follow_mode: FollowMode::Off,
             capture_hotkeys: false,
             game_mode: false,
-            clipboard_sync: true,
             capabilities: Capabilities::default(),
             desktop_state: DesktopState::Unknown,
             stats: None,
