@@ -140,6 +140,9 @@ keys! {
     F22: 0x71, (0x6D, false), None;
     F23: 0x72, (0x6E, false), None;
     F24: 0x73, (0x76, false), None;
+    KP_COMMA: 0x85, (0x7E, false), Some(0x5F);
+    INTERNATIONAL_1: 0x87, (0x73, false), Some(0x5E);
+    INTERNATIONAL_3: 0x89, (0x7D, false), Some(0x5D);
     LEFT_CTRL: 0xE0, (0x1D, false), Some(0x3B);
     LEFT_SHIFT: 0xE1, (0x2A, false), Some(0x38);
     LEFT_ALT: 0xE2, (0x38, false), Some(0x3A);
@@ -203,6 +206,22 @@ mod tests {
         ] {
             assert_eq!(win_scancode_to_hid(scancode, false), Some(plain));
             assert_eq!(win_scancode_to_hid(scancode, true), Some(extended));
+        }
+    }
+
+    #[test]
+    fn iso_abnt2_and_jis_keys_round_trip() {
+        for (usage, scancode, keycode) in [
+            (0x64, 0x56, 0x0A), // ISO key next to left Shift
+            (0x85, 0x7E, 0x5F), // ABNT2 numpad `.`
+            (0x87, 0x73, 0x5E), // ABNT2 `/` `?`, JIS Ro
+            (0x89, 0x7D, 0x5D), // JIS Yen
+        ] {
+            let usage = HidUsage(usage);
+            assert_eq!(win_scancode_to_hid(scancode, false), Some(usage));
+            assert_eq!(hid_to_win_scancode(usage), Some((scancode, false)));
+            assert_eq!(macos_keycode_to_hid(keycode), Some(usage));
+            assert_eq!(hid_to_macos_keycode(usage), Some(keycode));
         }
     }
 
