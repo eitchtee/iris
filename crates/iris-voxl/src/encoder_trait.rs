@@ -1,6 +1,4 @@
-//! The seam between Iris and its video encoders. [`create_encoder`] picks one; a GPU encoder
-//! (NVENC, Media Foundation, VideoToolbox) plugs in by implementing [`VideoEncoder`] and being
-//! tried there first.
+//! The seam between Iris and its video encoders. [`create_encoder`] picks one.
 
 use bytes::Bytes;
 
@@ -12,13 +10,13 @@ pub struct EncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub max_kbps: u32,
-    /// Floor for encoders that target a bitrate. x264 targets quality, so it ignores this and
-    /// spends less whenever the picture is simple.
+    /// Floor for encoders that need one. Those here ignore it and spend less whenever the
+    /// picture is simple.
     pub min_kbps: u32,
 }
 
 impl EncoderConfig {
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         let ok_size = |n: u32| n > 0 && n % 2 == 0 && n <= 16384;
         if !ok_size(self.width) || !ok_size(self.height) {
             return Err(format!(
@@ -67,7 +65,7 @@ pub struct Frame<'a> {
 impl Frame<'_> {
     /// Checks that the planes hold a whole `cfg`-sized picture, which encoders rely on when
     /// they hand the pointers to native code.
-    fn validate(&self, cfg: &EncoderConfig) -> Result<(), String> {
+    pub(crate) fn validate(&self, cfg: &EncoderConfig) -> Result<(), String> {
         let (w, h) = (cfg.width as usize, cfg.height as usize);
         // Bytes per row and rows of each plane.
         let layout: &[(usize, usize)] = match self.format {
@@ -127,13 +125,24 @@ pub trait VideoEncoder: Send {
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), String>;
 }
 
-/// The best encoder this build has. GPU encoders go first here once they exist.
+/// The best encoder that works here: the system's own, then x264 if it is built in.
 pub fn create_encoder(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, String> {
+    cfg.validate()?;
+    #[cfg(target_os = "windows")]
+    match crate::hw_encoder::MediaFoundationEncoder::new(cfg) {
+        Ok(encoder) => return Ok(Box::new(encoder)),
+        Err(e) => log::warn!("no Media Foundation encoder: {e}"),
+    }
+    #[cfg(target_os = "macos")]
+    match crate::hw_encoder::VideoToolboxEncoder::new(cfg) {
+        Ok(encoder) => return Ok(Box::new(encoder)),
+        Err(e) => log::warn!("no VideoToolbox encoder: {e}"),
+    }
     #[cfg(feature = "x264")]
     return Ok(Box::new(X264Encoder::new(cfg)?));
     #[cfg(not(feature = "x264"))]
     {
-        log::warn!("built without a video encoder: streams will carry no picture");
+        log::warn!("no video encoder: the stream will carry no picture");
         Ok(Box::new(StubEncoder::new(cfg)?))
     }
 }

@@ -22,9 +22,12 @@ mentions is not here.
 Added:
 
 - `src/encoder_trait.rs`: the `VideoEncoder` trait, `StubEncoder`, `X264Encoder` and
-  `create_encoder`, where GPU encoders plug in. voxl's own pipeline (`src/video.rs`) still calls
-  `src/encoder.rs` directly.
+  `create_encoder`. voxl's own pipeline (`src/video.rs`) still calls `src/encoder.rs` directly.
+- `src/hw_encoder.rs`: Media Foundation and VideoToolbox H.264.
 - `src/displays.rs`: `list_displays` for Windows and macOS.
+- `src/live_capture.rs`: captures any one display and switches between them.
+- `src/follow.rs`: which display has the cursor and the active window, and when to follow them.
+- `src/clipboard.rs`, `tests/clipboard.rs`: the clipboard without voxl's `Hub`.
 
 Changed:
 
@@ -35,7 +38,11 @@ Changed:
 - `src/win/audio_device.rs`: split from `src/win/audio.rs`, so the microphone builds without Opus.
 - `src/mic.rs`: Opus packets are ignored without `opus-audio`; PCM still works.
 - `src/server.rs`: the web page's routes need `web-client`.
-- `src/win/capture.rs`: `Capturer::convert` needs `x264`, because it uses libyuv.
+- `src/win/capture.rs`: `Capturer::convert` needs `x264`, because it uses libyuv. `open_dup` takes
+  the output to duplicate, and it and `Dup` are visible to the crate.
+- `src/win/desktop.rs`, `src/mac/desktop.rs`: `read_clipboard`, `write_clipboard` and
+  `clipboard_change_count` were split out of the code that talks to the `Hub`.
+- `src/mac/capture.rs`, `src/mac/ffi.rs`: `dict_i64` is visible to the crate; more bindings.
 - `src/mac/mod.rs`: `native_scale` is visible to the crate.
 - `src/tls.rs`: allows a rustls deprecation newer than upstream's lock file.
 

@@ -51,28 +51,63 @@ impl ClipboardHandle {
         if !self.to_server {
             return;
         }
-        let pb = NSPasteboard::generalPasteboard();
         let mut st = self.state.lock();
+        write_clipboard(&content);
+        match content {
+            ClipContent::Text(t) => *self.hub.last_clipboard.lock() = Some(t),
+            ClipContent::Image(png) => st.last_image = Some(hash(&png)),
+        }
+        st.own_change = clipboard_change_count();
+    }
+}
+
+/// Goes up whenever the pasteboard changes.
+pub fn clipboard_change_count() -> isize {
+    NSPasteboard::generalPasteboard().changeCount()
+}
+
+/// Replaces what is on the pasteboard. False if macOS refuses it.
+pub fn write_clipboard(content: &ClipContent) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
         match content {
-            ClipContent::Text(t) => {
-                unsafe { pb.setString_forType(&NSString::from_str(&t), NSPasteboardTypeString) };
-                *self.hub.last_clipboard.lock() = Some(t);
-            }
+            ClipContent::Text(t) => unsafe {
+                pb.setString_forType(&NSString::from_str(t), NSPasteboardTypeString)
+            },
             ClipContent::Image(png) => {
-                st.last_image = Some(hash(&png));
-                let data = NSData::with_bytes(&png);
-                unsafe { pb.setData_forType(Some(&data), NSPasteboardTypePNG) };
+                let data = NSData::with_bytes(png);
+                let ok = unsafe { pb.setData_forType(Some(&data), NSPasteboardTypePNG) };
                 // Many Mac apps only read TIFF images from the pasteboard.
                 if let Some(tiff) = NSBitmapImageRep::imageRepWithData(&data)
                     .and_then(|rep| rep.TIFFRepresentation())
                 {
                     unsafe { pb.setData_forType(Some(&tiff), NSPasteboardTypeTIFF) };
                 }
+                ok
             }
         }
-        st.own_change = pb.changeCount();
-    }
+    })
+}
+
+/// The text or image on the pasteboard, if there is one that isn't empty or too large.
+pub fn read_clipboard() -> Option<ClipContent> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let pb = NSPasteboard::generalPasteboard();
+        if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
+            let text = s.to_string();
+            return (!text.is_empty()).then_some(ClipContent::Text(text));
+        }
+        let png = pb.dataForType(NSPasteboardTypePNG).or_else(|| {
+            let tiff = pb.dataForType(NSPasteboardTypeTIFF)?;
+            NSBitmapImageRep::imageRepWithData(&tiff)?.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &NSDictionary::new(),
+            )
+        })?;
+        let data = png.to_vec();
+        (!data.is_empty() && data.len() <= MAX_IMAGE).then_some(ClipContent::Image(data))
+    })
 }
 
 fn hash(data: &[u8]) -> u64 {
@@ -116,11 +151,10 @@ pub fn cursor_readable() -> bool {
 }
 
 fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
-    let pb = NSPasteboard::generalPasteboard();
-    let mut seen = pb.changeCount();
+    let mut seen = clipboard_change_count();
     loop {
         std::thread::sleep(Duration::from_millis(250));
-        let n = pb.changeCount();
+        let n = clipboard_change_count();
         if n == seen {
             continue;
         }
@@ -128,51 +162,35 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
         if state.lock().own_change == n {
             continue;
         }
-        objc2::rc::autoreleasepool(|_| unsafe {
-            if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
-                let text = s.to_string();
-                if text.is_empty() {
-                    return;
-                }
+        match read_clipboard() {
+            Some(ClipContent::Text(text)) => {
                 {
                     let mut last = hub.last_clipboard.lock();
                     if last.as_deref() == Some(text.as_str()) {
-                        return;
+                        continue;
                     }
                     *last = Some(text.clone());
                 }
                 let msg = serde_json::json!({"t": "clip", "d": text}).to_string();
                 hub.broadcast(|| Out::Text(msg.clone()));
-                return;
             }
-            let png = pb.dataForType(NSPasteboardTypePNG).or_else(|| {
-                let tiff = pb.dataForType(NSPasteboardTypeTIFF)?;
-                NSBitmapImageRep::imageRepWithData(&tiff)?.representationUsingType_properties(
-                    NSBitmapImageFileType::PNG,
-                    &NSDictionary::new(),
-                )
-            });
-            let Some(png) = png else {
-                return;
-            };
-            let data = png.to_vec();
-            if data.is_empty() || data.len() > MAX_IMAGE {
-                return;
-            }
-            let h = hash(&data);
-            {
-                let mut st = state.lock();
-                if st.last_image == Some(h) {
-                    return;
+            Some(ClipContent::Image(data)) => {
+                let h = hash(&data);
+                {
+                    let mut st = state.lock();
+                    if st.last_image == Some(h) {
+                        continue;
+                    }
+                    st.last_image = Some(h);
                 }
-                st.last_image = Some(h);
+                let mut msg = Vec::with_capacity(data.len() + 1);
+                msg.push(0x04);
+                msg.extend_from_slice(&data);
+                let b = Bytes::from(msg);
+                hub.broadcast(|| Out::Bin(b.clone()));
             }
-            let mut msg = Vec::with_capacity(data.len() + 1);
-            msg.push(0x04);
-            msg.extend_from_slice(&data);
-            let b = Bytes::from(msg);
-            hub.broadcast(|| Out::Bin(b.clone()));
-        });
+            None => {}
+        }
     }
 }
 

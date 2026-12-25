@@ -37,7 +37,7 @@ use crate::{
     discovery::HostAdvertiser,
     files, session, storage, tls,
     trust::{load_or_create_identity, PairingPrompt, TrustStore},
-    DefaultBackend, HostBackend, HostError,
+    HostBackend, HostError, LiveHostBackend,
 };
 
 /// Room for a 15 MiB clipboard image in base64.
@@ -72,7 +72,7 @@ impl HostConfig {
             extra_hosts: Vec::new(),
             advertise: true,
             pairing,
-            backend: Arc::new(DefaultBackend),
+            backend: Arc::new(LiveHostBackend::new()),
         }
     }
 }

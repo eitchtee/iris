@@ -118,33 +118,74 @@ impl ClipboardHandle {
             return;
         }
         let mut st = self.state.lock();
-        let Some(_open) = Open::new() else {
+        if !write_clipboard(&content) {
             log::warn!("clipboard busy; paste dropped");
             return;
-        };
-        unsafe {
-            let _ = EmptyClipboard();
-            match content {
-                ClipContent::Text(t) => {
-                    let w: Vec<u8> = super::wide(&t)
-                        .iter()
-                        .flat_map(|u| u.to_le_bytes())
-                        .collect();
-                    put(CF_UNICODETEXT.0 as u32, &w);
-                    *self.hub.last_clipboard.lock() = Some(t);
+        }
+        match content {
+            ClipContent::Text(t) => *self.hub.last_clipboard.lock() = Some(t),
+            ClipContent::Image(png) => st.last_image = Some(hash(&png)),
+        }
+        st.own_change = clipboard_change_count();
+    }
+}
+
+/// Goes up whenever the clipboard changes.
+pub fn clipboard_change_count() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Replaces what is on the clipboard. False if another app kept it busy.
+pub fn write_clipboard(content: &ClipContent) -> bool {
+    let Some(_open) = Open::new() else {
+        return false;
+    };
+    unsafe {
+        let _ = EmptyClipboard();
+        match content {
+            ClipContent::Text(t) => {
+                let w: Vec<u8> = super::wide(t)
+                    .iter()
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect();
+                put(CF_UNICODETEXT.0 as u32, &w)
+            }
+            ClipContent::Image(png) => {
+                // Most apps read images as a DIB.
+                if let Some(dib) = png_to_dib(png) {
+                    put(CF_DIB.0 as u32, &dib);
                 }
-                ClipContent::Image(png) => {
-                    st.last_image = Some(hash(&png));
-                    put(png_format(), &png);
-                    // Most apps read images as a DIB.
-                    if let Some(dib) = png_to_dib(&png) {
-                        put(CF_DIB.0 as u32, &dib);
-                    }
-                }
+                put(png_format(), png)
             }
         }
-        st.own_change = unsafe { GetClipboardSequenceNumber() };
     }
+}
+
+/// The text or image on the clipboard, if there is one that isn't empty or too large.
+pub fn read_clipboard() -> Option<ClipContent> {
+    let open = Open::new()?;
+    let has = |f: u32| unsafe { IsClipboardFormatAvailable(f) }.is_ok();
+    if has(CF_UNICODETEXT.0 as u32) {
+        let raw = unsafe { get(CF_UNICODETEXT.0 as u32) }?;
+        drop(open);
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let text = super::from_wide(&units);
+        return (!text.is_empty()).then_some(ClipContent::Text(text));
+    }
+    let png = png_format();
+    let data = if has(png) {
+        unsafe { get(png) }
+    } else if has(CF_DIB.0 as u32) {
+        let dib = unsafe { get(CF_DIB.0 as u32) };
+        drop(open);
+        dib.and_then(|d| dib_to_png(&d))
+    } else {
+        None
+    }?;
+    (!data.is_empty() && data.len() <= MAX_IMAGE).then_some(ClipContent::Image(data))
 }
 
 fn hash(data: &[u8]) -> u64 {
@@ -278,11 +319,10 @@ pub fn spawn(
 }
 
 fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
-    let mut seen = unsafe { GetClipboardSequenceNumber() };
-    let png = png_format();
+    let mut seen = clipboard_change_count();
     loop {
         std::thread::sleep(Duration::from_millis(250));
-        let n = unsafe { GetClipboardSequenceNumber() };
+        let n = clipboard_change_count();
         if n == seen {
             continue;
         }
@@ -290,62 +330,35 @@ fn clipboard_loop(hub: Arc<Hub>, state: Arc<Mutex<ClipState>>) {
         if state.lock().own_change == n {
             continue;
         }
-        let Some(open) = Open::new() else {
-            continue;
-        };
-        let has = |f: u32| unsafe { IsClipboardFormatAvailable(f) }.is_ok();
-        if has(CF_UNICODETEXT.0 as u32) {
-            let Some(raw) = (unsafe { get(CF_UNICODETEXT.0 as u32) }) else {
-                continue;
-            };
-            drop(open);
-            let units: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let text = super::from_wide(&units);
-            if text.is_empty() {
-                continue;
-            }
-            {
-                let mut last = hub.last_clipboard.lock();
-                if last.as_deref() == Some(text.as_str()) {
-                    continue;
+        match read_clipboard() {
+            Some(ClipContent::Text(text)) => {
+                {
+                    let mut last = hub.last_clipboard.lock();
+                    if last.as_deref() == Some(text.as_str()) {
+                        continue;
+                    }
+                    *last = Some(text.clone());
                 }
-                *last = Some(text.clone());
+                let msg = serde_json::json!({"t": "clip", "d": text}).to_string();
+                hub.broadcast(|| Out::Text(msg.clone()));
             }
-            let msg = serde_json::json!({"t": "clip", "d": text}).to_string();
-            hub.broadcast(|| Out::Text(msg.clone()));
-            continue;
-        }
-        let data = if has(png) {
-            unsafe { get(png) }
-        } else if has(CF_DIB.0 as u32) {
-            let dib = unsafe { get(CF_DIB.0 as u32) };
-            drop(open);
-            dib.and_then(|d| dib_to_png(&d))
-        } else {
-            None
-        };
-        let Some(data) = data else {
-            continue;
-        };
-        if data.is_empty() || data.len() > MAX_IMAGE {
-            continue;
-        }
-        let h = hash(&data);
-        {
-            let mut st = state.lock();
-            if st.last_image == Some(h) {
-                continue;
+            Some(ClipContent::Image(data)) => {
+                let h = hash(&data);
+                {
+                    let mut st = state.lock();
+                    if st.last_image == Some(h) {
+                        continue;
+                    }
+                    st.last_image = Some(h);
+                }
+                let mut msg = Vec::with_capacity(data.len() + 1);
+                msg.push(0x04);
+                msg.extend_from_slice(&data);
+                let b = Bytes::from(msg);
+                hub.broadcast(|| Out::Bin(b.clone()));
             }
-            st.last_image = Some(h);
+            None => {}
         }
-        let mut msg = Vec::with_capacity(data.len() + 1);
-        msg.push(0x04);
-        msg.extend_from_slice(&data);
-        let b = Bytes::from(msg);
-        hub.broadcast(|| Out::Bin(b.clone()));
     }
 }
 
