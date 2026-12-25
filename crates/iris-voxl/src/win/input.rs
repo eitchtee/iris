@@ -44,7 +44,7 @@ pub enum InputEvent {
 }
 
 /// Modifier keysyms -> virtual key.
-fn modifier(keysym: u32) -> Option<VIRTUAL_KEY> {
+pub(crate) fn modifier(keysym: u32) -> Option<VIRTUAL_KEY> {
     Some(match keysym {
         0xffe1 => VK_LSHIFT,
         0xffe2 => VK_RSHIFT,
@@ -61,7 +61,7 @@ fn modifier(keysym: u32) -> Option<VIRTUAL_KEY> {
 }
 
 /// Keys that don't type a character.
-fn named(keysym: u32) -> Option<VIRTUAL_KEY> {
+pub(crate) fn named(keysym: u32) -> Option<VIRTUAL_KEY> {
     Some(match keysym {
         0xff08 => VK_BACK,
         0xff09 | 0xfe20 => VK_TAB, // Tab, ISO_Left_Tab
@@ -120,7 +120,7 @@ fn named(keysym: u32) -> Option<VIRTUAL_KEY> {
 /// Decode a printable X11 keysym (Latin-1 `<= 0xff`, or Unicode `0x0100_0000 + cp`).
 /// Unhandled X11 function/modifier keysyms (such as `0xffe5` CapsLock) return `None`
 /// instead of being misread as Unicode code points (e.g. U+FFE5 `￥`).
-fn keysym_to_char(keysym: u32) -> Option<char> {
+pub(crate) fn keysym_to_char(keysym: u32) -> Option<char> {
     let cp = if keysym >= 0x0100_0000 {
         keysym - 0x0100_0000
     } else if keysym <= 0xff {
@@ -132,7 +132,7 @@ fn keysym_to_char(keysym: u32) -> Option<char> {
 }
 
 /// Keys whose scan code has the E0 prefix: they need KEYEVENTF_EXTENDEDKEY.
-fn extended(keysym: u32, vk: VIRTUAL_KEY) -> bool {
+pub(crate) fn extended(keysym: u32, vk: VIRTUAL_KEY) -> bool {
     // KP_Enter is Return with the extended flag; the keypad navigation keys are not.
     keysym == 0xff8d
         || (!(0xff95..=0xff9f).contains(&keysym)
@@ -159,7 +159,7 @@ fn extended(keysym: u32, vk: VIRTUAL_KEY) -> bool {
             ))
 }
 
-fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+pub(crate) fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -174,7 +174,7 @@ fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn mouse_input(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+pub(crate) fn mouse_input(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -190,7 +190,7 @@ fn mouse_input(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn send(inputs: &[INPUT]) {
+pub(crate) fn send(inputs: &[INPUT]) {
     if inputs.is_empty() {
         return;
     }
@@ -203,7 +203,7 @@ fn send(inputs: &[INPUT]) {
 }
 
 /// The keyboard layout of the window that has focus (layouts are per thread).
-fn layout() -> HKL {
+pub(crate) fn layout() -> HKL {
     unsafe {
         let tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
         GetKeyboardLayout(tid)
@@ -231,6 +231,19 @@ fn typed_with_caps(vk: VIRTUAL_KEY, shift: bool, hkl: HKL) -> Option<u16> {
     (n == 1).then_some(buf[0])
 }
 
+pub(crate) fn key_event(vk: VIRTUAL_KEY, ext: bool, down: bool) -> INPUT {
+    let hkl = layout();
+    let scan = unsafe { MapVirtualKeyExW(vk.0 as u32, MAPVK_VK_TO_VSC_EX, Some(hkl)) };
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if ext || scan & 0xe000 == 0xe000 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    key_input(vk, (scan & 0xff) as u16, flags)
+}
+
 struct Injector {
     /// keysym -> (virtual key, extended, Shift pressed or lifted around it).
     pressed: HashMap<u32, (VIRTUAL_KEY, bool, ShiftFix)>,
@@ -253,16 +266,7 @@ enum ShiftFix {
 
 impl Injector {
     fn key_event(&self, vk: VIRTUAL_KEY, ext: bool, down: bool) -> INPUT {
-        let hkl = layout();
-        let scan = unsafe { MapVirtualKeyExW(vk.0 as u32, MAPVK_VK_TO_VSC_EX, Some(hkl)) };
-        let mut flags = KEYBD_EVENT_FLAGS(0);
-        if ext || scan & 0xe000 == 0xe000 {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !down {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        key_input(vk, (scan & 0xff) as u16, flags)
+        key_event(vk, ext, down)
     }
 
     fn shift_held(&self) -> Vec<VIRTUAL_KEY> {

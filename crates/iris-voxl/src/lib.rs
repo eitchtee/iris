@@ -1,8 +1,8 @@
 //! Screen capture, input, clipboard, audio and encoding for Iris, vendored from
 //! [voxl](https://github.com/tembo/voxl). See `UPSTREAM.md` for what differs.
 //!
-//! Iris code should build on [`live_capture`], [`encoder_trait`], [`displays`], [`follow`] and
-//! [`clipboard`]; the other modules are voxl's own.
+//! Iris code should build on [`live_capture`], [`live_input`], [`encoder_trait`], [`displays`],
+//! [`follow`] and [`clipboard`]; the other modules are voxl's own.
 
 // Upstream code that was private to voxl and never documented for callers.
 #![allow(
@@ -37,6 +37,7 @@ pub mod hw_encoder;
 #[cfg(target_os = "linux")]
 pub mod input;
 pub mod live_capture;
+pub mod live_input;
 pub mod login;
 #[cfg(target_os = "macos")]
 pub mod mac;

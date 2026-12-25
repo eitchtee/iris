@@ -125,6 +125,9 @@ pub fn sample_focus_displays(displays: &[DisplayInfo]) -> FocusSample {
     platform::sample(displays)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use platform::cursor;
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{DisplayInfo, FocusSample};
@@ -176,7 +179,7 @@ mod platform {
         }
     }
 
-    fn cursor() -> Option<CGPoint> {
+    pub(crate) fn cursor() -> Option<CGPoint> {
         unsafe {
             let event = CGEventCreate(std::ptr::null_mut());
             if event.is_null() {

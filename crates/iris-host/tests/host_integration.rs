@@ -18,10 +18,14 @@ use iris_proto::{
     hid::HidUsage,
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DisplayInfo,
-        FollowMode, InputEvent, InputMode, VideoCodec, PROTOCOL_VERSION,
+        FollowMode, InputEvent, InputMode, MouseButton, VideoCodec, PROTOCOL_VERSION,
     },
 };
-use iris_voxl::{encoder_trait::FrameFormat, follow::FocusSample};
+use iris_voxl::{
+    encoder_trait::FrameFormat,
+    follow::FocusSample,
+    live_input::{Injected, KeyAction, MockInputInjector},
+};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::{
@@ -544,6 +548,136 @@ async fn input_and_commands_reach_the_backend() {
     );
 }
 
+/// The live backend's input, on displays that every machine has.
+struct LiveInputBackend(LiveHostBackend, TestBackend);
+
+impl HostBackend for LiveInputBackend {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+
+    fn displays(&self) -> Result<Vec<DisplayInfo>, String> {
+        self.1.displays()
+    }
+
+    fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
+        self.1.open_display(display)
+    }
+
+    fn input(&self, event: InputEvent, display: Option<&DisplayInfo>) {
+        self.0.input(event, display);
+    }
+
+    fn wake_display(&self) {
+        self.0.wake_display();
+    }
+}
+
+#[tokio::test]
+async fn live_backend_injects_input_and_lets_go_of_it() {
+    let mock = MockInputInjector::default();
+    let live = LiveHostBackend::with_injector(mock.clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = HostConfig::new(dir.path().into(), mpsc::channel(1).0);
+    config.bind_addr = ([127, 0, 0, 1], 0).into();
+    config.device_name = "Desk".into();
+    config.backend = Arc::new(LiveInputBackend(live, TestBackend::default()));
+    let host = HostServer::start(config).await.unwrap();
+    let (mut client, _) = Client::paired_with(&host).await;
+    assert!(client
+        .1
+        .contains(Capabilities::GAME_MODE | Capabilities::FULL_HOTKEY_CAPTURE));
+    let (_, display_gen) = client.video().await;
+
+    // The injecting thread runs behind the session.
+    let injected = async |expected: &[Injected]| {
+        let mut all = Vec::new();
+        let _ = timeout(Duration::from_secs(5), async {
+            while all.len() < expected.len() {
+                all.extend(mock.take());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(all, expected);
+    };
+    let input = |event| ControlMessage::InputEvent { event };
+    let point = |x, display_gen| {
+        input(InputEvent::MouseMoveAbs {
+            x,
+            y: 0.5,
+            display_gen,
+        })
+    };
+    let key = |hid_usage, down| BinaryFrame::RawKey { hid_usage, down };
+    let button = |down| {
+        input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down,
+        })
+    };
+    let turn = BinaryFrame::MouseRelative { dx: 3, dy: -4 };
+
+    client.send(point(0.1, display_gen + 1)).await; // another picture
+    client.send(point(0.25, display_gen)).await;
+    client.send_frame(turn.clone()).await; // not in desktop mode
+    client.send(button(true)).await;
+    client.send_frame(key(HidUsage::LEFT_ALT, true)).await;
+    client.send_frame(key(HidUsage::TAB, true)).await;
+    client.send_frame(key(HidUsage::TAB, false)).await;
+    client
+        .send(input(InputEvent::MouseScroll { dx: 0.0, dy: 1.0 }))
+        .await;
+    let text = "é".to_string();
+    client.send(input(InputEvent::TextInput { text })).await;
+    let mode = InputMode::Game;
+    client.send(ControlMessage::SetInputMode { mode }).await;
+    injected(&[
+        Injected::MoveTo {
+            display_id: "one".into(),
+            x: 0.25,
+            y: 0.5,
+        },
+        Injected::Button(MouseButton::Left, true),
+        Injected::RawKey(HidUsage::LEFT_ALT, KeyAction::Down),
+        Injected::RawKey(HidUsage::TAB, KeyAction::Down),
+        Injected::RawKey(HidUsage::TAB, KeyAction::Up),
+        Injected::Scroll(0.0, 1.0),
+        Injected::Text("é".into()),
+        Injected::RawKey(HidUsage::LEFT_ALT, KeyAction::Up),
+        Injected::Button(MouseButton::Left, false),
+    ])
+    .await;
+
+    client.send(point(0.5, display_gen)).await; // not in game mode
+    client.send_frame(turn).await;
+    client.send_frame(key(HidUsage::W, true)).await;
+    let mode = InputMode::Desktop;
+    client.send(ControlMessage::SetInputMode { mode }).await;
+    client.send(ControlMessage::WakeDisplay).await;
+    injected(&[
+        Injected::MoveBy(3, -4),
+        Injected::RawKey(HidUsage::W, KeyAction::Down),
+        Injected::RawKey(HidUsage::W, KeyAction::Up),
+        Injected::WakeDisplay,
+    ])
+    .await;
+
+    // The connection breaks without a goodbye.
+    client.send(button(true)).await;
+    client.send_frame(key(HidUsage::W, true)).await;
+    client.sync().await;
+    drop(client);
+    injected(&[
+        Injected::Button(MouseButton::Left, true),
+        Injected::RawKey(HidUsage::W, KeyAction::Down),
+        Injected::RawKey(HidUsage::W, KeyAction::Up),
+        Injected::Button(MouseButton::Left, false),
+    ])
+    .await;
+    host.shutdown().await;
+}
+
 #[tokio::test]
 async fn stream_moves_between_displays() {
     let f = start().await;
@@ -706,7 +840,11 @@ async fn live_backend_streams_every_display() {
     let displays = config.backend.displays().unwrap();
     let host = HostServer::start(config).await.unwrap();
     let (mut client, _) = Client::paired_with(&host).await;
-    let live = Capabilities::AUTO_FOLLOW | Capabilities::CLIPBOARD | Capabilities::HW_ENCODE;
+    let live = Capabilities::AUTO_FOLLOW
+        | Capabilities::CLIPBOARD
+        | Capabilities::HW_ENCODE
+        | Capabilities::GAME_MODE
+        | Capabilities::FULL_HOTKEY_CAPTURE;
     assert!(client.1.contains(live));
 
     let mut decoder = iris_decode::video::create_default_decoder();

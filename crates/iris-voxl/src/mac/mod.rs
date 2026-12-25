@@ -335,7 +335,7 @@ pub fn capture_size(display: u32) -> (u32, u32) {
     size_for(b.size.width, b.size.height)
 }
 
-fn prompt_accessibility() {
+pub(crate) fn prompt_accessibility() {
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
     unsafe {
         let key = CFString::from_static_str("AXTrustedCheckOptionPrompt");

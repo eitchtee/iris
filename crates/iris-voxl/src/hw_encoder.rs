@@ -95,7 +95,7 @@ fn frame_to_nv12(frame: &Frame, width: usize, height: usize, out: &mut [u8]) {
 
 const NAL_SLICE: u8 = 1;
 const NAL_IDR: u8 = 5;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 const NAL_SPS: u8 = 7;
 
 /// The types of the NAL units in Annex B data, up to and including the first slice.

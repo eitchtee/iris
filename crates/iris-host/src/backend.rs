@@ -14,6 +14,7 @@ use iris_voxl::{
     follow::{sample_focus_displays, FocusSample},
     hw_encoder,
     live_capture::ScreenCapturer,
+    live_input::{InputInjector, LiveInput, NativeInputInjector},
 };
 use tokio::sync::watch;
 
@@ -94,16 +95,34 @@ pub trait FrameSource {
     fn switch_display(&mut self, display: &DisplayInfo) -> Result<(), String>;
 }
 
-/// Shares the real screen and clipboard. Input injection is not connected yet.
+/// Shares the real screen, clipboard, keyboard and mouse.
+///
+/// Sessions share what is held, so one that ends also releases the keys of the others.
 pub struct LiveHostBackend {
     /// To the thread that owns the clipboard, which ends with this.
     set_clipboard: Option<mpsc::Sender<ClipboardContent>>,
     clipboard: watch::Receiver<Option<ClipboardContent>>,
     hardware: OnceLock<bool>,
+    input: Option<LiveInput>,
 }
 
 impl LiveHostBackend {
     pub fn new() -> Self {
+        let input = NativeInputInjector::new()
+            .and_then(|injector| LiveInput::spawn(injector).map_err(|e| e.to_string()));
+        Self::with_input(
+            input
+                .inspect_err(|e| log::warn!("clients cannot control this computer: {e}"))
+                .ok(),
+        )
+    }
+
+    /// Sends input to `injector` instead of the machine. For tests.
+    pub fn with_injector(injector: impl InputInjector + 'static) -> std::io::Result<Self> {
+        Ok(Self::with_input(Some(LiveInput::spawn(injector)?)))
+    }
+
+    fn with_input(input: Option<LiveInput>) -> Self {
         let (changes, clipboard) = watch::channel(None);
         let set_clipboard = clipboard::sync(move |content| {
             changes.send_replace(Some(content));
@@ -114,6 +133,7 @@ impl LiveHostBackend {
                 .ok(),
             clipboard,
             hardware: OnceLock::new(),
+            input,
         }
     }
 }
@@ -130,6 +150,9 @@ impl HostBackend for LiveHostBackend {
         if self.set_clipboard.is_some() {
             all = all | Capabilities::CLIPBOARD;
         }
+        if self.input.is_some() {
+            all = all | Capabilities::GAME_MODE | Capabilities::FULL_HOTKEY_CAPTURE;
+        }
         if *self.hardware.get_or_init(hw_encoder::hardware_available) {
             all = all | Capabilities::HW_ENCODE;
         }
@@ -142,6 +165,18 @@ impl HostBackend for LiveHostBackend {
 
     fn focus(&self, displays: &[DisplayInfo]) -> FocusSample {
         sample_focus_displays(displays)
+    }
+
+    fn input(&self, event: InputEvent, display: Option<&DisplayInfo>) {
+        if let Some(input) = &self.input {
+            input.send(event, display);
+        }
+    }
+
+    fn wake_display(&self) {
+        if let Some(input) = &self.input {
+            input.wake_display();
+        }
     }
 
     fn set_clipboard(&self, content: ClipboardContent) {

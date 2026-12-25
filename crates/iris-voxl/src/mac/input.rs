@@ -41,7 +41,7 @@ pub enum InputEvent {
 }
 
 /// Modifier keysyms: virtual key, flag, and the device bit for its side.
-fn modifier(keysym: u32) -> Option<(u16, u64)> {
+pub(crate) fn modifier(keysym: u32) -> Option<(u16, u64)> {
     Some(match keysym {
         0xffe1 => (56, kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK),
         0xffe2 => (60, kCGEventFlagMaskShift | NX_DEVICERSHIFTKEYMASK),
@@ -58,7 +58,7 @@ fn modifier(keysym: u32) -> Option<(u16, u64)> {
 }
 
 /// Keys that don't type a character.
-fn named(keysym: u32) -> Option<u16> {
+pub(crate) fn named(keysym: u32) -> Option<u16> {
     Some(match keysym {
         0xff08 => 51,          // BackSpace -> Delete
         0xff09 | 0xfe20 => 48, // Tab, ISO_Left_Tab
@@ -96,7 +96,7 @@ fn named(keysym: u32) -> Option<u16> {
 /// Decode a printable X11 keysym (Latin-1 `<= 0xff`, or Unicode `0x0100_0000 + cp`).
 /// Unhandled X11 function/modifier keysyms (such as `0xffe5` CapsLock or `F21`–`F24`)
 /// return `None` instead of being misread as Unicode code points (e.g. U+FFE5 `￥`).
-fn keysym_to_char(keysym: u32) -> Option<char> {
+pub(crate) fn keysym_to_char(keysym: u32) -> Option<char> {
     let cp = if keysym >= 0x0100_0000 {
         keysym - 0x0100_0000
     } else if keysym <= 0xff {
@@ -113,60 +113,62 @@ const UC_OPTION: u32 = 0x08;
 
 /// Character -> (virtual key, needs Shift, needs Option) for the current layout.
 fn layout_map() -> HashMap<char, (u16, bool, bool)> {
-    let mut map = HashMap::new();
     // Keyboard layout APIs must be called on the main thread.
-    let ok = dispatch2::run_on_main(|_| unsafe {
-        let src = TISCopyCurrentKeyboardLayoutInputSource();
-        if src.is_null() {
-            return false;
-        }
-        let data = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
-        if data.is_null() {
-            CFRelease(src);
-            return false;
-        }
-        let layout = CFDataGetBytePtr(data);
-        let kbd = LMGetKbdType() as u32;
-        // Plain keys first, then Shift, Option, Shift+Option; the main block before
-        // the keypad, so digits come from the number row.
-        let keys: Vec<u16> = (0..65).chain(93..128).chain(65..93).collect();
-        for mods in [0, UC_SHIFT, UC_OPTION, UC_SHIFT | UC_OPTION] {
-            for &kc in &keys {
-                let mut dead = 0u32;
-                let mut buf = [0u16; 4];
-                let mut len = 0usize;
-                let st = UCKeyTranslate(
-                    layout,
-                    kc,
-                    kUCKeyActionDown,
-                    mods,
-                    kbd,
-                    0,
-                    &mut dead,
-                    buf.len(),
-                    &mut len,
-                    buf.as_mut_ptr(),
-                );
-                // Dead keys (accents that wait for the next key) are typed as text instead.
-                if st != 0 || dead != 0 || len == 0 {
-                    continue;
-                }
-                let mut it = char::decode_utf16(buf[..len].iter().copied());
-                if let (Some(Ok(c)), None) = (it.next(), it.next()) {
-                    if !c.is_control() {
-                        map.entry(c)
-                            .or_insert((kc, mods & UC_SHIFT != 0, mods & UC_OPTION != 0));
-                    }
+    dispatch2::run_on_main(|_| unsafe { read_layout() }).unwrap_or_else(|| {
+        log::warn!("keyboard layout unavailable; typing characters as text");
+        HashMap::new()
+    })
+}
+
+/// [`layout_map`] itself. Only for the main thread.
+pub(crate) unsafe fn read_layout() -> Option<HashMap<char, (u16, bool, bool)>> {
+    let mut map = HashMap::new();
+    let src = TISCopyCurrentKeyboardLayoutInputSource();
+    if src.is_null() {
+        return None;
+    }
+    let data = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
+    if data.is_null() {
+        CFRelease(src);
+        return None;
+    }
+    let layout = CFDataGetBytePtr(data);
+    let kbd = LMGetKbdType() as u32;
+    // Plain keys first, then Shift, Option, Shift+Option; the main block before
+    // the keypad, so digits come from the number row.
+    let keys: Vec<u16> = (0..65).chain(93..128).chain(65..93).collect();
+    for mods in [0, UC_SHIFT, UC_OPTION, UC_SHIFT | UC_OPTION] {
+        for &kc in &keys {
+            let mut dead = 0u32;
+            let mut buf = [0u16; 4];
+            let mut len = 0usize;
+            let st = UCKeyTranslate(
+                layout,
+                kc,
+                kUCKeyActionDown,
+                mods,
+                kbd,
+                0,
+                &mut dead,
+                buf.len(),
+                &mut len,
+                buf.as_mut_ptr(),
+            );
+            // Dead keys (accents that wait for the next key) are typed as text instead.
+            if st != 0 || dead != 0 || len == 0 {
+                continue;
+            }
+            let mut it = char::decode_utf16(buf[..len].iter().copied());
+            if let (Some(Ok(c)), None) = (it.next(), it.next()) {
+                if !c.is_control() {
+                    map.entry(c)
+                        .or_insert((kc, mods & UC_SHIFT != 0, mods & UC_OPTION != 0));
                 }
             }
         }
-        CFRelease(src);
-        true
-    });
-    if !ok {
-        log::warn!("keyboard layout unavailable; typing characters as text");
     }
-    map
+    CFRelease(src);
+    Some(map)
 }
 
 struct Injector {
