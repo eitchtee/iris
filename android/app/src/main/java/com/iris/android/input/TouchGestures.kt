@@ -33,17 +33,36 @@ private val List<Finger>.center: Finger
 
 private fun distance(a: Finger, b: Finger) = hypot(a.x - b.x, a.y - b.y)
 
+/** How far apart the first two fingers are. */
+private val List<Finger>.span: Float
+    get() = distance(this[0], this[1])
+
 /** The picture follows the fingers, as on every touch screen. */
 private fun RemoteInput.scrollWith(from: Finger, to: Finger) =
     mouseScroll(-(to.x - from.x) / DP_PER_NOTCH, (to.y - from.y) / DP_PER_NOTCH)
 
+/** What is between the fingers stays there. */
+private fun Viewport.pinchWith(from: Finger, to: Finger, fromSpan: Float, toSpan: Float) =
+    pinch(toSpan / max(1f, fromSpan), from.x, from.y, to.x - from.x, to.y - from.y)
+
 /** The screen as the touchpad of a laptop. */
-class TrackpadGestures(private val pointer: RemotePointer, private val out: RemoteInput) : TouchGestures {
+class TrackpadGestures(
+    private val pointer: RemotePointer,
+    private val out: RemoteInput,
+    /** In dp, as the fingers. */
+    private val viewport: Viewport,
+    private val onZoom: () -> Unit,
+) : TouchGestures {
     private var mostFingers = 0
     private var startedAt = 0L
     private var start = Finger(0f, 0f)
     private var last = Finger(0f, 0f)
     private var lastTime = 0L
+    private var startSpan = 0f
+    private var lastSpan = 0f
+
+    /** Whether two fingers zoom or scroll. Null until they have moved enough to tell. */
+    private var zooming: Boolean? = null
     private var moved = false
     private var lastTapAt: Long? = null
 
@@ -78,11 +97,14 @@ class TrackpadGestures(private val pointer: RemotePointer, private val out: Remo
         start = frame.fingers.center
         last = start
         lastTime = frame.time
+        zooming = null
+        if (frame.fingers.size == 2) startSpan = frame.fingers.span
     }
 
     private fun move(frame: TouchFrame) {
         // What the fingers do that stay after others have left belongs to no gesture.
         if (frame.fingers.size != mostFingers && !dragging) return
+        if (mostFingers == 2 && !dragging) return moveTwo(frame.fingers)
         val now = frame.fingers.center
         if (!moved) {
             if (distance(start, now) <= SLOP) return
@@ -101,11 +123,30 @@ class TrackpadGestures(private val pointer: RemotePointer, private val out: Remo
             val speed = hypot(dx, dy) / max(1L, frame.time - lastTime)
             val gain = PIXELS_PER_DP * (SLOWEST + ACCELERATION * speed).coerceAtMost(FASTEST)
             pointer.moveBy(dx * gain, dy * gain)
-        } else if (mostFingers == 2) {
-            out.scrollWith(last, now)
         }
         last = now
         lastTime = frame.time
+    }
+
+    private fun moveTwo(fingers: List<Finger>) {
+        val now = fingers.center
+        val span = fingers.span
+        when (zooming) {
+            null -> {
+                val stretched = abs(span - startSpan)
+                val travelled = distance(start, now)
+                if (max(stretched, travelled) <= SLOP) return
+                moved = true
+                zooming = stretched > travelled
+            }
+            true -> {
+                viewport.pinchWith(last, now, lastSpan, span)
+                onZoom()
+            }
+            false -> out.scrollWith(last, now)
+        }
+        last = now
+        lastSpan = span
     }
 
     private fun lifted(time: Long) {
@@ -186,7 +227,7 @@ class DirectGestures(
             cancelLongPress()
             state = State.TWO_FINGERS
             start = frame.fingers.center
-            startSpan = span(frame)
+            startSpan = frame.fingers.span
         }
     }
 
@@ -202,7 +243,7 @@ class DirectGestures(
             }
             State.DRAGGING -> point(frame.fingers[0])
             State.TWO_FINGERS -> if (frame.fingers.size >= 2) {
-                val stretched = abs(span(frame) - startSpan)
+                val stretched = abs(frame.fingers.span - startSpan)
                 val travelled = distance(start, now)
                 if (max(stretched, travelled) > SLOP) {
                     state = if (stretched > travelled) State.ZOOMING else State.SCROLLING
@@ -210,15 +251,15 @@ class DirectGestures(
                     if (state == State.SCROLLING) point(start)
                 }
                 last = now
-                lastSpan = span(frame)
+                lastSpan = frame.fingers.span
             }
             State.SCROLLING -> if (frame.fingers.size >= 2) {
                 out.scrollWith(last, now)
                 last = now
             }
             State.ZOOMING -> if (frame.fingers.size >= 2) {
-                val span = span(frame)
-                viewport.pinch(span / max(1f, lastSpan), last.x, last.y, now.x - last.x, now.y - last.y)
+                val span = frame.fingers.span
+                viewport.pinchWith(last, now, lastSpan, span)
                 onZoom()
                 last = now
                 lastSpan = span
@@ -259,6 +300,4 @@ class DirectGestures(
     }
 
     private fun point(at: Finger) = pointer.moveTo(viewport.remoteX(at.x), viewport.remoteY(at.y))
-
-    private fun span(frame: TouchFrame) = distance(frame.fingers[0], frame.fingers[1])
 }

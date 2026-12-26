@@ -44,7 +44,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     /** In dp. */
     private val viewport = Viewport()
 
-    private val trackpad = TrackpadGestures(session.pointer, CoreInput)
+    private val trackpad = TrackpadGestures(session.pointer, CoreInput, viewport, ::place)
     private val direct = DirectGestures(session.pointer, CoreInput, viewport, ::schedule, ::place)
     private val palm = PalmRejection()
     private val stylus = StylusInput(session.pointer, CoreInput)
@@ -99,7 +99,6 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
             if (width > 0 && height > 0) surface.holder.setFixedSize(width, height)
             fit()
         }
-        pointerView.scale = viewport.width * density / session.pointer.width
         place()
     }
 
@@ -137,6 +136,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     private fun place() {
         layoutSurface()
         pointerView.visibility = if (showsPointer && live && viewport.width > 0) VISIBLE else INVISIBLE
+        pointerView.scale = viewport.width * density / session.pointer.width
         val x = viewport.left + session.pointer.x * viewport.width
         val y = viewport.top + session.pointer.y * viewport.height
         pointerView.moveTo(x * density, y * density)

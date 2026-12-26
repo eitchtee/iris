@@ -12,6 +12,9 @@ val irisVersion = providers.fileContents(rootProject.layout.projectDirectory.fil
     Regex("""\[workspace\.package]\s+version = "([^"]+)"""").find(it)!!.groupValues[1]
 }.get()
 
+// Only emulators are x86_64.
+val abis = mapOf("Debug" to listOf("arm64-v8a", "x86_64"), "Release" to listOf("arm64-v8a"))
+
 android {
     namespace = "com.iris.android"
     compileSdk = 35
@@ -24,7 +27,25 @@ android {
         // 0.1.12 is 112. Pre-releases of a version share its code.
         versionCode = irisVersion.substringBefore('-').split('.')
             .fold(0) { code, part -> code * 100 + part.toInt() }
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+
+    // Without these variables a release gets the debug key of the computer that builds it.
+    val keystore = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotEmpty() }
+    if (keystore != null) {
+        signingConfigs.create("release") {
+            storeFile = file(keystore)
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+        }
+    }
+
+    buildTypes {
+        debug { ndk { abiFilters += abis.getValue("Debug") } }
+        release {
+            ndk { abiFilters += abis.getValue("Release") }
+            signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")
+        }
     }
 
     compileOptions {
@@ -43,18 +64,18 @@ kotlin {
 }
 
 // Without it the app builds, but crashes as soon as it starts.
-val checkNativeLibraries by tasks.registering {
-    val libraries = listOf("arm64-v8a", "x86_64").map {
-        layout.projectDirectory.file("src/main/jniLibs/$it/libiris_android_core.so").asFile
-    }
-    doLast {
-        libraries.filterNot { it.exists() }.forEach {
-            throw GradleException("$it is missing. Run android/build-rust.ps1 or android/build-rust.sh first.")
+abis.forEach { (variant, names) ->
+    val checkNativeLibraries = tasks.register("check${variant}NativeLibraries") {
+        val libraries = names.map {
+            layout.projectDirectory.file("src/main/jniLibs/$it/libiris_android_core.so").asFile
+        }
+        doLast {
+            libraries.filterNot { it.exists() }.forEach {
+                throw GradleException("$it is missing. Run android/build-rust.ps1 or android/build-rust.sh first.")
+            }
         }
     }
-}
-tasks.matching { it.name.startsWith("merge") && it.name.endsWith("NativeLibs") }.configureEach {
-    dependsOn(checkNativeLibraries)
+    tasks.matching { it.name == "merge${variant}NativeLibs" }.configureEach { dependsOn(checkNativeLibraries) }
 }
 
 dependencies {

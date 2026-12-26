@@ -22,10 +22,11 @@ private val RIGHT_CLICK = listOf("button 2 down", "button 2 up")
 class GesturesTest {
     private val out = Recorder()
     private val pointer = RemotePointer(out)
-    private val trackpad = TrackpadGestures(pointer, out)
 
     /** A display of 1000x500 in a view of the same shape. */
     private val viewport = Viewport().apply { resize(1000f, 500f, 2000, 1000) }
+    private var zooms = 0
+    private val trackpad = TrackpadGestures(pointer, out, viewport) { zooms++ }
     private var longPress: (() -> Unit)? = null
     private val direct = DirectGestures(pointer, out, viewport, { _, action ->
         longPress = action
@@ -105,6 +106,41 @@ class GesturesTest {
         trackpad.touch(MOVE, 60, 300 to 300)
         trackpad.touch(UP, 70)
         assertEquals(emptyList<String>(), out.take())
+    }
+
+    @Test
+    fun `two fingers on the trackpad zoom and pan when they spread, and still scroll afterwards`() {
+        trackpad.touch(DOWN, 0, 400 to 250)
+        // Fingers seldom land together, and the first one may have moved the pointer already.
+        trackpad.touch(MOVE, 5, 420 to 250)
+        trackpad.touch(DOWN, 10, 400 to 250, 600 to 250)
+        trackpad.touch(MOVE, 20, 390 to 250, 610 to 250)
+        trackpad.touch(MOVE, 30, 280 to 250, 720 to 250)
+        assertEquals(2f, viewport.zoom, 0.01f)
+        assertEquals(-500f, viewport.left, 0.01f)
+        // The same gesture moves the picture, without becoming a scroll.
+        trackpad.touch(MOVE, 40, 380 to 250, 820 to 250)
+        assertEquals(-400f, viewport.left, 0.01f)
+        assertEquals(2, zooms)
+        trackpad.touch(UP, 50, 380 to 250)
+        trackpad.touch(MOVE, 60, 100 to 100)
+        trackpad.touch(UP, 70)
+        assertEquals(emptyList<String>(), out.take())
+
+        trackpad.touch(DOWN, 1000, 400 to 250)
+        trackpad.touch(DOWN, 1010, 400 to 250, 600 to 250)
+        trackpad.touch(MOVE, 1020, 400 to 270, 600 to 270)
+        // Fingers that scroll may drift apart.
+        trackpad.touch(MOVE, 1030, 380 to 310, 620 to 310)
+        trackpad.touch(UP, 1040, 380 to 310)
+        trackpad.touch(UP, 1050)
+        assertEquals(listOf("scroll 0.00 1.00"), out.take().map { it.replace("-0.00", "0.00") })
+        assertEquals(2f, viewport.zoom, 0.01f)
+        assertEquals(2, zooms)
+
+        // Zoomed in, taps click as before.
+        trackpad.tap(2000, 10 to 10, 60 to 10)
+        assertEquals(RIGHT_CLICK, out.take())
     }
 
     @Test

@@ -41,3 +41,26 @@ jobs:
       - run: cargo test --workspace
       # Ignored by default, because Windows asks people about the firewall when it runs.
       - run: cargo test --workspace -- --ignored --exact an_unspecified_address_covers_ipv4_and_ipv6
+
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/iris-android-core
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      - run: cargo fmt --manifest-path crates/iris-android-core/Cargo.toml --check
+      - run: cargo clippy --manifest-path crates/iris-android-core/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path crates/iris-android-core/Cargo.toml
+      # These run on the JVM, without the Rust library.
+      - run: ./gradlew testDebugUnitTest
+        working-directory: android

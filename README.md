@@ -4,18 +4,20 @@
 
 # Iris
 
-Native remote desktop for macOS and Windows — work and gaming in one Rust app.
+Native remote desktop for macOS and Windows — work and gaming in one Rust app, with a client for
+Android.
 
 [![Latest release](https://img.shields.io/github/v/release/eitchtee/iris)](https://github.com/eitchtee/iris/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/eitchtee/iris/ci.yml?branch=main&label=CI)](https://github.com/eitchtee/iris/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![macOS Apple silicon and Windows x64](https://img.shields.io/badge/platforms-macOS%20Apple%20silicon%20%7C%20Windows%20x64-lightgrey)](#download-and-install)
+[![macOS Apple silicon, Windows x64 and Android 8+](https://img.shields.io/badge/platforms-macOS%20Apple%20silicon%20%7C%20Windows%20x64%20%7C%20Android%208%2B-lightgrey)](#download-and-install)
 
 </div>
 
 Iris lets you use one computer from another, over your LAN or
 [Tailscale](https://tailscale.com). The two connect directly: there is no account and no relay
-server. The same app shares a computer and connects to others.
+server. The same app shares a computer and connects to others. Phones and tablets with Android connect
+to computers, but are not shared themselves.
 
 The interface is built with [`gpui`](https://www.gpui.rs), and video goes through each system's own
 GPU pipeline: DXGI Desktop Duplication and Media Foundation on Windows, ScreenCaptureKit and
@@ -83,11 +85,15 @@ Get the [latest release](https://github.com/eitchtee/iris/releases/latest):
 | Windows x64 | `Iris-windows-x86_64.msi` | Installs for all users and adds Iris to the Start menu |
 | Windows x64 | `Iris-windows-x86_64.exe` | Portable: runs from anywhere |
 | macOS 13 or newer, Apple silicon | `Iris-macos-arm64.dmg` | Open it and drag Iris to Applications |
+| Android 8 or newer, 64-bit ARM | `Iris-android-arm64.apk` | Client for phones and tablets. Open it on the device to install it |
 
 **Windows:** the files are not signed, so SmartScreen may warn. Choose **More info** > **Run anyway**.
 
 **macOS:** Iris is not notarized, so Gatekeeper blocks it the first time. Allow it in
 **System Settings** > **Privacy & Security**.
+
+**Android:** Iris is not on Google Play, so Android asks you to allow installs from the app that opens
+the file. Install newer versions the same way; the app does not update itself.
 
 ### Automatic updates
 
@@ -125,6 +131,8 @@ You need Rust 1.101 or newer, and:
 cargo run --release -p iris-app
 ```
 
+The Android app has [its own instructions](android/README.md).
+
 Before sending a change:
 
 ```sh
@@ -143,6 +151,7 @@ cargo fmt --check
 | [`iris-decode`](crates/iris-decode) | Video decoding and sound output |
 | [`iris-input-capture`](crates/iris-input-capture) | Pointer lock, raw input and hotkey capture on the client |
 | [`iris-proto`](crates/iris-proto) | Messages, binary frames, device identity and key codes |
+| [`iris-android-core`](crates/iris-android-core) | The network side of the [Android app](android), outside of the Cargo workspace |
 
 ## Documentation and credits
 
