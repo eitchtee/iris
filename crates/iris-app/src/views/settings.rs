@@ -4,6 +4,7 @@ use std::io;
 
 use gpui::{div, prelude::*, Context, Div, Entity, Role, Subscription, Window};
 
+use crate::autostart;
 use crate::state::Store;
 use crate::toolbar_prefs::{CollapsedItems, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore, CENTER};
 use crate::ui::{self, button, card, notice, row, switch_row, theme, ButtonKind};
@@ -31,6 +32,9 @@ const ITEMS: [(&str, Item); 4] = [
 pub struct SettingsView {
     store: Store,
     close_to_tray: bool,
+    start_on_login: bool,
+    /// `autostart::set_enabled`, except in tests.
+    set_autostart: fn(bool) -> Result<(), String>,
     toolbar: Entity<ToolbarPrefsStore>,
     error: Option<String>,
     _subscription: Subscription,
@@ -38,9 +42,12 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new(store: Store, toolbar: Entity<ToolbarPrefsStore>, cx: &mut Context<Self>) -> Self {
+        // The host page reports a file that cannot be read.
+        let config = store.load_config().unwrap_or_default();
         Self {
-            // The host page reports a file that cannot be read.
-            close_to_tray: store.load_config().unwrap_or_default().close_to_tray,
+            close_to_tray: config.close_to_tray,
+            start_on_login: config.start_on_login,
+            set_autostart: autostart::set_enabled,
             store,
             // Dragging the toolbar in a session changes them too.
             _subscription: cx.observe(&toolbar, |_, _, cx| cx.notify()),
@@ -58,6 +65,25 @@ impl SettingsView {
         // Stays in use even if it cannot be saved, as the toolbar's settings do.
         self.close_to_tray = on;
         let saved = self.store.update_config(|config| config.close_to_tray = on);
+        self.show_result(saved, cx);
+    }
+
+    fn toggle_start_on_login(&mut self, cx: &mut Context<Self>) {
+        let on = !self.start_on_login;
+        if let Err(error) = (self.set_autostart)(on) {
+            self.error = Some(format!("Could not change Start on login: {error}"));
+            cx.notify();
+            return;
+        }
+        let saved = self
+            .store
+            .update_config(|config| config.start_on_login = on);
+        if saved.is_ok() {
+            self.start_on_login = on;
+        } else {
+            // The system must not do what the settings do not show.
+            let _ = (self.set_autostart)(!on);
+        }
         self.show_result(saved, cx);
     }
 
@@ -150,11 +176,23 @@ impl Render for SettingsView {
         )
         .debug_selector(|| "close-to-tray".into())
         .on_click(cx.listener(|this, _, _, cx| this.toggle_close_to_tray(cx)));
+        let login = switch_row(
+            "start-on-login",
+            false,
+            "Start on login",
+            self.start_on_login,
+        )
+        .debug_selector(|| "start-on-login".into())
+        .flex_wrap()
+        .gap_y_1()
+        // As wide as the row, so that it gets a line of its own.
+        .child(ui::muted("Launch Iris in the background when you sign in").w_full())
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_start_on_login(cx)));
         ui::page("Settings")
             .children(self.error.clone().map(|error| notice(error, theme::DANGER)))
             .child(
                 ui::section("Main window")
-                    .child(card().child(tray))
+                    .child(card().child(tray).child(login))
                     .child(ui::muted(
                         "Closing the window keeps Iris running, and sharing if that is on. Quit \
                          from the tray icon.",
@@ -184,6 +222,28 @@ mod tests {
 
     use super::*;
     use crate::state::AppConfig;
+
+    #[gpui::test]
+    fn start_on_login_is_saved_only_if_the_system_takes_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let toolbar = cx.new(|_| ToolbarPrefsStore::load(dir.path()));
+        let store = Store::at(dir.path().into());
+        let views = store.clone();
+        let (view, cx) = cx.add_window_view(|_, cx| SettingsView::new(views, toolbar, cx));
+        let refuse: fn(bool) -> Result<(), String> = |_| Err("Move Iris".into());
+        for (set_autostart, on) in [(refuse, false), (|_| Ok(()), true), (refuse, true)] {
+            view.update(cx, |view, _| view.set_autostart = set_autostart);
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds("start-on-login").unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            assert_eq!(store.load_config().unwrap().start_on_login, on);
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.start_on_login, on);
+                let refused = set_autostart(on).is_err();
+                assert_eq!(view.error.is_some(), refused);
+            });
+        }
+    }
 
     #[gpui::test]
     fn every_control_is_saved(cx: &mut TestAppContext) {

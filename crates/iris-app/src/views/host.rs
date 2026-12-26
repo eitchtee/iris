@@ -795,6 +795,7 @@ mod tests {
             host_port: 9000,
             auto_share,
             close_to_tray: false,
+            ..Default::default()
         };
         store.save_config(&config(true)).unwrap();
         let calls = Calls::default();
@@ -907,6 +908,7 @@ mod tests {
             host_port: 9000,
             auto_share,
             close_to_tray: false,
+            ..Default::default()
         };
         store.save_config(&config(false)).unwrap();
         let open = |cx: &mut TestAppContext| {

@@ -32,6 +32,9 @@ pub struct AppConfig {
     /// Whether closing the main window leaves the app running in the tray.
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// Whether signing in starts the app in the background, see `autostart`.
+    #[serde(default)]
+    pub start_on_login: bool,
 }
 
 fn default_true() -> bool {
@@ -44,6 +47,7 @@ impl Default for AppConfig {
             host_port: DEFAULT_PORT,
             auto_share: false,
             close_to_tray: true,
+            start_on_login: false,
         }
     }
 }
@@ -905,6 +909,7 @@ mod tests {
             host_port: 9000,
             auto_share: true,
             close_to_tray: false,
+            start_on_login: true,
         };
         let devices = vec![device("a:1", Some(HostOs::MacOs)), device("b:2", None)];
         store.save_config(&config).unwrap();
@@ -917,13 +922,14 @@ mod tests {
     }
 
     #[test]
-    fn settings_from_before_auto_share_and_the_tray_get_their_defaults() {
+    fn settings_that_older_versions_lack_get_their_defaults() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("config.json"), r#"{"host_port":8000}"#).unwrap();
         let old = AppConfig {
             host_port: 8000,
             auto_share: false,
             close_to_tray: true,
+            start_on_login: false,
         };
         assert_eq!(Store::at(dir.path().into()).load_config().unwrap(), old);
     }

@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let store = iris_app::Store::open_default()?;
     let integrations = iris_app::backends::all(&store, runtime.handle());
-    iris_app::run(store, runtime.handle().clone(), integrations);
+    let minimized = std::env::args_os().any(|arg| arg == iris_app::autostart::MINIMIZED);
+    iris_app::run(store, runtime.handle().clone(), integrations, minimized);
     Ok(())
 }

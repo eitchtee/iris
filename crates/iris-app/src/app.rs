@@ -8,13 +8,14 @@ use gpui::{
     actions, div, prelude::*, px, rgb, size, AnyWindowHandle, App, Bounds, Context, Div, ElementId,
     Entity, FocusHandle, FontWeight, Global, KeyBinding, Menu, MenuItem, QuitMode, Role,
     SharedString, Stateful, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowId, WindowOptions,
+    WindowId, WindowOptions, WindowingRequest,
 };
 #[cfg(target_os = "macos")]
 use iris_input_capture::WindowHandle;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+use crate::autostart;
 #[cfg(target_os = "macos")]
 use crate::capture_bridge::native_window;
 use crate::host_windows::HostWindows;
@@ -42,14 +43,27 @@ struct Running(Entity<IrisApp>);
 
 impl Global for Running {}
 
-/// Opens the main window and runs until the user quits, which closing every window does too unless
-/// the app stays in the tray.
+/// Opens the main window, unless `minimized` leaves that to the tray, and runs until the user
+/// quits, which closing every window does too unless the app stays in the tray.
 ///
 /// A host backend must use the identity from the same `store`: the UI shows its device ID.
-pub fn run(store: Store, runtime: Handle, integrations: Integrations) {
-    let application = gpui_platform::application()
+pub fn run(store: Store, runtime: Handle, integrations: Integrations, minimized: bool) {
+    let mut application = gpui_platform::application()
         .with_assets(IrisAssets)
         .with_quit_mode(QuitMode::Explicit);
+    if minimized && cfg!(target_os = "macos") {
+        // Before the app runs, or its icon would flash in the Dock. Windows can open all the same.
+        application = application.with_windowing(WindowingRequest::Headless);
+    }
+    // The program may have been moved.
+    if store
+        .load_config()
+        .is_ok_and(|config| config.start_on_login)
+        && !autostart::is_enabled()
+    {
+        // The settings page shows the error once the user turns it on again.
+        let _ = autostart::set_enabled(true);
+    }
     // A click on the Dock icon while no window is open.
     application.on_reopen(|cx| {
         let Some(Running(app)) = cx.try_global() else {
@@ -72,7 +86,7 @@ pub fn run(store: Store, runtime: Handle, integrations: Integrations) {
                     if let Some(tray) = tray::create(commands) {
                         app.show_tray(tray, received, cx);
                     }
-                    app.open_main(cx);
+                    app.start(minimized, cx);
                 });
                 cx.set_global(Running(app));
             }
@@ -83,6 +97,7 @@ pub fn run(store: Store, runtime: Handle, integrations: Integrations) {
                     cx.new(|_| Failed(error))
                 })
                 .detach_and_log_err(cx);
+                cx.spawn(async |_| set_activation_policy(false)).detach();
                 cx.activate(true);
             }
         }
@@ -251,6 +266,8 @@ struct IrisApp {
     has_dock: bool,
     /// Whether only the tray's icon shows the app, see `IrisApp::should_be_accessory`.
     accessory: bool,
+    /// Whether the app started in the tray and its main window was not opened since.
+    background: bool,
     /// `None` where there is none, and while quitting.
     tray: Option<Tray>,
     /// What the tray shows.
@@ -342,6 +359,7 @@ impl IrisApp {
             main: MainState::Closed,
             has_dock: cfg!(target_os = "macos"),
             accessory: false,
+            background: false,
             tray: None,
             tray_menu: Vec::new(),
             quitting: false,
@@ -355,8 +373,21 @@ impl IrisApp {
         }
     }
 
+    /// Call once, after `show_tray`. Without the tray's icon the main window opens even if
+    /// `minimized`, because nothing else could open it.
+    fn start(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        // As `run` set it, which `open_main` undoes.
+        self.accessory = minimized;
+        if minimized && self.tray.is_some() {
+            self.background = true;
+        } else {
+            self.open_main(cx);
+        }
+    }
+
     /// Opens the main window, or brings it to the front.
     fn open_main(&mut self, cx: &mut Context<Self>) {
+        self.background = false;
         match self.main {
             MainState::Open(window) | MainState::Hidden(window) => {
                 self.main = MainState::Open(window);
@@ -465,7 +496,11 @@ impl IrisApp {
     fn should_be_accessory(&self, cx: &App) -> bool {
         self.tray.is_some()
             && self.sessions.is_empty()
-            && matches!(self.main, MainState::Hidden(main) if cx.windows() == [main])
+            && match self.main {
+                MainState::Hidden(main) => cx.windows() == [main],
+                MainState::Closed => cx.windows().is_empty(),
+                MainState::Opening | MainState::Open(_) => false,
+            }
     }
 
     /// Call after windows come or go. `activate` brings the app to the front if it returns to the
@@ -488,7 +523,9 @@ impl IrisApp {
     }
 
     fn stays_in_tray(&self, cx: &App) -> bool {
-        (self.tray.is_some() || self.has_dock) && self.settings.read(cx).close_to_tray()
+        // Closing a pairing request must not end an app that is meant to run in the background.
+        (self.tray.is_some() && self.background)
+            || (self.tray.is_some() || self.has_dock) && self.settings.read(cx).close_to_tray()
     }
 
     /// Without a window, the tray or a Dock nothing could bring the app back. `HostWindows` opens one
@@ -814,17 +851,26 @@ mod tests {
         runtime: Handle,
         cx: &mut TestAppContext,
     ) -> (Entity<IrisApp>, AnyWindowHandle) {
-        let app = cx.update(|cx| {
+        let app = load_app(store, integrations, runtime, cx);
+        app.update(cx, |app, cx| app.start(false, cx));
+        cx.run_until_parked();
+        let window = main_window(&app, cx).unwrap();
+        (app, window)
+    }
+
+    fn load_app(
+        store: Store,
+        integrations: Integrations,
+        runtime: Handle,
+        cx: &mut TestAppContext,
+    ) -> Entity<IrisApp> {
+        cx.update(|cx| {
             cx.set_quit_mode(QuitMode::Explicit);
             bind_actions(cx);
             let app = IrisApp::load(store, integrations, runtime, cx).unwrap();
             cx.set_global(Running(app.clone()));
             app
-        });
-        app.update(cx, |app, cx| app.open_main(cx));
-        cx.run_until_parked();
-        let window = main_window(&app, cx).unwrap();
-        (app, window)
+        })
     }
 
     fn device(name: &str, fullscreen: bool) -> SavedDevice {
@@ -1080,6 +1126,76 @@ mod tests {
         tray.command(Command::Quit, cx);
         assert!(cx.windows().is_empty());
         assert!(accessory(cx));
+    }
+
+    #[gpui::test]
+    fn started_minimized_the_app_waits_in_the_tray(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let config = AppConfig {
+            auto_share: true,
+            close_to_tray: false,
+            ..Default::default()
+        };
+        store.save_config(&config).unwrap();
+        let host = FakeHost::default();
+        let integrations = Integrations {
+            host: Some(Box::new(host.clone())),
+            ..Default::default()
+        };
+        let app = load_app(store, integrations, runtime.handle().clone(), cx);
+        let (commands, received) = mpsc::unbounded_channel();
+        app.update(cx, |app, cx| {
+            app.has_dock = false;
+            app.show_tray(Box::new(|_| {}), received, cx);
+            app.start(true, cx);
+        });
+        cx.run_until_parked();
+        let accessory = |cx: &TestAppContext| app.read_with(cx, |app, _| app.accessory);
+        assert!(cx.windows().is_empty());
+        assert!(accessory(cx));
+        assert_eq!(*host.calls.borrow(), ["start"]);
+
+        // A pairing request comes and goes.
+        let peer = PeerInfo {
+            name: "laptop".into(),
+            public_key: [1; 32],
+        };
+        let events = host.events.borrow().clone().unwrap();
+        events.send(HostEvent::PairingRequested(peer)).unwrap();
+        cx.run_until_parked();
+        assert!(!accessory(cx));
+        dispatch(CloseWindow, cx.windows()[0], cx);
+        assert!(cx.windows().is_empty());
+        assert!(accessory(cx));
+        assert!(!app.read_with(cx, |app, _| app.quitting));
+
+        commands.send(Command::Open).unwrap();
+        cx.run_until_parked();
+        let main = main_window(&app, cx).unwrap();
+        assert_eq!(cx.windows(), [main]);
+        assert!(!accessory(cx));
+        // From here on, the setting decides.
+        dispatch(CloseWindow, main, cx);
+        assert!(app.read_with(cx, |app, _| app.quitting));
+    }
+
+    #[gpui::test]
+    fn started_minimized_without_an_icon_the_window_opens(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let handle = runtime.handle().clone();
+        let app = load_app(store, Integrations::default(), handle, cx);
+        app.update(cx, |app, cx| app.start(true, cx));
+        cx.run_until_parked();
+        assert!(main_window(&app, cx).is_some());
+        assert!(!app.read_with(cx, |app, _| app.accessory));
     }
 
     #[gpui::test]
