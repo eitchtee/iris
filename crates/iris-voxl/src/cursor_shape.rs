@@ -162,6 +162,7 @@ mod platform {
 mod platform {
     use super::{custom, CursorShape, StandardCursor, ARROW};
     use crate::mac::{desktop::render, ffi::CGMainDisplayID, native_scale};
+    use objc2::{msg_send, rc::Retained, ClassType};
     use objc2_app_kit::NSCursor;
     use parking_lot::Mutex;
 
@@ -192,10 +193,15 @@ mod platform {
                 return ARROW;
             };
             let mut standards = STANDARDS.lock();
-            if standards.as_ref().is_none_or(|s| s.scale != scale) {
-                let looks = standard_cursors()
+            let cursors = standard_cursors();
+            // Again while some are missing, as AppKit may have them later.
+            let usable = |s: &Standards| s.scale == scale && s.looks.len() == cursors.len();
+            if !standards.as_ref().is_some_and(usable) {
+                let looks = cursors
                     .into_iter()
-                    .filter_map(|(cursor, standard)| Some((look(&cursor, scale)?, standard)))
+                    .filter_map(|(cursor, standard)| {
+                        Some((look(cursor.as_deref()?, scale)?, standard))
+                    })
                     .collect();
                 *standards = Some(Standards { scale, looks });
             }
@@ -208,7 +214,7 @@ mod platform {
     }
 
     fn look(cursor: &NSCursor, scale: f64) -> Option<CursorShape> {
-        let (width, height, rgba) = render(&cursor.image(), scale)?;
+        let (width, height, rgba) = render(cursor, scale)?;
         let hotspot = cursor.hotSpot();
         let pixels = |points: f64| (points * scale).round() as i32;
         let hotspot = (pixels(hotspot.x), pixels(hotspot.y));
@@ -216,20 +222,35 @@ mod platform {
     }
 
     /// Those with a public name. Others, as for diagonal resizing, are sent as pictures.
-    #[allow(deprecated)]
-    fn standard_cursors() -> [(objc2::rc::Retained<NSCursor>, StandardCursor); 7] {
-        [
-            (NSCursor::arrowCursor(), StandardCursor::Arrow),
-            (NSCursor::IBeamCursor(), StandardCursor::IBeam),
-            (NSCursor::pointingHandCursor(), StandardCursor::Pointer),
-            (NSCursor::crosshairCursor(), StandardCursor::Crosshair),
-            (NSCursor::resizeLeftRightCursor(), StandardCursor::ResizeEw),
-            (NSCursor::resizeUpDownCursor(), StandardCursor::ResizeNs),
-            (
-                NSCursor::operationNotAllowedCursor(),
-                StandardCursor::NotAllowed,
-            ),
-        ]
+    ///
+    /// AppKit can return nil without a full GUI session, and the methods of `NSCursor` in
+    /// `objc2_app_kit` panic then.
+    fn standard_cursors() -> [(Option<Retained<NSCursor>>, StandardCursor); 7] {
+        let class = NSCursor::class();
+        // SAFETY: these class methods take nothing and return a cursor or nil.
+        unsafe {
+            [
+                (msg_send![class, arrowCursor], StandardCursor::Arrow),
+                (msg_send![class, IBeamCursor], StandardCursor::IBeam),
+                (
+                    msg_send![class, pointingHandCursor],
+                    StandardCursor::Pointer,
+                ),
+                (msg_send![class, crosshairCursor], StandardCursor::Crosshair),
+                (
+                    msg_send![class, resizeLeftRightCursor],
+                    StandardCursor::ResizeEw,
+                ),
+                (
+                    msg_send![class, resizeUpDownCursor],
+                    StandardCursor::ResizeNs,
+                ),
+                (
+                    msg_send![class, operationNotAllowedCursor],
+                    StandardCursor::NotAllowed,
+                ),
+            ]
+        }
     }
 }
 

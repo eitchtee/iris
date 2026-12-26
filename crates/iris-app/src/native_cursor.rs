@@ -307,7 +307,7 @@ mod platform {
     use iris_input_capture::WindowHandle;
     use iris_proto::protocol::StandardCursor;
     use objc2::rc::Retained;
-    use objc2::AllocAnyThread;
+    use objc2::{msg_send, AllocAnyThread, ClassType};
     use objc2_app_kit::{NSCursor, NSImage, NSView};
     use objc2_foundation::{NSData, NSPoint, NSSize};
 
@@ -336,8 +336,10 @@ mod platform {
             let points = |pixels: u32| f64::from(pixels) / f64::from(scale.clamp(1.0, 4.0));
             image.setSize(NSSize::new(points(width), points(height)));
             let hotspot = NSPoint::new(points(x), points(y));
-            let cursor = NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot);
-            Some(Self(cursor))
+            // SAFETY: returns a cursor or nil, for which the method of `NSCursor` panics.
+            let cursor: Option<Retained<NSCursor>> =
+                unsafe { msg_send![NSCursor::alloc(), initWithImage: &*image, hotSpot: hotspot] };
+            cursor.map(Self)
         }
     }
 
@@ -360,7 +362,12 @@ mod platform {
 
         pub fn restore(&self) {
             if self.0.is_some() {
-                NSCursor::arrowCursor().set();
+                // SAFETY: returns a cursor or nil, for which the method of `NSCursor` panics.
+                let arrow: Option<Retained<NSCursor>> =
+                    unsafe { msg_send![NSCursor::class(), arrowCursor] };
+                if let Some(arrow) = arrow {
+                    arrow.set();
+                }
             }
             self.refresh();
         }

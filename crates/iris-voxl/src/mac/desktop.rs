@@ -4,10 +4,10 @@
 use super::ffi::*;
 use crate::hub::{Hub, Out};
 use bytes::Bytes;
-use objc2::rc::Retained;
+use objc2::{msg_send, rc::Retained};
 #[allow(deprecated)]
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSCursor, NSPasteboard, NSPasteboardTypePNG,
+    NSBitmapImageFileType, NSBitmapImageRep, NSCursor, NSImage, NSPasteboard, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSPasteboardTypeTIFF,
 };
 use objc2_foundation::{NSData, NSDictionary, NSRect, NSSize, NSString};
@@ -209,9 +209,8 @@ fn cursor_loop(hub: Arc<Hub>) {
             let Some(cursor) = NSCursor::currentSystemCursor() else {
                 return;
             };
-            let image = cursor.image();
             let hot = cursor.hotSpot();
-            let Some((w, h, rgba)) = render(&image, scale) else {
+            let Some((w, h, rgba)) = render(&cursor, scale) else {
                 return;
             };
             let key = hash(&rgba) ^ ((hot.x * scale) as u64) << 32 ^ (hot.y * scale) as u64;
@@ -236,11 +235,11 @@ fn cursor_loop(hub: Arc<Hub>) {
     }
 }
 
-/// The image at `scale` pixels per point, as straight (not premultiplied) RGBA.
-pub(crate) fn render(
-    image: &objc2_app_kit::NSImage,
-    scale: f64,
-) -> Option<(usize, usize, Vec<u8>)> {
+/// The cursor's image at `scale` pixels per point, as straight (not premultiplied) RGBA.
+pub(crate) fn render(cursor: &NSCursor, scale: f64) -> Option<(usize, usize, Vec<u8>)> {
+    // SAFETY: returns an image or nil, for which `NSCursor::image` panics.
+    let image: Option<Retained<NSImage>> = unsafe { msg_send![cursor, image] };
+    let image = image?;
     let size: NSSize = image.size();
     let (w, h) = (
         (size.width * scale).round().max(1.0) as usize,
