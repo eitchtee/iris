@@ -29,6 +29,7 @@ Added:
 - `src/follow.rs`: which display has the cursor and the active window, and when to follow them.
 - `src/live_input.rs`: injects input for both modes, on any display, and releases what is held.
 - `src/win_desktop.rs`: which Windows desktop has the input, following it, and Ctrl+Alt+Del.
+- `src/cursor_shape.rs`: what the cursor looks like, and what to tell a client about it.
 - `src/clipboard.rs`, `tests/clipboard.rs`: the clipboard without voxl's `Hub`.
 
 Changed:
@@ -43,7 +44,9 @@ Changed:
 - `src/win/capture.rs`: `Capturer::convert` needs `x264`, because it uses libyuv. `open_dup` takes
   the output to duplicate, and it and `Dup` are visible to the crate.
 - `src/win/desktop.rs`, `src/mac/desktop.rs`: `read_clipboard`, `write_clipboard` and
-  `clipboard_change_count` were split out of the code that talks to the `Hub`.
+  `clipboard_change_count` were split out of the code that talks to the `Hub`. `cursor_image` and
+  `render` are visible to the crate, and `cursor_image` no longer divides by alpha, because Windows
+  returns colours that aren't premultiplied.
 - `src/mac/capture.rs`, `src/mac/ffi.rs`: `dict_i64` is visible to the crate; more bindings.
 - `src/win/input.rs`, `src/mac/input.rs`: the key tables and helpers are visible to the crate.
   `key_event` was split out of `Injector`, and `read_layout` out of `layout_map`.

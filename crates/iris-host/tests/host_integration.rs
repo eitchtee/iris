@@ -18,8 +18,9 @@ use iris_proto::{
     frame::BinaryFrame,
     hid::HidUsage,
     protocol::{
-        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DesktopState,
-        DisplayInfo, FollowMode, InputEvent, InputMode, MouseButton, VideoCodec, PROTOCOL_VERSION,
+        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, CursorShape,
+        DesktopState, DisplayInfo, FollowMode, InputEvent, InputMode, MouseButton, VideoCodec,
+        PROTOCOL_VERSION,
     },
 };
 use iris_voxl::{
@@ -57,6 +58,7 @@ struct TestBackend {
     locked: Mutex<bool>,
     focus: Mutex<FocusSample>,
     mouse_grab: Mutex<GrabSample>,
+    cursor_shape: Mutex<Option<CursorShape>>,
     clipboard: watch::Sender<Option<ClipboardContent>>,
     /// To every session that takes sound.
     audio: Mutex<Vec<mpsc::Sender<BinaryFrame>>>,
@@ -102,6 +104,10 @@ impl HostBackend for TestBackend {
 
     fn mouse_grab(&self, _: &[DisplayInfo]) -> GrabSample {
         *self.mouse_grab.lock()
+    }
+
+    fn sample_cursor_shape(&self) -> Option<CursorShape> {
+        self.cursor_shape.lock().clone()
     }
 
     fn input(&self, event: InputEvent, display: Option<&DisplayInfo>) {
@@ -937,6 +943,59 @@ async fn clients_that_ask_hear_when_a_game_grabs_the_mouse() {
             ControlMessage::Pong { .. }
         ));
     }
+}
+
+#[tokio::test]
+async fn clients_that_ask_hear_what_the_cursor_looks_like() {
+    let f = start().await;
+    let (mut client, _) = Client::paired_as(&f.host, Capabilities::CURSOR_SHAPE).await;
+    // Doesn't know the message, so it must not get any.
+    let (mut old, _) = Client::paired(&f).await;
+    for client in [&mut client, &mut old] {
+        assert!(matches!(
+            client.control().await,
+            ControlMessage::DisplayChanged { .. }
+        ));
+    }
+    let custom = CursorShape::Custom {
+        hash: 1,
+        width: 1,
+        height: 1,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        rgba: vec![255; 4],
+    };
+    let hidden = CursorShape::Hidden;
+    for (look, shape) in [
+        (&custom, custom.clone()),
+        (&hidden, hidden.clone()),
+        (&custom, CursorShape::Cached { hash: 1 }),
+    ] {
+        *f.backend.cursor_shape.lock() = Some(look.clone());
+        // The next message, so each change came once.
+        assert_eq!(
+            client.control().await,
+            ControlMessage::CursorShape { shape }
+        );
+    }
+
+    // Nothing while the video shows the cursor, and the news after that.
+    client
+        .send(ControlMessage::SetShowHostCursor { show: true })
+        .await;
+    client.sync().await;
+    *f.backend.cursor_shape.lock() = Some(hidden.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.sync().await;
+    client
+        .send(ControlMessage::SetShowHostCursor { show: false })
+        .await;
+    let shape = hidden;
+    assert_eq!(
+        client.control().await,
+        ControlMessage::CursorShape { shape }
+    );
+    old.sync().await;
 }
 
 #[tokio::test]

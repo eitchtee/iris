@@ -51,7 +51,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::AUTO_GAME_MODE.0
         | Capabilities::AUDIO.0
         | Capabilities::HOST_AUDIO_MUTE.0
-        | Capabilities::HOST_CURSOR.0,
+        | Capabilities::HOST_CURSOR.0
+        | Capabilities::CURSOR_SHAPE.0,
 );
 
 #[derive(Debug, Clone)]
@@ -96,6 +97,8 @@ pub enum ClientEvent {
     DesktopStateChanged(DesktopState),
     /// Whether a game on the host has taken the mouse for itself.
     MouseGrabChanged(bool),
+    /// What the host's cursor looks like now.
+    CursorShape(CursorShape),
     /// The link was lost. `Connected` follows once a retry succeeds.
     Reconnecting {
         /// Counts from 1 for each loss.
@@ -507,6 +510,7 @@ where
                 ControlMessage::MouseGrabChanged { grabbed } => {
                     ClientEvent::MouseGrabChanged(grabbed)
                 }
+                ControlMessage::CursorShape { shape } => ClientEvent::CursorShape(shape),
                 ControlMessage::Pong { client_ts_us, .. } => ClientEvent::Pong {
                     rtt_ms: micros(started).saturating_sub(client_ts_us) as f32 / 1000.0,
                 },

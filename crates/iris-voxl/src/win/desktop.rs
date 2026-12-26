@@ -407,7 +407,7 @@ unsafe fn bitmap_pixels(
 }
 
 /// The cursor's image as straight RGBA, with its hotspot.
-fn cursor_image(c: HICON) -> Option<(usize, usize, u32, u32, Vec<u8>)> {
+pub(crate) fn cursor_image(c: HICON) -> Option<(usize, usize, u32, u32, Vec<u8>)> {
     let mut ii = ICONINFO::default();
     unsafe { GetIconInfo(c, &mut ii) }.ok()?;
     let mask = unsafe { bitmap_pixels(ii.hbmMask) };
@@ -422,8 +422,8 @@ fn cursor_image(c: HICON) -> Option<(usize, usize, u32, u32, Vec<u8>)> {
     }
     let (hx, hy) = (ii.xHotspot, ii.yHotspot);
     if let Some((w, h, px)) = color {
-        // A colour cursor: premultiplied alpha, or (old style) opaque where the AND
-        // mask is clear.
+        // A colour cursor: straight alpha, or (old style) opaque where the AND mask is
+        // clear.
         let has_alpha = px.chunks_exact(4).any(|p| p[3] != 0);
         let mut rgba = vec![0u8; w * h * 4];
         for i in 0..w * h {
@@ -437,16 +437,9 @@ fn cursor_image(c: HICON) -> Option<(usize, usize, u32, u32, Vec<u8>)> {
                     None => 255,
                 }
             };
-            let un = |c: u8| {
-                if a == 0 {
-                    0
-                } else if has_alpha {
-                    ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
-                } else {
-                    c
-                }
-            };
-            rgba[i * 4..][..4].copy_from_slice(&[un(p[2]), un(p[1]), un(p[0]), a]);
+            if a != 0 {
+                rgba[i * 4..][..4].copy_from_slice(&[p[2], p[1], p[0], a]);
+            }
         }
         return Some((w, h, hx, hy, rgba));
     }

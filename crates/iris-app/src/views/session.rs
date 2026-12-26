@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement,
     Bounds, Context, Div, DragMoveEvent, ElementInputHandler, Empty, Entity, EntityInputHandler,
-    EventEmitter, ExternalPaths, FocusHandle, FontWeight, HoverListenerMode, KeyDownEvent,
-    KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    EventEmitter, ExternalPaths, FocusHandle, FontWeight, HitboxBehavior, HoverListenerMode,
+    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     NavigationDirection, Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString, Stateful,
     Subscription, Task, Toggled, UTF16Selection, Window,
 };
@@ -31,6 +31,7 @@ use crate::integration::{
     DecoderFactory, FileSession, FileTransferBridge, FrameReceiver, VideoError, VideoPicture,
 };
 use crate::keys::KeyForwarder;
+use crate::native_cursor::RemoteCursor;
 use crate::state::{
     display_label, follow_mode_label, HostSessionPrefs, Rect, SessionHudState, Store, ToolbarMenu,
 };
@@ -160,8 +161,11 @@ pub struct SessionView {
     /// As of the last frame.
     fullscreen: bool,
     screen_area: Rect,
-    /// Set while the pointer is on the picture and the host shows its own.
+    /// The pointer is on the picture of the active window, as of its last move.
+    over_picture: bool,
+    /// Set while the pointer is on the picture and the host shows its own or hides it.
     hidden_cursor: Option<HiddenCursor>,
+    remote_cursor: RemoteCursor,
     picture: Option<VideoPicture>,
     files: Option<Entity<FilesDrawer>>,
     file_session: Option<FileSession>,
@@ -256,7 +260,9 @@ impl SessionView {
                 width: 0.0,
                 height: 0.0,
             },
+            over_picture: false,
             hidden_cursor: None,
+            remote_cursor: RemoteCursor::default(),
             picture: None,
             files: None,
             file_session: None,
@@ -321,6 +327,11 @@ impl SessionView {
                     }
                     ClientEvent::DisplayList(_) => self.restore_display(),
                     ClientEvent::MouseGrabChanged(_) => self.follow_mouse_grab(window, cx),
+                    ClientEvent::CursorShape(shape) => {
+                        let display = self.hud.streamed_display();
+                        let scale = display.map_or(1.0, |display| display.scale_factor);
+                        self.remote_cursor.receive(shape, scale);
+                    }
                     ClientEvent::ClipboardUpdate(update) => {
                         if let Some(clipboard) = &self.clipboard {
                             clipboard.apply(update);
@@ -358,6 +369,7 @@ impl SessionView {
             self.restore_prefs();
         }
         // Another connection, so nothing is in sync yet.
+        self.remote_cursor = RemoteCursor::default();
         self.clipboard_guard = new_guard(self.clipboard_enabled());
         self.clipboard = host
             .capabilities
@@ -451,7 +463,7 @@ impl SessionView {
     ) {
         self.phase = Phase::Reconnecting { attempt, reason };
         self.clipboard = None;
-        self.hidden_cursor = None;
+        self.leave_picture();
         self.sync_focus(window, cx);
         // Only the first time, so that Tab can reach the button.
         if attempt == 1 {
@@ -465,7 +477,7 @@ impl SessionView {
         self.stop_capture();
         self.files = None;
         self.clipboard = None;
-        self.hidden_cursor = None;
+        self.leave_picture();
         self.input_active = false;
         self.forget_held();
         self.drop_picture(cx);
@@ -512,7 +524,7 @@ impl SessionView {
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Not left to `render`, which does not run for a minimized window.
         if !window.is_window_active() {
-            self.hidden_cursor = None;
+            self.leave_picture();
         }
         let active =
             self.is_live() && window.is_window_active() && self.screen_focus.is_focused(window);
@@ -764,19 +776,37 @@ impl SessionView {
             .picture_rect()
             .and_then(|rect| rect.normalize(x, y, false));
         // During a drag, `on_hover` would not say that the pointer left the screen.
-        let hide = self.hud.show_host_cursor
-            && self.hud.capabilities.contains(Capabilities::HOST_CURSOR)
-            && on_picture.is_some()
-            && window.is_window_active()
-            && !cx.has_active_drag();
+        self.over_picture =
+            on_picture.is_some() && window.is_window_active() && !cx.has_active_drag();
+        self.sync_cursor(window);
+        if !self.hud.game_mode {
+            self.send_pointer(event.position);
+        }
+    }
+
+    /// Makes this device's cursor what it has to be over the picture, or anywhere else its own.
+    fn sync_cursor(&mut self, window: &Window) {
+        let in_video =
+            self.hud.show_host_cursor && self.hud.capabilities.contains(Capabilities::HOST_CURSOR);
+        let follow = self.over_picture && !in_video && !self.hud.game_mode;
+        let hide = self.over_picture && in_video || follow && self.remote_cursor.is_hidden();
         if !hide {
             self.hidden_cursor = None;
         } else if self.hidden_cursor.is_none() {
             self.hidden_cursor = Some(HiddenCursor::new());
         }
-        if !self.hud.game_mode {
-            self.send_pointer(event.position);
+        if follow {
+            self.remote_cursor.apply(native_window(window));
+        } else {
+            self.remote_cursor.clear();
         }
+    }
+
+    /// The next move over the picture changes the cursor again if need be.
+    fn leave_picture(&mut self) {
+        self.over_picture = false;
+        self.hidden_cursor = None;
+        self.remote_cursor.clear();
     }
 
     fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -821,8 +851,7 @@ impl SessionView {
     fn toggle_host_cursor(&mut self, cx: &mut Context<Self>) {
         let on = !self.hud.show_host_cursor;
         self.hud.show_host_cursor = on;
-        // The next move over the picture hides it again if need be.
-        self.hidden_cursor = None;
+        self.leave_picture();
         self.client.send(ClientCommand::SetShowHostCursor(on));
         self.change_prefs(|prefs| prefs.show_host_cursor = on);
         cx.notify();
@@ -1031,12 +1060,24 @@ impl SessionView {
         let picture = self.picture.as_ref();
         let picture = picture.map(|picture| picture.surface.clone());
         let surface = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, cx| {
-                let (focus, rect) = view.update(cx, |this, _| {
-                    this.screen_area = to_rect(bounds);
-                    (this.screen_focus.clone(), this.picture_rect())
+            {
+                let view = view.clone();
+                move |bounds, window, cx| {
+                    let rect = view.update(cx, |this, _| {
+                        this.screen_area = to_rect(bounds);
+                        this.picture_rect()
+                    });
+                    rect.map(|rect| window.insert_hitbox(to_bounds(rect), HitboxBehavior::Normal))
+                }
+            },
+            move |bounds, on_picture, window, cx| {
+                let (focus, rect, cursor) = view.update(cx, |this, _| {
+                    let cursor = this.remote_cursor.style();
+                    (this.screen_focus.clone(), this.picture_rect(), cursor)
                 });
+                if let Some(on_picture) = on_picture {
+                    window.set_cursor_style(cursor, &on_picture);
+                }
                 window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
                 if let (Some(picture), Some(rect)) = (picture, rect) {
                     picture.paint(to_bounds(rect), window);
@@ -1058,7 +1099,7 @@ impl SessionView {
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                 if !hovered {
-                    this.hidden_cursor = None;
+                    this.leave_picture();
                 }
             }));
         for (button, _) in BUTTONS {
@@ -1832,8 +1873,9 @@ impl Render for SessionView {
         self.fullscreen = window.is_fullscreen();
         // Windows does not say that the pointer left for the title bar.
         if !window.is_window_hovered() {
-            self.hidden_cursor = None;
+            self.leave_picture();
         }
+        self.sync_cursor(window);
         div()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::shortcut))
@@ -2277,7 +2319,7 @@ mod tests {
 
     use gpui::{point, FileDropEvent, Modifiers, TestAppContext, VisualTestContext};
     use iris_input_capture::{CaptureError, WindowHandle};
-    use iris_proto::protocol::{DesktopState, DisplayInfo, InputMode};
+    use iris_proto::protocol::{CursorShape, DesktopState, DisplayInfo, InputMode, StandardCursor};
 
     use super::*;
     use crate::capture_bridge::Capture;
@@ -3565,6 +3607,98 @@ mod tests {
         assert!(hidden_at(400., 300., cx));
         view.update(cx, |view, cx| view.ended("gone".into(), cx));
         assert!(view.read_with(cx, |view, _| view.hidden_cursor.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_local_cursor_takes_the_shape_of_the_hosts_only_on_the_picture(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, _commands, cx) = capturing_view(false, false, &capture, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.show_picture(picture(1), window, cx);
+        });
+        cx.run_until_parked();
+        // Whether it is hidden, and whether it is one that GPUI lacks.
+        let now = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                let hidden = view.hidden_cursor.is_some();
+                (hidden, view.remote_cursor.is_applied())
+            })
+        };
+        let at = |x, y, cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+            now(cx)
+        };
+        let shape = |shape, cx: &mut VisualTestContext| {
+            client_event(&view, ClientEvent::CursorShape(shape), cx)
+        };
+        let custom = CursorShape::Custom {
+            hash: 1,
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![255; 4],
+        };
+        let (own, hidden, native) = ((false, false), (true, false), (false, true));
+
+        // Not before the pointer is there.
+        shape(CursorShape::Hidden, cx);
+        assert_eq!(now(cx), own);
+        assert_eq!(at(400., 300., cx), hidden);
+        // And then also while it is at rest.
+        view.update_in(cx, |view, window, cx| {
+            let event = ClientEvent::CursorShape(custom);
+            view.handle_update(Update::Client(event), window, cx);
+            // As the next frame does, but in tests on Windows that takes the pointer for gone.
+            view.sync_cursor(window);
+            assert!(view.hidden_cursor.is_none() && view.remote_cursor.is_applied());
+        });
+        let cursor = StandardCursor::IBeam;
+        shape(CursorShape::Standard { cursor }, cx);
+        assert_eq!(at(401., 300., cx), own);
+        let style = view.read_with(cx, |view, _| view.remote_cursor.style());
+        assert_eq!(style, gpui::CursorStyle::IBeam);
+
+        let toolbar = bounds("collapsed", cx).center();
+        for (look, expected) in [
+            (CursorShape::Cached { hash: 1 }, native),
+            (CursorShape::Hidden, hidden),
+        ] {
+            shape(look, cx);
+            assert_eq!(at(400., 300., cx), expected);
+            // The bar below the picture, and the toolbar.
+            assert_eq!(at(400., 590., cx), own);
+            assert_eq!(at(400., 300., cx), expected);
+            assert_eq!(at(toolbar.x.into(), toolbar.y.into(), cx), own);
+            assert_eq!(at(400., 300., cx), expected);
+
+            cx.deactivate_window();
+            assert_eq!(now(cx), own);
+            cx.update(|window, _| window.activate_window());
+            assert_eq!(at(401., 300., cx), expected);
+
+            view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
+            assert_eq!(at(400., 300., cx), own);
+            view.update_in(cx, |view, window, cx| view.leave_game_mode(window, cx));
+            assert_eq!(at(400., 300., cx), expected);
+
+            // The host's own in the video wins.
+            view.update(cx, |view, cx| {
+                view.hud.capabilities = Capabilities::HOST_CURSOR;
+                view.toggle_host_cursor(cx);
+            });
+            assert_eq!(at(401., 300., cx), hidden);
+            view.update(cx, |view, cx| view.toggle_host_cursor(cx));
+            assert_eq!(at(400., 300., cx), expected);
+        }
+
+        view.update(cx, |view, cx| view.ended("gone".into(), cx));
+        assert_eq!(now(cx), own);
+        client_event(&view, connected_again(), cx);
+        // A new connection starts over.
+        assert_eq!(at(400., 300., cx), own);
     }
 
     #[gpui::test]
