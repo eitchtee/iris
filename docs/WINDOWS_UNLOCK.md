@@ -16,7 +16,12 @@ Iris stops sharing, because the service takes over the port, and copies itself t
 
 The service gets a copy of the app's identity, certificate and paired clients. It has no window of
 its own, so the app, open or in the tray, asks about new devices for it, and shows who is connected
-and what they may do. While the app is not running, the service **refuses new pairings**.
+and what they may do.
+
+**The service accepts connections only while Iris is open**, in a window or in the tray. Opening Iris
+starts sharing, and quitting it ends every session and refuses all clients. After a restart, nobody can
+connect until someone has signed in and opened Iris. Locking Windows, UAC prompts and closing the
+window to the tray don't quit Iris, so clients stay connected through them.
 
 **Revoke** in the app also revokes a client in the service and ends its sessions. If the service is
 stopped or can't be reached, the app warns that the client may still connect to it. Then click
@@ -24,9 +29,10 @@ stopped or can't be reached, the app warns that the client may still connect to 
 also refuses the client from then on without asking, and **Unblock** work the same way.
 
 While the service runs, the app does not share by itself and shows **Sharing via Remote Unlock
-Service**. When you start a version of Iris other than the one the service runs, it asks once with a
-UAC prompt to replace it, and takes over the app's identity and paired clients again. If you decline,
-**Update Service** under **Readiness** does the same later.
+Service**. **Stop sharing** pauses the service until you click **Start sharing** or open Iris again.
+When you start a version of Iris other than the one the service runs, it asks once with a UAC prompt
+to replace it, and takes over the app's identity and paired clients again. If you decline, **Update
+Service** under **Readiness** does the same later.
 
 **Disable Remote Unlock** removes the service. It keeps `%ProgramData%\Iris` and the
 `SoftwareSASGeneration` policy, which other programs may rely on.
@@ -72,12 +78,14 @@ iris-host --service  ──starts──▶   iris-host --worker     both as Loca
   `%ProgramData%\Iris\control_ipc.json`. Besides `LocalSystem` and administrators, only the user who
   is signed in to the worker's session can read that file. The app connects with the token, answers
   pairing requests, controls sessions, and names its own windows that remote input must not reach.
+  The worker starts paused and shares once a connected app tells it to. It pauses again when the app
+  says so, or 1.5 seconds after the last app has disconnected without a word.
 
 Only the console session is shared, not Remote Desktop sessions.
 
 ## Security
 
-- **A paired client has full control of the computer**, including while nobody is signed in. It
+- **A paired client has full control of the computer** while Iris is open. It
   still needs a Windows password to unlock, but it can approve UAC prompts of a signed-in
   administrator. Import only clients you trust that far.
 - **The user who is signed in can approve new clients without administrator rights**, and so can
@@ -88,7 +96,7 @@ Only the console session is shared, not Remote Desktop sessions.
 - `%ProgramData%\Iris` holds the private key and the pairings. The installer gives access only to
   `LocalSystem` and administrators, and refuses a folder it did not make. The service does not
   start without the folder.
-- Clients can read and add files as `LocalSystem`, also while nobody is signed in. `--files-root`
+- Clients can read and add files as `LocalSystem`. `--files-root`
   limits them to one folder.
 - Never install the service with `--auto-approve-pairing`.
 - The installer sets `SoftwareSASGeneration` to 3, which lets every service and accessibility program
@@ -102,6 +110,7 @@ Only the console session is shared, not Remote Desktop sessions.
 | Message | Meaning |
 | --- | --- |
 | `cannot listen on …` | Another program has the port, usually the Iris app. |
+| `Sharing is paused on this host` | Iris is not open, or sharing was stopped in it. |
 | `refused to pair with …` | The client isn't paired, and the Iris app was not running to ask in. |
-| `the app cannot control this host: …` | The app can neither approve devices nor show who is connected. |
+| `the app cannot control this host: …` | The app cannot start sharing, so nobody can connect. |
 | `the SoftwareSASGeneration policy does not let services send it` | A group policy turned it off. |

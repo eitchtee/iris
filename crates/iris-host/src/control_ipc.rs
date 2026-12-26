@@ -20,7 +20,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     task::JoinSet,
-    time::{interval, sleep, timeout},
+    time::{interval, sleep, sleep_until, timeout, Instant},
 };
 use tokio_util::codec::{Framed, LinesCodec};
 
@@ -32,6 +32,8 @@ const MAX_MESSAGE: usize = 1 << 20;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often withdrawn pairing requests are looked for.
 const CHECK: Duration = Duration::from_millis(500);
+/// How long sharing goes on without an app, which may only have lost its connection.
+const APP_GRACE: Duration = Duration::from_millis(1500);
 
 type Lines = Framed<TcpStream, LinesCodec>;
 
@@ -57,6 +59,14 @@ pub enum ServiceMessage {
     Snapshot {
         sessions: Vec<ActiveSessionInfo>,
         pending_pairings: Vec<PendingPairing>,
+        /// `None` from hosts that share whether or not an app is open, as older services do. They
+        /// don't take [`AppMessage::SetSharing`].
+        #[serde(default)]
+        sharing_enabled: Option<bool>,
+    },
+    /// Answers [`AppMessage::SetSharing`], also if nothing changed.
+    SharingChanged {
+        enabled: bool,
     },
     SessionConnected(ActiveSessionInfo),
     SessionDisconnected {
@@ -89,6 +99,10 @@ pub enum AppMessage {
     /// Always the first message.
     Auth {
         token: String,
+    },
+    /// See [`HostConfig::require_app_connected`](crate::HostConfig::require_app_connected).
+    SetSharing {
+        enabled: bool,
     },
     SetSessionPermissions {
         session_id: u64,
@@ -246,6 +260,7 @@ pub async fn serve(
         sessions: Vec::new(),
         waiting: Vec::new(),
         next_request: 0,
+        pause_at: None,
     };
     let mut check = interval(CHECK);
     loop {
@@ -259,6 +274,10 @@ pub async fn serve(
             Some(prompt) = prompts.recv() => desk.ask(prompt),
             Some(event) = sessions.recv() => desk.session(event),
             Some((app, heard)) = heard.recv() => desk.hear(app, heard),
+            Some(()) = async { sleep_until(desk.pause_at?).await; Some(()) } => {
+                log::info!("sharing is paused until Iris is open");
+                desk.set_sharing(false);
+            }
             _ = check.tick() => {
                 desk.withdraw();
                 #[cfg(windows)]
@@ -358,6 +377,8 @@ struct Desk<'a> {
     /// Dropping an answer's sender declines because nobody is there.
     waiting: Vec<(PendingPairing, oneshot::Sender<bool>)>,
     next_request: u64,
+    /// When sharing ends, unless an app connects before.
+    pause_at: Option<Instant>,
 }
 
 impl Desk<'_> {
@@ -367,7 +388,17 @@ impl Desk<'_> {
         }
     }
 
+    fn set_sharing(&mut self, enabled: bool) {
+        self.pause_at = None;
+        self.host.set_sharing_enabled(enabled);
+        self.tell(ServiceMessage::SharingChanged { enabled });
+    }
+
     fn ask(&mut self, prompt: PairingPrompt) {
+        // Paused since the device asked. It has been told.
+        if !self.host.is_sharing_enabled() {
+            return;
+        }
         let (name, id) = (&prompt.device_name, &prompt.device_id);
         if self.auto_approve {
             log::warn!("pairing with {name} ({id}) without asking");
@@ -407,13 +438,21 @@ impl Desk<'_> {
                 let _ = sender.send(ServiceMessage::Snapshot {
                     sessions: self.sessions.clone(),
                     pending_pairings: self.waiting.iter().map(|(p, _)| p.clone()).collect(),
+                    sharing_enabled: self
+                        .host
+                        .requires_app()
+                        .then(|| self.host.is_sharing_enabled()),
                 });
+                self.pause_at = None;
                 self.apps.insert(app, sender);
             }
             Heard::Left => {
                 self.apps.remove(&app);
                 if self.apps.is_empty() {
                     self.waiting.clear();
+                    if self.host.requires_app() && self.host.is_sharing_enabled() {
+                        self.pause_at = Some(Instant::now() + APP_GRACE);
+                    }
                 }
             }
             Heard::Said(message) => self.obey(message),
@@ -422,6 +461,12 @@ impl Desk<'_> {
 
     fn obey(&mut self, message: AppMessage) {
         match message {
+            AppMessage::SetSharing { enabled } => {
+                // Another host would stay paused after the app has gone.
+                if self.host.requires_app() {
+                    self.set_sharing(enabled);
+                }
+            }
             AppMessage::SetSessionPermissions {
                 session_id,
                 permissions,

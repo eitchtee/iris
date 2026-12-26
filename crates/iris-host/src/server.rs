@@ -68,6 +68,9 @@ pub struct HostConfig {
     pub pairing: mpsc::Sender<PairingPrompt>,
     /// Hears of every session that starts or ends.
     pub sessions: Option<mpsc::UnboundedSender<HostSessionEvent>>,
+    /// For the service: refuse everyone until an app that is connected through
+    /// [`control_ipc`](crate::control_ipc) turns sharing on, and again once no app is.
+    pub require_app_connected: bool,
     pub backend: Arc<dyn HostBackend>,
 }
 
@@ -82,6 +85,7 @@ impl HostConfig {
             advertise: true,
             pairing,
             sessions: None,
+            require_app_connected: false,
             backend: Arc::new(LiveHostBackend::new()),
         }
     }
@@ -172,6 +176,9 @@ pub(crate) struct Host {
     pub pairing: mpsc::Sender<PairingPrompt>,
     pub sessions: Option<mpsc::UnboundedSender<HostSessionEvent>>,
     pub live: Mutex<Vec<Live>>,
+    /// While `false`, everyone is refused.
+    sharing: watch::Sender<bool>,
+    require_app_connected: bool,
     /// Whether clients can attach QUIC connections.
     pub quic: bool,
     /// Clients that the user disconnected, and when.
@@ -204,6 +211,16 @@ impl Host {
         refused
             .get(public_key)
             .is_some_and(|since| since.elapsed() < REFUSE_AFTER_DISCONNECT)
+    }
+
+    pub fn is_sharing(&self) -> bool {
+        *self.sharing.borrow()
+    }
+
+    /// Returns once sharing is paused.
+    pub async fn paused(&self) {
+        // Cannot fail, as the sender is in `self`.
+        let _ = self.sharing.subscribe().wait_for(|sharing| !sharing).await;
     }
 
     pub fn tell(&self, event: HostSessionEvent) {
@@ -261,6 +278,8 @@ impl HostServer {
             pairing: config.pairing,
             sessions: config.sessions,
             live: Mutex::default(),
+            sharing: watch::Sender::new(!config.require_app_connected),
+            require_app_connected: config.require_app_connected,
             quic: endpoint.is_some(),
             refused: Mutex::default(),
             started: Instant::now(),
@@ -322,6 +341,25 @@ impl HostHandle {
         if let Some(session) = live.iter().find(|l| l.session_id == session_id) {
             session.permissions.send_replace(permissions);
         }
+    }
+
+    /// Without sharing, the host refuses everyone and asks nobody about pairing. Turning it off ends
+    /// every session and declines pending pairings at once.
+    pub fn set_sharing_enabled(&self, enabled: bool) {
+        // First, because sessions that start look at it after they are listed as live.
+        self.host.sharing.send_replace(enabled);
+        if !enabled {
+            self.host.live.lock().drain(..).for_each(Live::end);
+        }
+    }
+
+    pub fn is_sharing_enabled(&self) -> bool {
+        self.host.is_sharing()
+    }
+
+    /// See [`HostConfig::require_app_connected`].
+    pub(crate) fn requires_app(&self) -> bool {
+        self.host.require_app_connected
     }
 
     /// Ends one session, its file transfers too, and refuses its client for a moment so that it

@@ -10,7 +10,7 @@ use iris_host::control_ipc::{AppMessage, ControlIpcClient, PendingPairing, Servi
 use iris_host::protected_windows::protected_windows;
 use iris_host::trust::TrustStore;
 use iris_host::{
-    self_install, BlockedClient, FileAccess, HostConfig, HostError, HostHandle, HostServer,
+    cli, self_install, BlockedClient, FileAccess, HostConfig, HostError, HostHandle, HostServer,
     HostSessionEvent, PairingPrompt, SessionPermissions,
 };
 use iris_proto::auth::DeviceId;
@@ -24,10 +24,13 @@ use crate::state::{HostEvent, PeerInfo, ServiceState};
 
 /// How often viewers, pairings and withdrawn requests are checked.
 const TICK: Duration = Duration::from_millis(500);
-/// How often the service is looked for.
-const RECONNECT: Duration = Duration::from_secs(2);
+/// How often the service is looked for. It stops sharing 1.5 s after it has lost the app.
+const RECONNECT: Duration = Duration::from_secs(1);
 /// Another program may have the port of a service that crashed, and say nothing.
 const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
+
+const NOT_PAUSED_BY_SERVICE: &str = "This version of the Remote Unlock Service cannot stop \
+    sharing. Update or disable it under Readiness.";
 
 const NOT_REVOKED_BY_SERVICE: &str = "This device was revoked in the app, but the Remote Unlock \
     Service did not confirm it and may still let the device connect. To revoke it there too, \
@@ -336,6 +339,10 @@ struct Sharing {
     service: UnboundedSender<AppMessage>,
     query_service: ServiceQuery,
     service_connected: bool,
+    /// Whether the connected service shares only while an app wants it to.
+    service_pausable: bool,
+    /// The user has stopped sharing, which the service is told whenever it connects.
+    paused: bool,
     /// IDs of devices that the service was told to revoke, block or unblock and has not answered
     /// for, and what to warn of if it doesn't.
     unconfirmed: Vec<(String, &'static str)>,
@@ -365,6 +372,8 @@ async fn run(
         service,
         query_service,
         service_connected: false,
+        service_pausable: false,
+        paused: false,
         unconfirmed: Vec::new(),
         service_sessions: Vec::new(),
         service_waiting: HashMap::new(),
@@ -392,7 +401,13 @@ async fn run(
                 HostSessionEvent::Connected(session) => HostEvent::SessionStarted(session),
                 HostSessionEvent::Disconnected(id) => HostEvent::SessionEnded(id),
             }),
-            Some(message) = from_service.recv() => sharing.hear(message),
+            Some(message) = from_service.recv() => {
+                if matches!(message, Some(ServiceMessage::Snapshot { .. })) {
+                    // The service shares instead.
+                    sharing.stop().await;
+                }
+                sharing.hear(message);
+            }
             _ = tick.tick(), if sharing.host.is_some() => sharing.refresh(),
         }
     }
@@ -421,11 +436,21 @@ impl Sharing {
             }
             Command::Start(port) => {
                 self.stop().await;
-                self.start(port).await;
+                self.paused = false;
+                if self.service_connected {
+                    self.share_by_service();
+                } else if !self.service_runs().await {
+                    self.start(port).await;
+                }
             }
             Command::Stop => {
                 self.stop().await;
-                self.emit(HostEvent::Stopped);
+                self.paused = true;
+                if self.service_connected {
+                    self.share_by_service();
+                } else {
+                    self.emit(HostEvent::Stopped);
+                }
             }
             Command::Decide(key, accepted) => {
                 if let Some(responder) = self.waiting.remove(&key) {
@@ -528,13 +553,45 @@ impl Sharing {
                 }
             }
             Command::SetRemoteUnlock(enabled) => {
-                if enabled {
+                // An update leaves the service as it is until it is replaced.
+                if enabled && !self.service_connected {
                     self.stop().await;
+                    self.paused = false;
                     self.emit(HostEvent::Stopped);
                 }
                 self.change_remote_unlock(enabled);
             }
         }
+    }
+
+    /// Makes the connected service share or not, as the user wants. It answers.
+    fn share_by_service(&self) {
+        if self.service_pausable {
+            let enabled = !self.paused;
+            let _ = self.service.send(AppMessage::SetSharing { enabled });
+        } else if self.paused {
+            self.emit(HostEvent::Error(NOT_PAUSED_BY_SERVICE.into()));
+        } else {
+            self.service_shares(true);
+        }
+    }
+
+    fn service_shares(&self, enabled: bool) {
+        self.emit(if enabled {
+            // shortcut: `install-service.ps1 -Port` can set another, ask the service if that matters.
+            let port = cli::Options::default().port;
+            HostEvent::Listening { port }
+        } else {
+            HostEvent::Stopped
+        });
+    }
+
+    /// Whether the service has the port, though the app is not connected to it yet.
+    async fn service_runs(&self) -> bool {
+        let query = self.query_service;
+        self.settings.service_dir.is_some()
+            && tokio::task::spawn_blocking(query).await.ok().flatten()
+                == Some(ServiceState::Running)
     }
 
     async fn start(&mut self, port: u16) {
@@ -635,14 +692,26 @@ impl Sharing {
             Some(ServiceMessage::Snapshot {
                 sessions,
                 pending_pairings,
+                sharing_enabled,
             }) => {
                 self.service_connected = true;
+                self.service_pausable = sharing_enabled.is_some();
+                if self.service_pausable {
+                    self.share_by_service();
+                } else {
+                    self.service_shares(true);
+                }
                 for session in sessions {
                     self.hear(Some(ServiceMessage::SessionConnected(session)));
                 }
                 for request in pending_pairings {
                     self.hear(Some(ServiceMessage::PairingRequested(request)));
                 }
+            }
+            Some(ServiceMessage::SharingChanged { enabled }) => {
+                // Another app may have asked.
+                self.paused = !enabled;
+                self.service_shares(enabled);
             }
             Some(ServiceMessage::SessionConnected(session)) => {
                 self.service_sessions.push(session.session_id);
@@ -679,7 +748,10 @@ impl Sharing {
                 self.confirmed(device_id, NOT_UNBLOCKED_BY_SERVICE, error);
             }
             None => {
-                self.service_connected = false;
+                // Another program may have answered instead, while the app shares.
+                if std::mem::take(&mut self.service_connected) {
+                    self.service_shares(false);
+                }
                 for (_, warning) in std::mem::take(&mut self.unconfirmed) {
                     self.emit(HostEvent::Error(warning.into()));
                 }
@@ -892,6 +964,58 @@ mod tests {
         };
         assert!(error.starts_with(NOT_REVOKED_BY_SERVICE), "{error}");
         assert!(error.contains("trusted_clients.json"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_service_shares_while_the_app_is_open_and_wants_it_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let service_dir = dir.path().join("service");
+        let (pairing, prompts) = mpsc::channel(1);
+        let (_sessions, sessions) = mpsc::unbounded_channel();
+        let mut config = HostConfig::new(service_dir.clone(), pairing);
+        config.bind_addr = (Ipv4Addr::LOCALHOST, 0).into();
+        config.files = FileAccess::Jailed(dir.path().join("files"));
+        config.backend = Arc::new(StubBackend);
+        config.require_app_connected = true;
+        let host = Arc::new(HostServer::start(config).await.unwrap());
+        let served = host.clone();
+        tokio::spawn(async move {
+            iris_host::control_ipc::serve(&served, &service_dir, prompts, sessions, false).await;
+        });
+        /// Skips to the next change of whether this device is shared.
+        async fn shares(events: &mut UnboundedReceiver<HostEvent>) -> bool {
+            let wait = async {
+                loop {
+                    match events.recv().await.unwrap() {
+                        HostEvent::Listening { .. } => return true,
+                        HostEvent::Stopped => return false,
+                        HostEvent::Failed(error) => panic!("{error}"),
+                        _ => {}
+                    }
+                }
+            };
+            timeout(Duration::from_secs(10), wait).await.unwrap()
+        }
+
+        assert!(!host.is_sharing_enabled());
+        let (bridge, mut events) = follow(dir.path(), || Some(ServiceState::Running));
+        assert!(shares(&mut events).await);
+        assert!(host.is_sharing_enabled());
+        bridge.stop();
+        assert!(!shares(&mut events).await);
+        assert!(!host.is_sharing_enabled());
+        bridge.start(7890);
+        assert!(shares(&mut events).await);
+        assert!(host.is_sharing_enabled());
+
+        // The app is gone without a word.
+        drop((bridge, events));
+        let paused = async {
+            while host.is_sharing_enabled() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), paused).await.unwrap();
     }
 
     #[tokio::test]

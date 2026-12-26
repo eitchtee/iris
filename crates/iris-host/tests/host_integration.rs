@@ -217,6 +217,14 @@ async fn start_in(dir: tempfile::TempDir) -> Fixture {
 }
 
 async fn start_with(dir: tempfile::TempDir, files: FileAccess) -> Fixture {
+    start_requiring_app(dir, files, false).await
+}
+
+async fn start_requiring_app(
+    dir: tempfile::TempDir,
+    files: FileAccess,
+    require_app_connected: bool,
+) -> Fixture {
     let (pairing, prompts) = mpsc::channel(4);
     let backend = Arc::new(TestBackend::default());
     let mut config = HostConfig::new(dir.path().into(), pairing);
@@ -224,6 +232,7 @@ async fn start_with(dir: tempfile::TempDir, files: FileAccess) -> Fixture {
     config.device_name = "Desk".into();
     config.backend = backend.clone();
     config.files = files;
+    config.require_app_connected = require_app_connected;
     let (events, sessions) = mpsc::unbounded_channel();
     config.sessions = Some(events);
     Fixture {
@@ -1555,7 +1564,17 @@ struct Service {
 
 impl Service {
     async fn start() -> Self {
-        let f = start().await;
+        Self::of(start().await).await
+    }
+
+    /// Shares only while an app wants it to, as remote unlock does.
+    async fn requiring_app() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let files = FileAccess::Jailed(dir.path().join("files"));
+        Self::of(start_requiring_app(dir, files, true).await).await
+    }
+
+    async fn of(f: Fixture) -> Self {
         let host = Arc::new(f.host);
         let (served, dir) = (host.clone(), f.dir.path().to_owned());
         let running = tokio::spawn(async move {
@@ -1584,6 +1603,7 @@ impl Service {
             ServiceMessage::Snapshot {
                 sessions,
                 pending_pairings,
+                ..
             } => (app, sessions, pending_pairings),
             other => panic!("{other:?}"),
         }
@@ -1856,6 +1876,86 @@ async fn an_app_blocks_and_unblocks_clients() {
     assert!(saved.list_blocked().is_empty());
     let _client = service.stranger(&identity).await;
     assert_eq!(asked(&mut app).await.public_key, key);
+}
+
+/// Tells the service to share or not, and waits until it does. Skips what else it says.
+async fn set_sharing(app: &mut ControlIpcClient, enabled: bool) {
+    app.send(&AppMessage::SetSharing { enabled }).await.unwrap();
+    while heard(app).await != (ServiceMessage::SharingChanged { enabled }) {}
+}
+
+#[tokio::test]
+async fn the_service_shares_only_while_an_app_wants_it_to() {
+    let service = Service::requiring_app().await;
+    let [friend, stranger] = [(); 2].map(|_| DeviceIdentity::generate());
+    let trust = service.host.trust();
+    trust.add_trusted(&friend.public_key(), "laptop").unwrap();
+    let refused = async |identity: &DeviceIdentity| {
+        let (_, verdict) = Client::authenticate(&service.host, identity, CLIPBOARD).await;
+        assert_eq!(verdict["status"], "rejected");
+        assert_eq!(verdict["reason"], "Sharing is paused on this host");
+    };
+    let streams = async || {
+        let (mut client, verdict) = Client::authenticate(&service.host, &friend, CLIPBOARD).await;
+        assert_eq!(verdict["status"], "accepted");
+        client.video().await;
+        let token = verdict["session_token"].as_str().unwrap().to_owned();
+        (client, token)
+    };
+    let ended = async |mut client: Client, token: String| {
+        while client.next().await.is_some() {}
+        let list = http(&service.host, "GET /files/list", Some(&token), "").await;
+        assert_eq!(list.0, 401);
+    };
+
+    refused(&friend).await;
+    refused(&stranger).await;
+    let mut app = ControlIpcClient::connect(service.dir.path()).await.unwrap();
+    let ServiceMessage::Snapshot {
+        sharing_enabled, ..
+    } = heard(&mut app).await
+    else {
+        panic!("no snapshot");
+    };
+    assert_eq!(sharing_enabled, Some(false));
+    // An app alone is not enough.
+    refused(&friend).await;
+
+    set_sharing(&mut app, true).await;
+    let (client, token) = streams().await;
+    let mut asking = service.stranger(&stranger).await;
+    while !matches!(heard(&mut app).await, ServiceMessage::PairingRequested(_)) {}
+    app.send(&AppMessage::SetSharing { enabled: false })
+        .await
+        .unwrap();
+    ended(client, token).await;
+    let declined = ControlMessage::PairDecision { accepted: false };
+    assert_eq!(asking.control().await, declined);
+    assert_eq!(
+        asking.text().await["reason"],
+        "Sharing is paused on this host"
+    );
+    refused(&friend).await;
+    refused(&stranger).await;
+    while !matches!(
+        heard(&mut app).await,
+        ServiceMessage::PairingCancelled { .. }
+    ) {}
+
+    // The app loses its connection for a moment, then crashes.
+    set_sharing(&mut app, true).await;
+    let (mut client, token) = streams().await;
+    drop(app);
+    let (app, ..) = service.app().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    client.sync().await;
+    drop(app);
+    ended(client, token).await;
+    refused(&friend).await;
+
+    let (mut app, ..) = service.app().await;
+    set_sharing(&mut app, true).await;
+    streams().await;
 }
 
 #[tokio::test]
