@@ -1,9 +1,14 @@
 //! The seam between Iris and its video encoders. [`create_encoder`] picks one.
 
+use std::sync::OnceLock;
+
 use bytes::Bytes;
+use iris_proto::protocol::VideoCodec;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderConfig {
+    /// What the packets will have. An encoder that can't make it fails instead of making another.
+    pub codec: VideoCodec,
     /// Even, because every encoder here produces 4:2:0 video.
     pub width: u32,
     /// Even, like `width`.
@@ -17,6 +22,9 @@ pub struct EncoderConfig {
 
 impl EncoderConfig {
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.codec == VideoCodec::Av1 {
+            return Err("there is no AV1 encoder".into());
+        }
         let ok_size = |n: u32| n > 0 && n % 2 == 0 && n <= 16384;
         if !ok_size(self.width) || !ok_size(self.height) {
             return Err(format!(
@@ -35,6 +43,20 @@ impl EncoderConfig {
         }
         Ok(())
     }
+
+    /// For encoders that make nothing but H.264.
+    fn validate_h264(&self) -> Result<(), String> {
+        if self.codec != VideoCodec::H264 {
+            return Err(format!("no encoder for {:?} works here", self.codec));
+        }
+        self.validate()
+    }
+}
+
+/// Whether this machine has a hardware HEVC encoder. Looks only once.
+pub fn hevc_encode_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(crate::hw_encoder::hevc_available)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +146,8 @@ impl Frame<'_> {
     }
 }
 
-/// One encoded picture: H.264 in Annex B format, with SPS and PPS before each keyframe.
+/// One encoded picture in Annex B format, with SPS and PPS before each keyframe, and before those
+/// the VPS for HEVC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedPacket {
     pub data: Bytes,
@@ -147,7 +170,8 @@ pub trait VideoEncoder: Send {
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), String>;
 }
 
-/// The best encoder that works here: the system's own, then x264 if it is built in.
+/// The best encoder that works here: the system's own, then x264 if it is built in. Only
+/// hardware encodes HEVC, so without that, H.264 is the better choice.
 pub fn create_encoder(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, String> {
     cfg.validate()?;
     #[cfg(target_os = "windows")]
@@ -178,7 +202,7 @@ pub struct StubEncoder {
 
 impl StubEncoder {
     pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
-        cfg.validate()?;
+        cfg.validate_h264()?;
         Ok(Self {
             cfg: cfg.clone(),
             keyframe: true,
@@ -208,7 +232,7 @@ impl VideoEncoder for StubEncoder {
     }
 
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), String> {
-        cfg.validate()?;
+        cfg.validate_h264()?;
         self.keyframe |= (cfg.width, cfg.height) != (self.cfg.width, self.cfg.height);
         self.cfg = cfg.clone();
         Ok(())
@@ -251,7 +275,7 @@ mod x264 {
 
     impl X264Encoder {
         pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
-            cfg.validate()?;
+            cfg.validate_h264()?;
             // As voxl's server does: more sliced threads only add CPU.
             let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
             let threads = (cores / 4).clamp(1, 4);
@@ -345,7 +369,7 @@ mod x264 {
         }
 
         fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), String> {
-            cfg.validate()?;
+            cfg.validate_h264()?;
             let resized = (cfg.width, cfg.height) != (self.cfg.width, self.cfg.height);
             if resized || cfg.fps != self.cfg.fps {
                 // x264 can't change these in place; a new encoder opens with a keyframe.
@@ -366,6 +390,7 @@ mod tests {
     use super::*;
 
     const CFG: EncoderConfig = EncoderConfig {
+        codec: VideoCodec::H264,
         width: 64,
         height: 48,
         fps: 60,
@@ -437,6 +462,10 @@ mod tests {
 
         // Rejected settings change nothing.
         for bad in [
+            EncoderConfig {
+                codec: VideoCodec::Av1,
+                ..CFG
+            },
             EncoderConfig { width: 63, ..CFG },
             EncoderConfig { height: 0, ..CFG },
             EncoderConfig { fps: 0, ..CFG },

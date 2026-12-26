@@ -707,7 +707,7 @@ impl ServerCertVerifier for PinnedCert {
 
 #[cfg(test)]
 mod tests {
-    use iris_proto::auth::verify_challenge;
+    use iris_proto::{auth::verify_challenge, protocol::VideoCodec};
     use rustls::pki_types::PrivateKeyDer;
     use tokio::net::TcpListener;
     use tokio_rustls::{server::TlsStream, TlsAcceptor};
@@ -897,6 +897,7 @@ mod tests {
 
         let video = BinaryFrame::Video {
             keyframe: true,
+            codec: VideoCodec::H264,
             timestamp_us: 1,
             display_gen: 3,
             data: bytes::Bytes::from_static(&[1, 2]),

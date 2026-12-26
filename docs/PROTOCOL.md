@@ -24,7 +24,7 @@ from the two peers cannot be compared directly.
 | Group | Client → host | Host → client | Either way |
 | --- | --- | --- | --- |
 | Session | `client_hello`, `auth_response`, `pair_request` | `server_hello`, `auth_challenge`, `pair_decision`, `auth_result` | |
-| Displays | `select_display`, `set_follow_mode`, `set_show_host_cursor`, `request_keyframe` | `display_list`, `display_changed`, `cursor_shape` | |
+| Displays | `select_display`, `set_follow_mode`, `set_show_host_cursor`, `request_keyframe`, `set_video_codec` | `display_list`, `display_changed`, `cursor_shape` | |
 | Input | `set_input_mode`, `input_event` | | |
 | Clipboard | | | `clipboard_update` |
 | Audio | `set_host_audio_mute` | | |
@@ -103,6 +103,7 @@ Unknown bits are ignored.
 | 10 | `HOST_AUDIO_MUTE` |
 | 11 | `HOST_CURSOR` (see [Host cursor](#host-cursor)) |
 | 12 | `CURSOR_SHAPE` (see [Cursor shape](#cursor-shape)) |
+| 13 | `HEVC` (see [Video codec](#video-codec)) |
 
 ## Binary frames
 
@@ -111,13 +112,14 @@ WebSocket message.
 
 | Type | Frame | Layout after the type byte |
 | --- | --- | --- |
-| `0x01` | Video, H.264 NAL unit | `flags: u8`, `timestamp_us: u64`, `display_gen: u32`, data: rest |
+| `0x01` | Video, H.264 or HEVC NAL units in Annex B format | `flags: u8`, `timestamp_us: u64`, `display_gen: u32`, data: rest |
 | `0x02` | [Audio](#audio), host → client | `timestamp_us: u64`, data: rest |
 | `0x03` | Microphone, Opus, client → host | data: rest |
 | `0x04` | Relative mouse move | `dx: i32`, `dy: i32` |
 | `0x05` | Raw key | `hid_usage: u16`, `down: u8` (0 or 1) |
 
-Video flag bit 0 marks a keyframe. The other bits must be zero.
+Video flag bit 0 marks a keyframe. Bit 1 marks HEVC; without it, the frame is H.264. The other bits
+must be zero.
 
 Decoders reject unknown types, short headers, reserved flag bits, other `down` values, and
 extra bytes after the fixed-size frames `0x04` and `0x05`.
@@ -197,6 +199,17 @@ generation in the same way. Clients should wait at least a second before they as
 
 `mouse_move_abs` repeats the `display_gen` of the frame the user was looking at. The host
 drops moves from older generations, so they cannot land on the wrong display.
+
+### Video codec
+
+Sessions start with H.264. `set_video_codec` has a `codec`, `h264` or `hevc`, that the client would
+like from now on. The host ignores `av1`. Older hosts don't know the message and hang up, so clients
+send it only to hosts that set `HEVC`, which those do that have a hardware encoder for it.
+
+A new choice starts a new generation. If the host can't encode HEVC after all, it goes back to H.264
+by itself, which may also happen in the middle of a generation, and stays there until the client
+chooses again. The codec changes only at a keyframe. Clients go by bit 1 of each video frame's
+flags, not by what they asked for.
 
 ### Host cursor
 
@@ -289,4 +302,4 @@ turns on a sleeping display, which the host also does by itself after `accepted`
 
 The host answers each `ping` with a `pong` that copies `client_ts_us`, so the client can measure
 round-trip time on its own clock. About once a second, `stream_stats` reports frame rate, bitrate,
-encode time and codec (`h264`, `hevc` or `av1`). Version 1 video frames carry H.264 only.
+encode time and the codec in use (`h264`, `hevc` or `av1`). Video frames carry H.264 or HEVC only.

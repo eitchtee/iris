@@ -27,6 +27,8 @@ impl Capabilities {
     pub const HOST_AUDIO_MUTE: Self = Self(1 << 10);
     pub const HOST_CURSOR: Self = Self(1 << 11);
     pub const CURSOR_SHAPE: Self = Self(1 << 12);
+    /// The host can encode HEVC, for clients that ask with [`ControlMessage::SetVideoCodec`].
+    pub const HEVC: Self = Self(1 << 13);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -106,6 +108,11 @@ pub enum ControlMessage {
     },
     /// The client's decoder lost the stream and can only resume at a keyframe.
     RequestKeyframe,
+    /// The codec the client would like. Only for hosts with [`Capabilities::HEVC`]. Each video
+    /// frame says which one it really has.
+    SetVideoCodec {
+        codec: VideoCodec,
+    },
 
     SetInputMode {
         mode: InputMode,
@@ -415,6 +422,12 @@ mod tests {
                     session_token: Some("t0k".into()),
                 },
                 json!({"type": "auth_result", "status": "accepted", "session_token": "t0k"}),
+            ),
+            (
+                ControlMessage::SetVideoCodec {
+                    codec: VideoCodec::Hevc,
+                },
+                json!({"type": "set_video_codec", "codec": "hevc"}),
             ),
             (
                 ControlMessage::RequestKeyframe,

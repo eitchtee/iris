@@ -2,7 +2,7 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::{hid::HidUsage, ProtoError};
+use crate::{hid::HidUsage, protocol::VideoCodec, ProtoError};
 
 const VIDEO: u8 = 0x01;
 const AUDIO: u8 = 0x02;
@@ -11,12 +11,15 @@ const MOUSE_REL: u8 = 0x04;
 const RAW_KEY: u8 = 0x05;
 
 const FLAG_KEYFRAME: u8 = 0x01;
+const FLAG_HEVC: u8 = 0x02;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinaryFrame {
-    /// H.264 NAL unit data.
+    /// NAL units in Annex B format.
     Video {
         keyframe: bool,
+        /// Never AV1, which has no flag.
+        codec: VideoCodec,
         timestamp_us: u64,
         /// Incremented by the host whenever the streamed display or its geometry changes.
         display_gen: u32,
@@ -58,12 +61,20 @@ impl BinaryFrame {
         match self {
             Self::Video {
                 keyframe,
+                codec,
                 timestamp_us,
                 display_gen,
                 data,
             } => {
                 dst.put_u8(VIDEO);
-                dst.put_u8(if *keyframe { FLAG_KEYFRAME } else { 0 });
+                debug_assert_ne!(*codec, VideoCodec::Av1);
+                let keyframe = if *keyframe { FLAG_KEYFRAME } else { 0 };
+                let hevc = if *codec == VideoCodec::Hevc {
+                    FLAG_HEVC
+                } else {
+                    0
+                };
+                dst.put_u8(keyframe | hevc);
                 dst.put_u64(*timestamp_us);
                 dst.put_u32(*display_gen);
                 dst.put_slice(data);
@@ -98,11 +109,16 @@ impl BinaryFrame {
         let frame = match src.try_get_u8().map_err(truncated(1))? {
             VIDEO => {
                 let flags = src.try_get_u8().map_err(truncated(14))?;
-                if flags & !FLAG_KEYFRAME != 0 {
+                if flags & !(FLAG_KEYFRAME | FLAG_HEVC) != 0 {
                     return Err(ProtoError::InvalidFlags(flags));
                 }
                 return Ok(Self::Video {
                     keyframe: flags & FLAG_KEYFRAME != 0,
+                    codec: if flags & FLAG_HEVC != 0 {
+                        VideoCodec::Hevc
+                    } else {
+                        VideoCodec::H264
+                    },
                     timestamp_us: src.try_get_u64().map_err(truncated(14))?,
                     display_gen: src.try_get_u32().map_err(truncated(14))?,
                     data: src,
@@ -145,11 +161,34 @@ mod tests {
             (
                 BinaryFrame::Video {
                     keyframe: true,
+                    codec: VideoCodec::H264,
                     timestamp_us: 0x0102,
                     display_gen: 7,
                     data: Bytes::from_static(&[0xAA, 0xBB]),
                 },
                 vec![1, 1, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 7, 0xAA, 0xBB],
+                14,
+            ),
+            (
+                BinaryFrame::Video {
+                    keyframe: true,
+                    codec: VideoCodec::Hevc,
+                    timestamp_us: 1,
+                    display_gen: 7,
+                    data: Bytes::from_static(&[0xAA]),
+                },
+                vec![1, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0xAA],
+                14,
+            ),
+            (
+                BinaryFrame::Video {
+                    keyframe: false,
+                    codec: VideoCodec::Hevc,
+                    timestamp_us: 1,
+                    display_gen: 7,
+                    data: Bytes::new(),
+                },
+                vec![1, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7],
                 14,
             ),
             (
@@ -212,6 +251,7 @@ mod tests {
         for (wire, error) in [
             (&[0x7F][..], ProtoError::UnknownFrameType(0x7F)),
             (&[1, 0x82], ProtoError::InvalidFlags(0x82)),
+            (&[1, 0x04], ProtoError::InvalidFlags(0x04)),
             (&[5, 0, 4, 2], ProtoError::InvalidKeyState(2)),
             (&[5, 0, 4, 1, 0], ProtoError::TrailingBytes(1)),
             (

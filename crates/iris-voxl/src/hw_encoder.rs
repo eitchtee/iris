@@ -1,8 +1,9 @@
-//! The operating system's own H.264 encoders, which need no extra toolchain: Media Foundation
+//! The operating system's own H.264 and HEVC encoders, which need no extra toolchain: Media Foundation
 //! on Windows and VideoToolbox on macOS. Both use the GPU when it can encode.
 
 use std::borrow::Cow;
 
+use iris_proto::protocol::VideoCodec;
 use yuv::{
     bgra_to_yuv_nv12, BufferStoreMut, YuvBiPlanarImageMut, YuvConversionMode, YuvRange,
     YuvStandardMatrix,
@@ -24,6 +25,16 @@ pub fn hardware_available() -> bool {
     // Every Mac that runs ScreenCaptureKit has one.
     #[cfg(not(target_os = "windows"))]
     cfg!(target_os = "macos")
+}
+
+/// Whether this machine has a hardware HEVC encoder. Takes a while to find out.
+pub(crate) fn hevc_available() -> bool {
+    #[cfg(target_os = "windows")]
+    return win::hevc_available();
+    #[cfg(target_os = "macos")]
+    return mac::hevc_available();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    false
 }
 
 /// The first `rows` rows of a plane, whose used part is `row` bytes. `None` if it is too small.
@@ -116,18 +127,37 @@ const NAL_SLICE: u8 = 1;
 const NAL_IDR: u8 = 5;
 #[cfg(target_os = "windows")]
 const NAL_SPS: u8 = 7;
+/// The first type that isn't a slice.
+const HEVC_VPS: u8 = 32;
 
 /// The types of the NAL units in Annex B data, up to and including the first slice.
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
-fn leading_nal_types(annex_b: &[u8]) -> Vec<u8> {
+fn leading_nal_types(codec: VideoCodec, annex_b: &[u8]) -> Vec<u8> {
     let mut types = Vec::new();
     for w in annex_b.windows(4).filter(|w| w[..3] == [0, 0, 1]) {
-        types.push(w[3] & 0x1f);
-        if matches!(w[3] & 0x1f, NAL_SLICE | NAL_IDR) {
+        let (kind, is_slice) = if codec == VideoCodec::Hevc {
+            let kind = w[3] >> 1 & 0x3f;
+            (kind, kind < HEVC_VPS)
+        } else {
+            let kind = w[3] & 0x1f;
+            (kind, matches!(kind, NAL_SLICE | NAL_IDR))
+        };
+        types.push(kind);
+        if is_slice {
             break;
         }
     }
     types
+}
+
+/// Whether a packet with these [`leading_nal_types`] can be decoded without those before it.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn starts_stream(codec: VideoCodec, types: &[u8]) -> bool {
+    types.last().is_some_and(|kind| match codec {
+        // IDR_W_RADL, IDR_N_LP and CRA.
+        VideoCodec::Hevc => (19..=21).contains(kind),
+        _ => *kind == NAL_IDR,
+    })
 }
 
 /// Appends NAL units with 4-byte length prefixes to `out` as Annex B.
@@ -152,6 +182,7 @@ mod win {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use iris_proto::protocol::VideoCodec;
     use parking_lot::{Condvar, Mutex};
     use windows::core::{Interface, Ref, GUID, PWSTR};
     use windows::Win32::Foundation::{E_NOTIMPL, LUID};
@@ -166,7 +197,7 @@ mod win {
     use windows::Win32::System::Variant::VARIANT;
     use windows_core::{implement, ComObject};
 
-    use super::{frame_to_nv12, leading_nal_types, NAL_IDR, NAL_SPS};
+    use super::{frame_to_nv12, leading_nal_types, starts_stream, HEVC_VPS, NAL_SPS};
     use crate::encoder_trait::{EncodedPacket, EncoderConfig, Frame, FrameFormat, VideoEncoder};
     use crate::win::gpu::{references, Context, Gpu, GpuPicture};
 
@@ -206,8 +237,15 @@ mod win {
         }
     }
 
-    /// The installed NV12 to H.264 encoders, best first.
-    fn encoders(kind: MFT_ENUM_FLAG) -> Vec<IMFActivate> {
+    fn subtype(codec: VideoCodec) -> GUID {
+        match codec {
+            VideoCodec::Hevc => MFVideoFormat_HEVC,
+            _ => MFVideoFormat_H264,
+        }
+    }
+
+    /// The installed encoders from NV12 to `codec`, best first.
+    fn encoders(codec: VideoCodec, kind: MFT_ENUM_FLAG) -> Vec<IMFActivate> {
         let video = |format| MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: format,
@@ -218,7 +256,7 @@ mod win {
                 MFT_CATEGORY_VIDEO_ENCODER,
                 kind | MFT_ENUM_FLAG_SORTANDFILTER,
                 Some(&video(MFVideoFormat_NV12)),
-                Some(&video(MFVideoFormat_H264)),
+                Some(&video(subtype(codec))),
                 &mut list,
                 &mut count,
             );
@@ -233,21 +271,29 @@ mod win {
         }
     }
 
+    fn has_hardware(codec: VideoCodec) -> bool {
+        MfSession::start().is_ok_and(|_session| !encoders(codec, MFT_ENUM_FLAG_HARDWARE).is_empty())
+    }
+
     pub fn hardware_available() -> bool {
-        MfSession::start().is_ok_and(|_session| !encoders(MFT_ENUM_FLAG_HARDWARE).is_empty())
+        has_hardware(VideoCodec::H264)
+    }
+
+    pub fn hevc_available() -> bool {
+        has_hardware(VideoCodec::Hevc)
     }
 
     /// Whether a GPU has a hardware encoder of its own.
     pub(crate) fn encodes_on(luid: LUID) -> bool {
         MfSession::start().is_ok_and(|_session| {
-            let mut all = encoders(MFT_ENUM_FLAG_HARDWARE).into_iter();
+            let mut all = encoders(VideoCodec::H264, MFT_ENUM_FLAG_HARDWARE).into_iter();
             all.any(|e| {
                 unsafe { gpu(&e, Some(luid)) }.is_ok_and(|(_, desc)| desc.AdapterLuid == luid)
             })
         })
     }
 
-    /// H.264 from the GPU vendor's encoder, or from Microsoft's software one if none works.
+    /// Video from the GPU vendor's encoder. H.264 comes from Microsoft's software one if none works.
     pub struct MediaFoundationEncoder {
         cfg: EncoderConfig,
         encoder: Transform,
@@ -272,7 +318,7 @@ mod win {
         ) -> Result<Self, String> {
             // Outlives the list.
             let _session = MfSession::start()?;
-            let mut all = encoders(MFT_ENUM_FLAG_HARDWARE);
+            let mut all = encoders(cfg.codec, MFT_ENUM_FLAG_HARDWARE);
             // Integrated GPUs encode at half the speed of discrete ones, which have more memory
             // of their own.
             all.sort_by_cached_key(|e| {
@@ -280,13 +326,16 @@ mod win {
                 let desc = unsafe { gpu(e, luid) }.map_or(Default::default(), |(_, desc)| desc);
                 Reverse((Some(desc.AdapterLuid) == luid, desc.DedicatedVideoMemory))
             });
-            all.extend(encoders(MFT_ENUM_FLAG_SYNCMFT));
-            let mut why = "no H.264 encoder is left to try".to_string();
+            // Hardware H.264 beats software HEVC.
+            if cfg.codec == VideoCodec::H264 {
+                all.extend(encoders(cfg.codec, MFT_ENUM_FLAG_SYNCMFT));
+            }
+            let mut why = format!("no {:?} encoder is left to try", cfg.codec);
             for (index, activate) in all.iter().enumerate().skip(skip) {
                 match Transform::open(activate, cfg, home.as_ref().map(|h| h.luid)) {
                     Ok(encoder) => {
-                        let (w, h) = (cfg.width, cfg.height);
-                        log::info!("encoding {w}x{h} with {}", encoder.name);
+                        let (w, h, codec) = (cfg.width, cfg.height, cfg.codec);
+                        log::info!("encoding {w}x{h} {codec:?} with {}", encoder.name);
                         return Ok(Self {
                             cfg: cfg.clone(),
                             encoder,
@@ -341,9 +390,9 @@ mod win {
 
         fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), String> {
             cfg.validate()?;
-            let same_picture =
-                (cfg.width, cfg.height, cfg.fps) == (self.cfg.width, self.cfg.height, self.cfg.fps);
-            if same_picture && self.encoder.set_bitrate(cfg).is_ok() {
+            // All but the bitrate.
+            let fixed = |c: &EncoderConfig| (c.codec, c.width, c.height, c.fps);
+            if fixed(cfg) == fixed(&self.cfg) && self.encoder.set_bitrate(cfg).is_ok() {
                 self.cfg = cfg.clone();
             } else {
                 *self = Self::open(cfg, 0, self.home.clone())?;
@@ -552,12 +601,14 @@ mod win {
                 let vendor = text(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
                 encoder.tune(cfg, vendor.as_deref() == Some("VEN_10DE"));
 
-                let output = video_type(cfg, &MFVideoFormat_H264).context("output type")?;
+                let output = video_type(cfg, &subtype(cfg.codec)).context("output type")?;
+                let profile = match cfg.codec {
+                    VideoCodec::Hevc => eAVEncH265VProfile_Main_420_8.0,
+                    _ => eAVEncH264VProfile_High.0,
+                };
                 output
                     .SetUINT32(&MF_MT_AVG_BITRATE, bits_per_second(cfg))
-                    .and_then(|()| {
-                        output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
-                    })
+                    .and_then(|()| output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32))
                     .context("output type")?;
                 let input = video_type(cfg, &MFVideoFormat_NV12).context("input type")?;
                 let transform = &encoder.transform;
@@ -657,12 +708,16 @@ mod win {
             let Some(mut data) = self.output()? else {
                 return Ok(None);
             };
-            let types = leading_nal_types(&data);
-            let is_keyframe = types.last() == Some(&NAL_IDR);
+            let types = leading_nal_types(cfg.codec, &data);
+            let is_keyframe = starts_stream(cfg.codec, &types);
             if is_keyframe {
                 self.keyframe = false;
-                if !types.contains(&NAL_SPS) {
-                    let header = self.sequence_header().context("reading SPS and PPS")?;
+                let first_set = match cfg.codec {
+                    VideoCodec::Hevc => HEVC_VPS,
+                    _ => NAL_SPS,
+                };
+                if !types.contains(&first_set) {
+                    let header = self.sequence_header().context("reading parameter sets")?;
                     data.splice(..0, header);
                 }
             }
@@ -821,7 +876,7 @@ mod win {
             Err("the output format keeps changing".into())
         }
 
-        /// SPS and PPS, from encoders that keep them out of the stream.
+        /// The parameter sets, from encoders that keep them out of the stream.
         fn sequence_header(&self) -> windows::core::Result<Vec<u8>> {
             unsafe {
                 let output = self.transform.GetOutputCurrentType(0)?;
@@ -868,13 +923,15 @@ mod mac {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use iris_proto::protocol::VideoCodec;
     use objc2_core_foundation::{
         kCFBooleanFalse, kCFBooleanTrue, CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained,
         CFString, CFType,
     };
     use objc2_core_media::{
-        kCMTimeInvalid, kCMVideoCodecType_H264, CMFormatDescription, CMSampleBuffer, CMTime,
-        CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+        kCMTimeInvalid, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, CMFormatDescription,
+        CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
     };
     use objc2_core_video::{
         kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_sRGB,
@@ -893,18 +950,19 @@ mod mac {
         kVTCompressionPropertyKey_TransferFunction,
         kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
         kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
-        kVTProfileLevel_H264_High_AutoLevel,
-        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, VTCompressionSession,
+        kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
+        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, VTCompressionSession,
         VTEncodeInfoFlags, VTSessionCopyProperty, VTSessionSetProperty,
     };
 
-    use super::{avcc_to_annex_b, frame_to_nv12, leading_nal_types, NAL_IDR};
+    use super::{avcc_to_annex_b, frame_to_nv12, leading_nal_types, starts_stream};
     use crate::encoder_trait::{EncodedPacket, EncoderConfig, Frame, FrameFormat, VideoEncoder};
 
     /// How long a packet may take before the encoder is told to finish it.
     const PATIENCE: Duration = Duration::from_millis(200);
 
-    /// H.264 from VideoToolbox, one packet for every frame.
+    /// Video from VideoToolbox, one packet for every frame.
     pub struct VideoToolboxEncoder {
         cfg: EncoderConfig,
         session: Session,
@@ -959,18 +1017,35 @@ mod mac {
         }
     }
 
+    pub(super) fn hevc_available() -> bool {
+        Session::create(VideoCodec::Hevc, 1920, 1080)
+            .inspect_err(|e| log::debug!("no hardware HEVC: {e}"))
+            .is_ok()
+    }
+
     impl Session {
-        fn open(cfg: &EncoderConfig) -> Result<Self, String> {
+        /// One with the encoder's own settings.
+        fn create(codec: VideoCodec, width: u32, height: u32) -> Result<Self, String> {
             let mut session = null_mut();
             let status = unsafe {
-                let hardware = kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder;
+                // Hardware H.264 beats software HEVC.
+                let (codec, hardware) = match codec {
+                    VideoCodec::Hevc => (
+                        kCMVideoCodecType_HEVC,
+                        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+                    ),
+                    _ => (
+                        kCMVideoCodecType_H264,
+                        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+                    ),
+                };
                 let encoder =
                     CFDictionary::<CFString, CFBoolean>::from_slices(&[hardware], &[yes()]);
                 VTCompressionSession::create(
                     None,
-                    cfg.width as i32,
-                    cfg.height as i32,
-                    kCMVideoCodecType_H264,
+                    width as i32,
+                    height as i32,
+                    codec,
                     Some(encoder.as_opaque()),
                     None,
                     None,
@@ -982,7 +1057,11 @@ mod mac {
             check("VTCompressionSessionCreate", status)?;
             let session = NonNull::new(session).ok_or("VTCompressionSessionCreate: no session")?;
             // SAFETY: a Create function returned it, so the reference is ours.
-            let session = Self(unsafe { CFRetained::from_raw(session) });
+            Ok(Self(unsafe { CFRetained::from_raw(session) }))
+        }
+
+        fn open(cfg: &EncoderConfig) -> Result<Self, String> {
+            let session = Self::create(cfg.codec, cfg.width, cfg.height)?;
             session.set_bitrate(cfg)?;
             unsafe {
                 session.set(kVTCompressionPropertyKey_RealTime, yes())?;
@@ -990,7 +1069,10 @@ mod mac {
                 session.set(kVTCompressionPropertyKey_AllowFrameReordering, no)?;
                 session.set(
                     kVTCompressionPropertyKey_ProfileLevel,
-                    kVTProfileLevel_H264_High_AutoLevel,
+                    match cfg.codec {
+                        VideoCodec::Hevc => kVTProfileLevel_HEVC_Main_AutoLevel,
+                        _ => kVTProfileLevel_H264_High_AutoLevel,
+                    },
                 )?;
                 // Apple's hardware prefers quality unless told otherwise, which takes too long
                 // for 60 Retina pictures a second.
@@ -1026,9 +1108,13 @@ mod mac {
                 None => "unknown",
             };
             log::info!(
-                "encoding {}x{} with VideoToolbox ({kind} encoder)",
+                "encoding {}x{} {} with VideoToolbox ({kind} encoder)",
                 cfg.width,
-                cfg.height
+                cfg.height,
+                match cfg.codec {
+                    VideoCodec::Hevc => "HEVC",
+                    _ => "H.264",
+                }
             );
             Ok(session)
         }
@@ -1119,21 +1205,28 @@ mod mac {
         }
     }
 
-    /// Appends SPS and PPS to `out`.
-    fn parameter_sets(format: &CMFormatDescription, out: &mut Vec<u8>) -> Result<(), String> {
-        for index in 0..2 {
+    /// Appends SPS and PPS to `out`, for HEVC after the VPS.
+    fn parameter_sets(
+        codec: VideoCodec,
+        format: &CMFormatDescription,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let hevc = codec == VideoCodec::Hevc;
+        for index in 0..if hevc { 3 } else { 2 } {
             let (mut data, mut len) = (null(), 0);
+            let (none, no_len) = (null_mut(), null_mut());
             let status = unsafe {
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    format,
-                    index,
-                    &mut data,
-                    &mut len,
-                    null_mut(),
-                    null_mut(),
-                )
+                if hevc {
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                        format, index, &mut data, &mut len, none, no_len,
+                    )
+                } else {
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                        format, index, &mut data, &mut len, none, no_len,
+                    )
+                }
             };
-            check("reading SPS and PPS", status)?;
+            check("reading parameter sets", status)?;
             out.extend_from_slice(&[0, 0, 0, 1]);
             // SAFETY: valid for as long as `format`.
             out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
@@ -1221,12 +1314,13 @@ mod mac {
             }
             let mut data = Vec::with_capacity(avcc.len() + 128);
             avcc_to_annex_b(&avcc, &mut data)?;
-            let is_keyframe = leading_nal_types(&data).last() == Some(&NAL_IDR);
+            let codec = self.cfg.codec;
+            let is_keyframe = starts_stream(codec, &leading_nal_types(codec, &data));
             if is_keyframe {
                 self.keyframe = false;
                 let format = unsafe { sample.format_description() }.ok_or("no packet format")?;
                 let mut header = Vec::new();
-                parameter_sets(&format, &mut header)?;
+                parameter_sets(codec, &format, &mut header)?;
                 data.splice(..0, header);
             }
             Ok(Some(EncodedPacket {
@@ -1242,7 +1336,9 @@ mod mac {
 
         fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), String> {
             cfg.validate()?;
-            if (cfg.width, cfg.height, cfg.fps) == (self.cfg.width, self.cfg.height, self.cfg.fps) {
+            // All but the bitrate.
+            let fixed = |c: &EncoderConfig| (c.codec, c.width, c.height, c.fps);
+            if fixed(cfg) == fixed(&self.cfg) {
                 self.session.set_bitrate(cfg)?;
             } else {
                 self.session = Session::open(cfg)?;
@@ -1305,20 +1401,46 @@ mod tests {
         let mut out = Vec::new();
         avcc_to_annex_b(&[0, 0, 0, 2, 0x06, 9, 0, 0, 0, 1, 0x65], &mut out).unwrap();
         assert_eq!(out, [0, 0, 0, 1, 0x06, 9, 0, 0, 0, 1, 0x65]);
-        assert_eq!(leading_nal_types(&out), [6, NAL_IDR]);
+        assert_eq!(leading_nal_types(VideoCodec::H264, &out), [6, NAL_IDR]);
         assert!(avcc_to_annex_b(&[0, 0, 0, 9, 1], &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn hevc_keyframes_are_told_by_their_first_slice() {
+        // VPS, SPS and PPS, then a slice and one more.
+        let packet = |slice: u8| {
+            [0x40, 0x42, 0x44, slice << 1, 0x02]
+                .iter()
+                .flat_map(|&header| [0, 0, 0, 1, header, 1, 0xaf])
+                .collect::<Vec<u8>>()
+        };
+        // TRAIL_R, IDR_W_RADL, IDR_N_LP, CRA and a reserved type.
+        for (slice, keyframe) in [(1, false), (19, true), (20, true), (21, true), (22, false)] {
+            let types = leading_nal_types(VideoCodec::Hevc, &packet(slice));
+            assert_eq!(types, [32, 33, 34, slice]);
+            assert_eq!(starts_stream(VideoCodec::Hevc, &types), keyframe, "{slice}");
+        }
+        assert!(!starts_stream(VideoCodec::Hevc, &[]));
     }
 
     /// Pictures as ScreenCaptureKit hands them over, as big as a Retina display.
     #[cfg(target_os = "macos")]
     #[test]
     fn captured_pixel_buffers_decode_to_the_same_picture() {
+        check_pixel_buffers(VideoCodec::H264);
+        if mac::hevc_available() {
+            check_pixel_buffers(VideoCodec::Hevc);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_pixel_buffers(codec: VideoCodec) {
         use crate::encoder_trait::{EncoderConfig, VideoEncoder};
         use crate::mac::stream::PixelBuffer;
-        use iris_decode::video::create_default_decoder;
 
         let (width, height) = (3024, 1964);
         let mut cfg = EncoderConfig {
+            codec,
             width,
             height,
             fps: 60,
@@ -1326,7 +1448,7 @@ mod tests {
             min_kbps: 500,
         };
         let mut encoder = VideoToolboxEncoder::new(&cfg).unwrap();
-        let mut decoder = create_default_decoder();
+        let mut decoder = decoder(codec);
         let encode = |encoder: &mut VideoToolboxEncoder, width: u32, level: u8| {
             let (w, h) = (width as usize, height as usize);
             let mut nv12 = vec![level; w * h * 3 / 2];
@@ -1346,6 +1468,13 @@ mod tests {
             }
             let packet = encode(&mut encoder, width, level).unwrap().unwrap();
             assert_eq!((packet.is_keyframe, packet.timestamp_us), (i == 0, 7));
+            let Some(decoder) = &mut decoder else {
+                if packet.is_keyframe {
+                    let types = leading_nal_types(codec, &packet.data);
+                    assert_eq!(types[..3], [HEVC_VPS, 33, 34]);
+                }
+                continue;
+            };
             let picture = decoder
                 .decode(&packet.data, 7, 0, packet.is_keyframe)
                 .unwrap()
@@ -1364,20 +1493,39 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn media_foundation_h264_decodes_to_the_same_picture() {
-        let mut encoders = 0;
-        while check_encoder(encoders) {
-            encoders += 1;
-        }
+        let encoders = (0..)
+            .take_while(|&skip| check_encoder(VideoCodec::H264, skip))
+            .count();
         assert!(encoders > 0, "no encoder works");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn media_foundation_hevc_has_a_packet_for_every_frame() {
+        let encoders = (0..)
+            .take_while(|&skip| check_encoder(VideoCodec::Hevc, skip))
+            .count();
+        if encoders == 0 {
+            println!("skipped: no hardware HEVC encoder works");
+        }
+    }
+
+    /// The client's decoder, for what it can decode.
+    ///
+    /// shortcut: HEVC packets are checked but not decoded, until iris-decode can do that.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn decoder(codec: VideoCodec) -> Option<Box<dyn iris_decode::video::VideoDecoder>> {
+        (codec == VideoCodec::H264).then(iris_decode::video::create_default_decoder)
     }
 
     /// Returns false if there are not that many encoders.
     #[cfg(target_os = "windows")]
-    fn check_encoder(skip: usize) -> bool {
+    fn check_encoder(codec: VideoCodec, skip: usize) -> bool {
         use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
-        use iris_decode::video::{create_default_decoder, FrameBuffer};
+        use iris_decode::video::FrameBuffer;
 
         let mut cfg = EncoderConfig {
+            codec,
             width: 1280,
             height: 720,
             fps: 60,
@@ -1387,7 +1535,7 @@ mod tests {
         let Ok(mut encoder) = MediaFoundationEncoder::open(&cfg, skip, None) else {
             return false;
         };
-        let mut decoder = create_default_decoder();
+        let mut decoder = decoder(codec);
         for (i, (w, h)) in [
             (1280, 720),
             (1280, 720),
@@ -1433,11 +1581,18 @@ mod tests {
             assert_eq!(packet.timestamp_us, i as u64);
             assert_eq!(packet.is_keyframe, [0, 2, 3].contains(&i), "frame {i}");
             if packet.is_keyframe {
-                let types = leading_nal_types(&packet.data);
-                let at = |t: u8| types.iter().position(|&x| x == t).expect("missing NAL");
-                assert!(at(NAL_SPS) < at(8) && at(8) < at(NAL_IDR), "{types:?}");
+                let types = leading_nal_types(codec, &packet.data);
+                let sets: &[u8] = match codec {
+                    VideoCodec::Hevc => &[HEVC_VPS, 33, 34],
+                    _ => &[NAL_SPS, 8],
+                };
+                let found = types.iter().filter(|t| sets.contains(t));
+                assert!(found.eq(sets), "{types:?}");
             }
 
+            let Some(decoder) = &mut decoder else {
+                continue;
+            };
             let picture = decoder
                 .decode(&packet.data, i as u64, 0, packet.is_keyframe)
                 .unwrap()
@@ -1473,16 +1628,29 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn bitrates_change_without_a_keyframe() {
+        check_bitrates(VideoCodec::H264);
+        check_bitrates(VideoCodec::Hevc);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn check_bitrates(codec: VideoCodec) {
         use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
 
         let mut cfg = EncoderConfig {
+            codec,
             width: 1280,
             height: 720,
             fps: 60,
             max_kbps: 18_000,
             min_kbps: 500,
         };
-        let mut encoder = MediaFoundationEncoder::new(&cfg).unwrap();
+        let mut encoder = match MediaFoundationEncoder::new(&cfg) {
+            Err(e) if codec == VideoCodec::Hevc => {
+                println!("skipped: {e}");
+                return;
+            }
+            encoder => encoder.unwrap(),
+        };
         if encoder.name() == "H264 Encoder MFT" {
             println!("skipped: Microsoft's encoder keeps the bitrate it started with");
             return;
@@ -1521,11 +1689,18 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn encoders_take_pictures_from_gpus() {
+        check_gpu_pictures(VideoCodec::H264);
+        check_gpu_pictures(VideoCodec::Hevc);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn check_gpu_pictures(codec: VideoCodec) {
         use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
         use crate::win::gpu::{Gpu, Screen};
-        use iris_decode::video::{create_default_decoder, FrameBuffer};
+        use iris_decode::video::FrameBuffer;
 
         let cfg = EncoderConfig {
+            codec,
             width: 1280,
             height: 720,
             fps: 60,
@@ -1547,7 +1722,7 @@ mod tests {
                 let opened = MediaFoundationEncoder::open(&cfg, skip, Some(gpu.clone()));
                 let Ok(mut encoder) = opened else { break };
                 let name = encoder.name().to_string();
-                let mut decoder = create_default_decoder();
+                let mut decoder = decoder(codec);
                 for i in 0..12u8 {
                     let colour = [20 * i, 255 - 20 * i, 100, 255];
                     let bgra = colour.repeat(1280 * 720);
@@ -1568,6 +1743,9 @@ mod tests {
                     };
                     let packet = encoder.encode(&frame).unwrap().expect("a packet");
                     assert_eq!(packet.is_keyframe, i == 0, "{name}, frame {i}");
+                    let Some(decoder) = &mut decoder else {
+                        continue;
+                    };
                     let picture = decoder
                         .decode(&packet.data, i as u64, 0, packet.is_keyframe)
                         .unwrap()
@@ -1589,6 +1767,12 @@ mod tests {
     #[test]
     #[ignore = "measures this machine: run alone, with --release and --nocapture"]
     fn keeps_up_with_60_fps() {
+        check_speed(VideoCodec::H264);
+        check_speed(VideoCodec::Hevc);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn check_speed(codec: VideoCodec) {
         use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
         use std::time::{Duration, Instant};
 
@@ -1599,6 +1783,7 @@ mod tests {
             (3840, 2160, 12.0, 10.0),
         ] {
             let cfg = EncoderConfig {
+                codec,
                 width: w,
                 height: h,
                 fps: 60,
@@ -1630,7 +1815,7 @@ mod tests {
                 let Ok(mut encoder) = MediaFoundationEncoder::open(&cfg, skip, None) else {
                     break;
                 };
-                let mut decoder = iris_decode::video::create_default_decoder();
+                let mut decoder = decoder(codec);
                 let (mut encoding, mut decoding, mut bytes) = (Duration::ZERO, Duration::ZERO, 0);
                 // The first frame sets up the GPU.
                 for i in 0..=FRAMES {
@@ -1647,10 +1832,12 @@ mod tests {
                     let packet = encoder.encode(&frame).unwrap().expect("a packet");
                     let encoded = began.elapsed();
                     let began = Instant::now();
-                    decoder
-                        .decode(&packet.data, i as u64, 0, packet.is_keyframe)
-                        .unwrap()
-                        .expect("a picture");
+                    if let Some(decoder) = &mut decoder {
+                        decoder
+                            .decode(&packet.data, i as u64, 0, packet.is_keyframe)
+                            .unwrap()
+                            .expect("a picture");
+                    }
                     if i > 0 {
                         encoding += encoded;
                         decoding += began.elapsed();
@@ -1661,7 +1848,7 @@ mod tests {
                 println!(
                     "{w}x{h}: {} takes {encoding:.2} ms with converting, {} {decoding:.2} ms, {} KB a frame",
                     encoder.name(),
-                    decoder.backend_name(),
+                    decoder.as_ref().map_or("not decoding", |d| d.backend_name()),
                     bytes / FRAMES / 1000,
                 );
                 if skip == 0 {

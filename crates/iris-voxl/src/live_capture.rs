@@ -918,6 +918,8 @@ mod platform {
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
         };
 
+        use iris_proto::protocol::VideoCodec;
+
         use super::*;
         use crate::encoder_trait::{EncoderConfig, Frame, FrameFormat, Plane, VideoEncoder};
         use crate::hw_encoder::{bgra_to_nv12, MediaFoundationEncoder};
@@ -1358,6 +1360,7 @@ mod platform {
                         let encoder = scope.spawn(move || {
                             let (first, _) = encode_next.recv().unwrap();
                             let mut encoder = MediaFoundationEncoder::new(&EncoderConfig {
+                                codec: VideoCodec::H264,
                                 width: first.width as u32 & !1,
                                 height: first.height as u32 & !1,
                                 fps: 60,
