@@ -25,6 +25,7 @@ use iris_proto::{
     },
 };
 use iris_voxl::{
+    cursor_shape::CursorShapeTracker,
     encoder_trait::{create_encoder, EncoderConfig, Frame, Plane, VideoEncoder},
     follow::FollowController,
     mouse_grab::MouseGrabDetector,
@@ -56,6 +57,8 @@ const TICK: Duration = Duration::from_millis(500);
 const FOLLOW_TICK: Duration = Duration::from_millis(50);
 /// How often to look whether a game has grabbed the mouse.
 const MOUSE_GRAB_TICK: Duration = Duration::from_millis(100);
+/// How often to look what the cursor looks like.
+const CURSOR_SHAPE_TICK: Duration = Duration::from_millis(50);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const STREAM_RETRY: Duration = Duration::from_secs(2);
 
@@ -245,6 +248,12 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
             .client
             .capabilities
             .contains(Capabilities::AUTO_GAME_MODE);
+        let mut cursor_shape_tick = interval(CURSOR_SHAPE_TICK);
+        cursor_shape_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let cursor_shapes = session
+            .client
+            .capabilities
+            .contains(Capabilities::CURSOR_SHAPE);
         let mut heard = Instant::now();
         loop {
             tokio::select! {
@@ -259,6 +268,10 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
                     session.follow()?;
                 }
                 _ = mouse_grab_tick.tick(), if auto_game_mode => session.watch_mouse_grab()?,
+                // Not while the video shows the cursor anyway.
+                _ = cursor_shape_tick.tick(), if cursor_shapes && !session.show_cursor => {
+                    session.watch_cursor_shape()?;
+                }
                 content = copied(&mut clipboard) => session.share_clipboard(content)?,
                 message = incoming.next() => {
                     heard = Instant::now();
@@ -364,6 +377,7 @@ struct Session {
     show_cursor: bool,
     follow: FollowController,
     mouse_grab: MouseGrabDetector,
+    cursor_shape: CursorShapeTracker,
     mode: InputMode,
     /// Of the client's last update, and of ours.
     clipboard_sequence: Option<u64>,
@@ -414,6 +428,7 @@ impl Session {
             show_cursor: false,
             follow: FollowController::default(),
             mouse_grab: MouseGrabDetector::default(),
+            cursor_shape: CursorShapeTracker::default(),
             mode: InputMode::Desktop,
             clipboard_sequence: None,
             clipboard_sent: 0,
@@ -502,6 +517,14 @@ impl Session {
         let sample = self.host.backend.mouse_grab(&self.displays);
         match self.mouse_grab.update(&sample, Instant::now()) {
             Some(grabbed) => self.send(&ControlMessage::MouseGrabChanged { grabbed }),
+            None => Ok(()),
+        }
+    }
+
+    fn watch_cursor_shape(&mut self) -> Result<(), Ended> {
+        let sample = self.host.backend.sample_cursor_shape();
+        match sample.and_then(|shape| self.cursor_shape.update(shape)) {
+            Some(shape) => self.send(&ControlMessage::CursorShape { shape }),
             None => Ok(()),
         }
     }

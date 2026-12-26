@@ -9,10 +9,12 @@ use std::{
 use bytes::Bytes;
 use iris_proto::{
     frame::BinaryFrame,
-    protocol::{Capabilities, ClipboardContent, DesktopState, DisplayInfo, InputEvent},
+    protocol::{
+        Capabilities, ClipboardContent, CursorShape, DesktopState, DisplayInfo, InputEvent,
+    },
 };
 use iris_voxl::{
-    clipboard,
+    clipboard, cursor_shape,
     encoder_trait::FrameFormat,
     follow::{sample_focus_displays, FocusSample},
     hw_encoder,
@@ -50,6 +52,12 @@ pub trait HostBackend: Send + Sync {
     /// Whether a game holds the mouse now, going by the cursor and the active window.
     fn mouse_grab(&self, _displays: &[DisplayInfo]) -> GrabSample {
         GrabSample::default()
+    }
+
+    /// What the cursor looks like now, never as [`CursorShape::Cached`]. `None` if this backend
+    /// can't tell.
+    fn sample_cursor_shape(&self) -> Option<CursorShape> {
+        None
     }
 
     /// Applies input that the session's input mode allows. `display` is the streamed one, which
@@ -193,6 +201,9 @@ impl HostBackend for LiveHostBackend {
         if *self.hardware.get_or_init(hw_encoder::hardware_available) {
             all = all | Capabilities::HW_ENCODE;
         }
+        if cfg!(any(windows, target_os = "macos")) {
+            all = all | Capabilities::CURSOR_SHAPE;
+        }
         #[cfg(windows)]
         if iris_voxl::win_desktop::is_running_as_system() {
             all = all | Capabilities::REMOTE_UNLOCK_SAS;
@@ -210,6 +221,10 @@ impl HostBackend for LiveHostBackend {
 
     fn mouse_grab(&self, displays: &[DisplayInfo]) -> GrabSample {
         sample_mouse_grab(displays)
+    }
+
+    fn sample_cursor_shape(&self) -> Option<CursorShape> {
+        cursor_shape::sample_cursor_shape()
     }
 
     fn input(&self, event: InputEvent, display: Option<&DisplayInfo>) {

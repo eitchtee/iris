@@ -26,6 +26,7 @@ impl Capabilities {
     pub const AUDIO: Self = Self(1 << 9);
     pub const HOST_AUDIO_MUTE: Self = Self(1 << 10);
     pub const HOST_CURSOR: Self = Self(1 << 11);
+    pub const CURSOR_SHAPE: Self = Self(1 << 12);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -140,6 +141,11 @@ pub enum ControlMessage {
     /// Draw the host's own cursor into this client's video.
     SetShowHostCursor {
         show: bool,
+    },
+    /// What the host's cursor looks like now. Only for clients with
+    /// [`Capabilities::CURSOR_SHAPE`].
+    CursorShape {
+        shape: CursorShape,
     },
 
     Ping {
@@ -259,6 +265,53 @@ pub enum DesktopState {
     Unknown,
 }
 
+/// Cursors that every system has, so that clients can show their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandardCursor {
+    Arrow,
+    IBeam,
+    Pointer,
+    Crosshair,
+    ResizeEw,
+    ResizeNs,
+    ResizeNesw,
+    ResizeNwse,
+    Move,
+    NotAllowed,
+    Wait,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CursorShape {
+    Hidden,
+    Standard {
+        cursor: StandardCursor,
+    },
+    Custom {
+        hash: u64,
+        width: u32,
+        height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+        /// Rows from the top, without padding. Alpha is straight, not premultiplied.
+        #[serde(with = "base64_bytes")]
+        rgba: Vec<u8>,
+    },
+    /// A `Custom` one that this session has had before.
+    Cached {
+        hash: u64,
+    },
+}
+
+impl CursorShape {
+    /// The most pixels a `Custom` cursor has on each side.
+    pub const MAX_SIDE: u32 = 128;
+    /// How many `Custom` cursors both peers remember: those used last.
+    pub const REMEMBERED: usize = 64;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodec {
@@ -313,6 +366,7 @@ mod tests {
             "width": 1920, "height": 1080, "scale_factor": 1.5, "is_primary": false
         });
         let input = |event| ControlMessage::InputEvent { event };
+        let shape = |shape| ControlMessage::CursorShape { shape };
 
         let cases: Vec<(ControlMessage, Value)> = vec![
             (
@@ -484,6 +538,40 @@ mod tests {
             (
                 ControlMessage::SetShowHostCursor { show: true },
                 json!({"type": "set_show_host_cursor", "show": true}),
+            ),
+            (
+                shape(CursorShape::Hidden),
+                json!({"type": "cursor_shape", "shape": {"kind": "hidden"}}),
+            ),
+            (
+                shape(CursorShape::Standard {
+                    cursor: StandardCursor::IBeam,
+                }),
+                json!({"type": "cursor_shape", "shape": {"kind": "standard", "cursor": "i_beam"}}),
+            ),
+            (
+                shape(CursorShape::Standard {
+                    cursor: StandardCursor::ResizeNwse,
+                }),
+                json!({"type": "cursor_shape", "shape":
+                       {"kind": "standard", "cursor": "resize_nwse"}}),
+            ),
+            (
+                shape(CursorShape::Custom {
+                    hash: u64::MAX,
+                    width: 1,
+                    height: 1,
+                    hotspot_x: 0,
+                    hotspot_y: -1,
+                    rgba: vec![1, 1, 1, 1],
+                }),
+                json!({"type": "cursor_shape", "shape":
+                       {"kind": "custom", "hash": u64::MAX, "width": 1, "height": 1,
+                        "hotspot_x": 0, "hotspot_y": -1, "rgba": "AQEBAQ=="}}),
+            ),
+            (
+                shape(CursorShape::Cached { hash: 7 }),
+                json!({"type": "cursor_shape", "shape": {"kind": "cached", "hash": 7}}),
             ),
             (
                 ControlMessage::Ping { client_ts_us: 5 },

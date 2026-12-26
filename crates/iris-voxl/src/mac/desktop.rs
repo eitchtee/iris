@@ -237,7 +237,10 @@ fn cursor_loop(hub: Arc<Hub>) {
 }
 
 /// The image at `scale` pixels per point, as straight (not premultiplied) RGBA.
-fn render(image: &objc2_app_kit::NSImage, scale: f64) -> Option<(usize, usize, Vec<u8>)> {
+pub(crate) fn render(
+    image: &objc2_app_kit::NSImage,
+    scale: f64,
+) -> Option<(usize, usize, Vec<u8>)> {
     let size: NSSize = image.size();
     let (w, h) = (
         (size.width * scale).round().max(1.0) as usize,

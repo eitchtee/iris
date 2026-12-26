@@ -12,6 +12,7 @@ pub mod clipboard;
 mod icons;
 pub mod integration;
 mod keys;
+mod native_cursor;
 pub mod state;
 mod text_input;
 pub mod toolbar_prefs;

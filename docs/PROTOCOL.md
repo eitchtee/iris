@@ -24,7 +24,7 @@ from the two peers cannot be compared directly.
 | Group | Client → host | Host → client | Either way |
 | --- | --- | --- | --- |
 | Session | `client_hello`, `auth_response`, `pair_request` | `server_hello`, `auth_challenge`, `pair_decision`, `auth_result` | |
-| Displays | `select_display`, `set_follow_mode`, `set_show_host_cursor`, `request_keyframe` | `display_list`, `display_changed` | |
+| Displays | `select_display`, `set_follow_mode`, `set_show_host_cursor`, `request_keyframe` | `display_list`, `display_changed`, `cursor_shape` | |
 | Input | `set_input_mode`, `input_event` | | |
 | Clipboard | | | `clipboard_update` |
 | Audio | `set_host_audio_mute` | | |
@@ -99,6 +99,7 @@ Unknown bits are ignored.
 | 9 | `AUDIO` (see [Audio](#audio)) |
 | 10 | `HOST_AUDIO_MUTE` |
 | 11 | `HOST_CURSOR` (see [Host cursor](#host-cursor)) |
+| 12 | `CURSOR_SHAPE` (see [Cursor shape](#cursor-shape)) |
 
 ## Binary frames
 
@@ -196,6 +197,28 @@ The video leaves the host's cursor out, because clients show their own. `set_sho
 boolean `show`: whether the host draws its cursor into the video, in its current shape. It needs
 `HOST_CURSOR`, applies only to the session that sent it, and stays on across display switches. A
 session starts with it off. Changing it starts no new generation.
+
+### Cursor shape
+
+`cursor_shape` lets a client give its own cursor the look of the host's, so that the pointer moves
+without delay. The host sends it only to clients that set `CURSOR_SHAPE`, shortly after `accepted`
+and then whenever the look changes, but not while `set_show_host_cursor` is on. Its `shape` object
+has a `kind`:
+
+| `kind` | Fields |
+| --- | --- |
+| `hidden` | None |
+| `standard` | `cursor`: `arrow`, `i_beam`, `pointer`, `crosshair`, `resize_ew`, `resize_ns`, `resize_nesw`, `resize_nwse`, `move`, `not_allowed` or `wait` |
+| `custom` | `hash`, `width`, `height`, `hotspot_x`, `hotspot_y`, `rgba` |
+| `cached` | `hash` of an earlier `custom` |
+
+`rgba` has 4 bytes per pixel, rows from the top without padding, and straight alpha. Both sides are
+at most 128 pixels, in pixels of the host's display. `hash` is an unsigned 64-bit number that the
+host chooses; the same cursor has the same one throughout a session.
+
+Both peers remember the 64 custom cursors used last in the session, counting `custom` and `cached`
+alike. The host sends `cached` for those and `custom` for others. Clients show their default cursor
+for a `custom` they can't use.
 
 ## Audio
 
