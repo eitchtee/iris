@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Builds the Windows installer. Needs WiX 5:
+
+    wix build -arch x64 -d Version=1.2.3 -d ExePath=target\release\iris-app.exe
+      -d IconPath=crates\iris-app\assets\iris.ico -o Iris-windows-x86_64.msi scripts\windows\iris.wxs
+
+  "Enable Remote Unlock" puts iris-host.exe in the same folder. The app installs and removes that
+  itself, so it is not part of this package. Neither is %APPDATA%\Iris, which uninstalling keeps.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Never change UpgradeCode: Windows finds the version to replace by it. -->
+  <Package Name="Iris" Manufacturer="Iris" Version="$(Version)" Scope="perMachine"
+           UpgradeCode="197AFB6C-85F5-42BA-8AED-B97E6C01AC8C">
+    <!-- v1.2.3-rc.1 and v1.2.3 are both 1.2.3 here, and must replace each other too. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Iris is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="Iris.ico" SourceFile="$(IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="Iris.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/eitchtee/iris" />
+    <!-- There is nothing to choose. -->
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Iris">
+        <Component>
+          <!-- "wix msi validate" objects (ICE43, ICE57) that Start menus belong to one user. In a
+               perMachine package this one is everybody's. -->
+          <File Id="IrisApp" Name="iris-app.exe" Source="$(ExePath)" KeyPath="yes">
+            <Shortcut Id="StartMenu" Name="Iris" Description="Iris Remote Desktop"
+                      Directory="ProgramMenuFolder" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+  </Package>
+</Wix>

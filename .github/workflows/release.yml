@@ -60,8 +60,8 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: iris-windows-x86_64
-            artifact: iris-windows-x86_64.zip
+            archive: Iris-windows-x86_64
+            artifact: dist/Iris-windows-x86_64.*
             packages: -p iris-app
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -97,9 +97,20 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory $env:ARCHIVE | Out-Null
-          Copy-Item target/release/iris-app.exe, README.md $env:ARCHIVE
-          Compress-Archive $env:ARCHIVE "$env:ARCHIVE.zip"
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/iris-app.exe "dist/$env:ARCHIVE.exe"
+
+          # Pinned, because iris.wxs needs the schema of WiX 5, whatever the runner comes with.
+          dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP/wix"
+          if ($LASTEXITCODE -ne 0) { throw "Installing WiX failed with exit code $LASTEXITCODE" }
+          # MSI allows only numbers here, so v0.1.0-rc.1 becomes 0.1.0.
+          $version = $env:TAG -replace '^v' -replace '[-+].*'
+          & "$env:RUNNER_TEMP/wix/wix.exe" build -arch x64 -pdbtype none `
+            -d "Version=$version" `
+            -d "ExePath=target/release/iris-app.exe" `
+            -d "IconPath=crates/iris-app/assets/iris.ico" `
+            -o "dist/$env:ARCHIVE.msi" scripts/windows/iris.wxs
+          if ($LASTEXITCODE -ne 0) { throw "Building the installer failed with exit code $LASTEXITCODE" }
 
       - name: Package for macOS
         if: runner.os == 'macOS'
@@ -176,7 +187,8 @@ jobs:
           TAG: ${{ needs.detect.outputs.tag }}
           PRERELEASE: ${{ needs.detect.outputs.prerelease }}
         run: |
-          sha256sum ./*.zip ./*.dmg | sed 's|\./||' > SHA256SUMS.txt
+          sha256sum ./*.exe ./*.msi ./*.dmg | sed 's|\./||' > SHA256SUMS.txt
           # Creates the tag too, so a failed build leaves none behind.
-          gh release create "$TAG" Iris-macos-arm64.dmg iris-windows-x86_64.zip SHA256SUMS.txt \
+          gh release create "$TAG" Iris-macos-arm64.dmg Iris-windows-x86_64.exe \
+            Iris-windows-x86_64.msi SHA256SUMS.txt \
             --target "$GITHUB_SHA" --title "Iris $TAG" --generate-notes --prerelease="$PRERELEASE"

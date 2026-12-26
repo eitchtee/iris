@@ -25,6 +25,19 @@ account or a relay server.
 
 Connections use TLS, and clients pin the host's certificate the first time they connect.
 
+## Install on Windows
+
+From the [releases](../../releases), get either:
+
+- `Iris-windows-x86_64.msi`, which installs Iris for all users and adds it to the Start menu. A
+  newer one replaces it.
+- `Iris-windows-x86_64.exe`, which runs from anywhere without installing.
+
+Neither is signed, so SmartScreen may warn: choose **More info** > **Run anyway**.
+
+Uninstalling keeps your settings and pairings in `%APPDATA%\Iris`. It also keeps the service for
+remote unlock, so click **Disable Remote Unlock** first if you want that gone too.
+
 ## Install on macOS
 
 Open `Iris-macos-arm64.dmg` from the [releases](../../releases) and drag Iris to Applications. It
