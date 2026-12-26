@@ -4,7 +4,7 @@ use std::{error::Error, ffi::OsString, path::PathBuf};
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{default_data_dir, self_install, HostConfig, HostServer};
+use crate::{control_ipc, default_data_dir, self_install, HostConfig, HostServer};
 
 pub const USAGE: &str = "\
 Usage: iris-host [options]
@@ -199,12 +199,14 @@ pub fn try_run_subcommand_from_args() -> Option<Result<(), Box<dyn Error>>> {
 
 #[tokio::main]
 async fn serve(options: Options) -> Result<(), Box<dyn Error>> {
-    let (pairing, mut prompts) = mpsc::channel(8);
+    let (pairing, prompts) = mpsc::channel(8);
+    let (session_events, sessions) = mpsc::unbounded_channel();
     let data_dir = options
         .data_dir
         .or_else(default_data_dir)
         .ok_or("no home directory: use --data-dir")?;
-    let mut config = HostConfig::new(data_dir, pairing);
+    let mut config = HostConfig::new(data_dir.clone(), pairing);
+    config.sessions = Some(session_events);
     config.bind_addr.set_port(options.port);
     if let Some(name) = options.name {
         config.device_name = name;
@@ -219,23 +221,18 @@ async fn serve(options: Options) -> Result<(), Box<dyn Error>> {
     println!("Device ID:   {}", status.device_id);
     println!("Certificate: {}", host.tls_fingerprint());
 
-    let auto_approve = options.auto_approve_pairing;
-    tokio::spawn(async move {
-        while let Some(prompt) = prompts.recv().await {
-            let (name, id) = (&prompt.device_name, &prompt.device_id);
-            if auto_approve {
-                log::warn!("pairing with {name} ({id}) without asking");
-            } else {
-                log::warn!("refused to pair with {name} ({id}): --auto-approve-pairing is off");
-            }
-            let _ = prompt.responder.send(auto_approve);
+    let stop = async {
+        if options.mode == Mode::Worker {
+            service_gone().await;
+            Ok(())
+        } else {
+            tokio::signal::ctrl_c().await
         }
-    });
-
-    if options.mode == Mode::Worker {
-        service_gone().await;
-    } else {
-        tokio::signal::ctrl_c().await?;
+    };
+    let auto_approve = options.auto_approve_pairing;
+    tokio::select! {
+        stopped = stop => stopped?,
+        () = control_ipc::serve(&host, &data_dir, prompts, sessions, auto_approve) => {}
     }
     host.shutdown().await;
     Ok(())

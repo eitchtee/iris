@@ -67,10 +67,12 @@ pub trait HostBackendBridge {
     /// Called once at startup. Expected right away: `TrustedClients`. On Windows
     /// and macOS, `Service` follows, and again whenever it changes. `ServiceOutdated` comes at most
     /// once, after the service was found.
+    ///
+    /// Requests and sessions of a running service are reported and controlled like the app's own.
     fn subscribe(&self, events: UnboundedSender<HostEvent>);
-    /// Answered by `Listening` or `Failed`.
+    /// Answered by `Listening` or `Failed`. Requests that nobody has answered yet are cancelled.
     fn start(&self, port: u16);
-    /// Answered by `Stopped`.
+    /// Answered by `Stopped`, after cancelling as `start` does.
     fn stop(&self);
     fn decide_pairing(&self, public_key: [u8; 32], accepted: bool);
     /// Answered by `TrustedClients`. Must also disconnect that client.

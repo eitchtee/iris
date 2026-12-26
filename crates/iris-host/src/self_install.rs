@@ -60,12 +60,24 @@ fn create_missing_pairings(dir: &Path) -> Result<(), String> {
     create().map_err(|e| e.to_string())
 }
 
+/// Where the service keeps its data, whether it is installed or not.
+pub fn service_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return crate::win_service::shared_data_dir();
+    #[cfg(target_os = "macos")]
+    return Some(platform::DATA_DIR.into());
+    #[cfg(not(any(windows, target_os = "macos")))]
+    None
+}
+
 fn current_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use platform::installed_service_needs_update;
+#[cfg(all(test, windows))]
+pub(crate) use platform::security;
 #[cfg(windows)]
 pub(crate) use platform::show_error;
 
@@ -475,7 +487,7 @@ mod platform {
     }
 
     /// The owner and access rules in Windows' text form.
-    pub(super) fn security(path: &Path) -> windows::core::Result<String> {
+    pub(crate) fn security(path: &Path) -> windows::core::Result<String> {
         let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         let mut text = PWSTR::null();
@@ -585,7 +597,7 @@ mod platform {
 
     /// What the login window's job runs, as root. Not the app, which its user can replace.
     const PROGRAM: &str = "/usr/local/bin/iris-host";
-    const DATA_DIR: &str = "/Library/Application Support/Iris";
+    pub(super) const DATA_DIR: &str = "/Library/Application Support/Iris";
     const LAUNCH_AGENTS: &str = "/Library/LaunchAgents";
     /// Belongs to the user in front of the Mac.
     const CONSOLE: &str = "/dev/console";

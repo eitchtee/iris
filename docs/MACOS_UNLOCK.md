@@ -16,9 +16,11 @@ which is inside the app, as a service.
 4. Grant the [permissions](#permissions) to `iris-host`.
 5. Log out and connect from another device to check the login window.
 
-The service has no window to approve devices in, so it refuses new ones. The installer copies the
-app's identity, certificate and pairings, and clients see the same host as before. To pair or
-revoke devices later, click **Disable Remote Unlock**, change them in the app, and enable it again.
+The installer copies the app's identity, certificate and pairings, and clients see the same host as
+before. The service has no window of its own, so the app, open or in the menu bar, asks about new
+devices for it, and shows who is connected and what they may do. While the app is not running, the
+service refuses new devices. To revoke devices, click **Disable Remote Unlock**, revoke them in the
+app, and enable it again.
 Do the same after updating Iris: until then, the service keeps the old list and the old `iris-host`.
 
 **Disable Remote Unlock** removes the service. Click it before you delete Iris.
@@ -45,8 +47,9 @@ still taken, launchd tries again after about 10 seconds. Reconnect then.
 Viewers can read files and add new ones wherever the job's user can, which at the login window is
 root. Add `--files-root` and a folder to `ProgramArguments` in the plist to limit them.
 
-They share `/Library/Application Support/Iris`: keys, pairings, and the logs `login-window.log` and
-`session.log`. Only the installing user and root can
+They share `/Library/Application Support/Iris`: keys, pairings, the logs `login-window.log` and
+`session.log`, and `control_ipc.json`, with the loopback port and token that the app connects to the
+service with. Only the installing user and root can
 read it, so the service does not work in other users' sessions.
 
 ## Permissions

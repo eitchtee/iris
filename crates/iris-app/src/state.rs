@@ -626,7 +626,6 @@ impl HostPanelState {
     fn stopped(&mut self) {
         self.status = HostStatus::Stopped;
         self.viewers = 0;
-        self.pending.clear();
     }
 
     pub fn status_label(&self) -> String {
@@ -921,7 +920,8 @@ mod tests {
         panel.apply(HostEvent::Failed("port in use".into()));
         assert_eq!(panel.status, HostStatus::Stopped);
         assert_eq!(panel.viewers, 0);
-        assert!(panel.pending.is_empty());
+        // The service may still be asking.
+        assert_eq!(panel.pending, [peer(1)]);
         assert_eq!(panel.error.as_deref(), Some("port in use"));
         panel.starting();
         assert!(panel.error.is_none());

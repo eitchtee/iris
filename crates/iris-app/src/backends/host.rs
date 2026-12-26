@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iris_host::control_ipc::{AppMessage, ControlIpcClient, PendingPairing, ServiceMessage};
+use iris_host::protected_windows::protected_windows;
 use iris_host::trust::TrustStore;
 use iris_host::{
     self_install, FileAccess, HostConfig, HostError, HostHandle, HostServer, HostSessionEvent,
@@ -14,18 +16,24 @@ use iris_host::{
 use iris_proto::auth::DeviceId;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{oneshot, Notify};
-use tokio::time::interval;
+use tokio::sync::{oneshot, watch, Notify};
+use tokio::time::{interval, sleep, timeout};
 
 use crate::integration::HostBackendBridge;
 use crate::state::{HostEvent, PeerInfo};
 
 /// How often viewers, pairings and withdrawn requests are checked.
 const TICK: Duration = Duration::from_millis(500);
+/// How often the service is looked for.
+const RECONNECT: Duration = Duration::from_secs(2);
+/// Another program may have the port of a service that crashed, and say nothing.
+const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct HostSettings {
     /// The app's own directory, so that the host has the identity the UI shows.
     pub data_dir: PathBuf,
+    /// Where the service for remote unlock keeps its own, if this system can have one.
+    pub service_dir: Option<PathBuf>,
     pub files: FileAccess,
     /// Hosts on a loopback address are not announced on the network.
     pub ip: IpAddr,
@@ -212,6 +220,60 @@ mod service {
     }
 }
 
+/// Connects to the service whenever it runs, and tells it which windows remote users must not
+/// touch. Passes on what it says, and `None` when it has gone.
+async fn follow_service(
+    dir: PathBuf,
+    heard: UnboundedSender<Option<ServiceMessage>>,
+    mut orders: UnboundedReceiver<AppMessage>,
+) {
+    let mut windows = protected_windows();
+    loop {
+        if let Ok(service) = ControlIpcClient::connect(&dir).await {
+            // Meant for an earlier connection.
+            while orders.try_recv().is_ok() {}
+            windows.mark_changed();
+            talk(service, &heard, &mut orders, &mut windows).await;
+            let _ = heard.send(None);
+        }
+        tokio::select! {
+            () = sleep(RECONNECT) => {}
+            () = heard.closed() => return,
+        }
+    }
+}
+
+/// Returns when the connection or the app ends.
+async fn talk(
+    mut service: ControlIpcClient,
+    heard: &UnboundedSender<Option<ServiceMessage>>,
+    orders: &mut UnboundedReceiver<AppMessage>,
+    windows: &mut watch::Receiver<Vec<usize>>,
+) -> Option<()> {
+    let greeting = timeout(GREETING_TIMEOUT, service.receive()).await;
+    heard.send(Some(greeting.ok()??)).ok()?;
+    let mut told: Vec<usize> = Vec::new();
+    loop {
+        tokio::select! {
+            changed = windows.changed() => {
+                changed.ok()?;
+                let now = windows.borrow_and_update().clone();
+                for &handle in now.iter().filter(|id| !told.contains(id)) {
+                    let message = AppMessage::RegisterProtectedWindow { handle };
+                    service.send(&message).await.ok()?;
+                }
+                for &handle in told.iter().filter(|id| !now.contains(id)) {
+                    let message = AppMessage::UnregisterProtectedWindow { handle };
+                    service.send(&message).await.ok()?;
+                }
+                told = now;
+            }
+            message = service.receive() => heard.send(Some(message?)).ok()?,
+            order = orders.recv() => service.send(&order?).await.ok()?,
+        }
+    }
+}
+
 struct Sharing {
     settings: HostSettings,
     pairing: mpsc::Sender<PairingPrompt>,
@@ -222,6 +284,12 @@ struct Sharing {
     host: Option<HostHandle>,
     /// Requests the user has not answered. Dropping one declines it.
     waiting: HashMap<[u8; 32], oneshot::Sender<bool>>,
+    /// Where [`follow_service`] sends what it hears.
+    heard: UnboundedSender<Option<ServiceMessage>>,
+    service: UnboundedSender<AppMessage>,
+    service_sessions: Vec<u64>,
+    /// As `waiting`, but asked by the service.
+    service_waiting: HashMap<[u8; 32], PendingPairing>,
     viewers: usize,
     /// As last reported.
     trusted: Option<Vec<PeerInfo>>,
@@ -230,7 +298,14 @@ struct Sharing {
 async fn run(settings: HostSettings, mut commands: UnboundedReceiver<Command>) {
     let (pairing, mut prompts) = mpsc::channel(8);
     let (sessions, mut session_events) = mpsc::unbounded_channel();
+    let (heard, mut from_service) = mpsc::unbounded_channel();
+    // Goes nowhere until the service is followed.
+    let (service, _) = mpsc::unbounded_channel();
     let mut sharing = Sharing {
+        heard,
+        service,
+        service_sessions: Vec::new(),
+        service_waiting: HashMap::new(),
         settings,
         pairing,
         sessions,
@@ -253,6 +328,7 @@ async fn run(settings: HostSettings, mut commands: UnboundedReceiver<Command>) {
                 HostSessionEvent::Connected(session) => HostEvent::SessionStarted(session),
                 HostSessionEvent::Disconnected(id) => HostEvent::SessionEnded(id),
             }),
+            Some(message) = from_service.recv() => sharing.hear(message),
             _ = tick.tick(), if sharing.host.is_some() => sharing.refresh(),
         }
     }
@@ -271,6 +347,11 @@ impl Sharing {
                 #[cfg(any(windows, target_os = "macos"))]
                 tokio::spawn(service::watch(events.clone(), self.service_changed.clone()));
                 self.events = Some(events);
+                if let Some(dir) = self.settings.service_dir.clone() {
+                    let (service, orders) = mpsc::unbounded_channel();
+                    self.service = service;
+                    tokio::spawn(follow_service(dir, self.heard.clone(), orders));
+                }
                 self.trusted = None;
                 self.report_trusted();
             }
@@ -285,6 +366,15 @@ impl Sharing {
             Command::Decide(key, accepted) => {
                 if let Some(responder) = self.waiting.remove(&key) {
                     let _ = responder.send(accepted);
+                } else if let Some(request) = self.service_waiting.remove(&key) {
+                    let request_id = request.request_id;
+                    let _ = self.service.send(AppMessage::RespondPairing {
+                        request_id,
+                        accepted,
+                    });
+                    if accepted {
+                        self.trust_too(&request);
+                    }
                 }
             }
             Command::Revoke(key) => {
@@ -305,10 +395,23 @@ impl Sharing {
                 }
                 self.report_trusted();
             }
+            Command::SetPermissions(session_id, permissions)
+                if self.service_sessions.contains(&session_id) =>
+            {
+                let _ = self.service.send(AppMessage::SetSessionPermissions {
+                    session_id,
+                    permissions,
+                });
+            }
             Command::SetPermissions(id, permissions) => {
                 if let Some(host) = &self.host {
                     host.set_session_permissions(id, permissions);
                 }
+            }
+            Command::Disconnect(session_id) if self.service_sessions.contains(&session_id) => {
+                let _ = self
+                    .service
+                    .send(AppMessage::DisconnectSession { session_id });
             }
             Command::Disconnect(id) => {
                 if let Some(host) = &self.host {
@@ -363,7 +466,9 @@ impl Sharing {
     }
 
     async fn stop(&mut self) {
-        self.waiting.clear();
+        for (public_key, _) in std::mem::take(&mut self.waiting) {
+            self.emit(HostEvent::PairingCancelled { public_key });
+        }
         self.viewers = 0;
         if let Some(host) = self.host.take() {
             host.shutdown().await;
@@ -380,6 +485,67 @@ impl Sharing {
             name: prompt.device_name,
             public_key: prompt.public_key,
         }));
+    }
+
+    fn hear(&mut self, message: Option<ServiceMessage>) {
+        match message {
+            Some(ServiceMessage::Snapshot {
+                sessions,
+                pending_pairings,
+            }) => {
+                for session in sessions {
+                    self.hear(Some(ServiceMessage::SessionConnected(session)));
+                }
+                for request in pending_pairings {
+                    self.hear(Some(ServiceMessage::PairingRequested(request)));
+                }
+            }
+            Some(ServiceMessage::SessionConnected(session)) => {
+                self.service_sessions.push(session.session_id);
+                self.emit(HostEvent::SessionStarted(session));
+            }
+            Some(ServiceMessage::SessionDisconnected { session_id }) => {
+                self.service_sessions.retain(|id| *id != session_id);
+                self.emit(HostEvent::SessionEnded(session_id));
+            }
+            Some(ServiceMessage::PairingRequested(request)) => {
+                let public_key = request.public_key;
+                self.emit(HostEvent::PairingRequested(PeerInfo {
+                    name: request.device_name.clone(),
+                    public_key,
+                }));
+                self.service_waiting.insert(public_key, request);
+            }
+            // The device may have asked again since.
+            Some(ServiceMessage::PairingCancelled { request_id }) => {
+                let mut waiting = self.service_waiting.iter();
+                let asked = waiting.find(|(_, request)| request.request_id == request_id);
+                if let Some(public_key) = asked.map(|(key, _)| *key) {
+                    self.service_waiting.remove(&public_key);
+                    self.emit(HostEvent::PairingCancelled { public_key });
+                }
+            }
+            None => {
+                for id in std::mem::take(&mut self.service_sessions) {
+                    self.emit(HostEvent::SessionEnded(id));
+                }
+                for (public_key, _) in std::mem::take(&mut self.service_waiting) {
+                    self.emit(HostEvent::PairingCancelled { public_key });
+                }
+            }
+        }
+    }
+
+    /// The service has its own list, which the app cannot read and replaces with this one when it
+    /// updates the service.
+    fn trust_too(&mut self, request: &PendingPairing) {
+        let (key, name) = (&request.public_key, &request.device_name);
+        if let Err(error) = self.with_trust(|trust| trust.add_trusted(key, name)) {
+            self.emit(HostEvent::Error(format!(
+                "Could not save this device: {error}"
+            )));
+        }
+        self.report_trusted();
     }
 
     /// The host does not announce changes, so this looks for them.
@@ -451,6 +617,7 @@ mod tests {
         trust.add_trusted(&key, "laptop").unwrap();
         let settings = HostSettings {
             data_dir: dir.path().into(),
+            service_dir: None,
             files: FileAccess::Jailed(dir.path().into()),
             ip: Ipv4Addr::LOCALHOST.into(),
         };

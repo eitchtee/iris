@@ -5,6 +5,7 @@
 
 pub mod backend;
 pub mod cli;
+pub mod control_ipc;
 pub mod discovery;
 mod error;
 mod files;

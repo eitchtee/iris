@@ -7,7 +7,7 @@ pub mod host;
 
 use std::net::Ipv4Addr;
 
-use iris_host::FileAccess;
+use iris_host::{self_install, FileAccess};
 use tokio::runtime::Handle;
 
 use crate::integration::Integrations;
@@ -18,6 +18,7 @@ pub fn all(store: &Store, runtime: &Handle) -> Integrations {
     let own_id = store.load_or_create_identity().ok().map(|i| i.device_id());
     let host = host::HostSettings {
         data_dir: store.dir().into(),
+        service_dir: self_install::service_data_dir(),
         files: FileAccess::FullSystem,
         ip: Ipv4Addr::UNSPECIFIED.into(),
     };

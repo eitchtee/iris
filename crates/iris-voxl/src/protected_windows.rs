@@ -1,23 +1,41 @@
-//! Windows of this program that only the person at this machine may use: they decide who gets in
-//! and what remote users may do, so remote input must not reach them.
+//! Windows that only the person at this machine may use: they decide who gets in and what remote
+//! users may do, so remote input must not reach them. They belong to this program, or to the app
+//! that controls it.
+
+use std::sync::LazyLock;
 
 use iris_proto::protocol::{DisplayInfo, InputEvent};
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
 use crate::live_input::global_point;
 
-/// The handle each window was registered with, and what the system knows it by on any thread.
-static WINDOWS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static WINDOWS: LazyLock<watch::Sender<Vec<usize>>> = LazyLock::new(watch::Sender::default);
 
-/// Takes an `HWND` on Windows, and a pointer to a live `NSWindow` on macOS, there on the main
-/// thread. [`unregister_protected_window`] must follow before the window is gone for good, because
-/// the system may give its handle to another one.
-pub fn register_protected_window(handle: usize) {
-    WINDOWS.lock().push((handle, platform::id(handle)));
+/// What the system knows a window by, in every process and on any thread. Takes an `HWND` on
+/// Windows, and a pointer to a live `NSWindow` on macOS, there on the main thread.
+pub fn window_id(handle: usize) -> usize {
+    platform::id(handle)
 }
 
-pub fn unregister_protected_window(handle: usize) {
-    WINDOWS.lock().retain(|(known, _)| *known != handle);
+/// Takes a [`window_id`]. [`unregister_protected_window`] must follow before the window is gone for
+/// good, because the system may give its ID to another one.
+pub fn register_protected_window(id: usize) {
+    WINDOWS.send_modify(|windows| windows.push(id));
+}
+
+/// Undoes one registration.
+pub fn unregister_protected_window(id: usize) {
+    WINDOWS.send_modify(|windows| {
+        if let Some(index) = windows.iter().position(|known| *known == id) {
+            windows.swap_remove(index);
+        }
+    });
+}
+
+/// The IDs of all protected windows, now and later.
+pub fn protected_windows() -> watch::Receiver<Vec<usize>> {
+    WINDOWS.subscribe()
 }
 
 /// Whether a click here would reach a protected window. Takes the units of [`DisplayInfo`].
@@ -33,7 +51,7 @@ pub fn foreground_is_protected() -> bool {
 }
 
 fn ids() -> Vec<usize> {
-    WINDOWS.lock().iter().map(|(_, id)| *id).collect()
+    WINDOWS.borrow().clone()
 }
 
 /// Whether to drop this input of a remote user. Has to see all of it, in order. `display` is the

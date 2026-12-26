@@ -10,9 +10,12 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use iris_host::{
-    tls::certificate_fingerprint, CapturedFrame, CapturedPlane, FileAccess, FrameSource,
-    HostBackend, HostConfig, HostError, HostHandle, HostServer, HostSessionEvent, LiveHostBackend,
-    PairingPrompt, SessionPermissions,
+    control_ipc::{self, AppMessage, ControlIpcClient, PendingPairing, ServiceMessage},
+    protected_windows::protected_windows,
+    tls::certificate_fingerprint,
+    ActiveSessionInfo, CapturedFrame, CapturedPlane, FileAccess, FrameSource, HostBackend,
+    HostConfig, HostError, HostHandle, HostServer, HostSessionEvent, LiveHostBackend,
+    PairingPrompt, SessionPermissions, TrustStore,
 };
 use iris_proto::{
     auth::{content_sha256, DeviceIdentity},
@@ -1271,6 +1274,255 @@ async fn unpairing_ends_the_session_and_its_token() {
         http(&f.host, "GET /files/list", Some(&token), "").await.0,
         401
     );
+}
+
+/// A host that apps can control, as the service is.
+struct Service {
+    host: Arc<HostHandle>,
+    backend: Arc<TestBackend>,
+    dir: tempfile::TempDir,
+    running: tokio::task::JoinHandle<()>,
+}
+
+impl Service {
+    async fn start() -> Self {
+        let f = start().await;
+        let host = Arc::new(f.host);
+        let (served, dir) = (host.clone(), f.dir.path().to_owned());
+        let running = tokio::spawn(async move {
+            control_ipc::serve(&served, &dir, f.prompts, f.sessions, false).await;
+        });
+        let descriptor = f.dir.path().join("control_ipc.json");
+        eventually(|| descriptor.exists()).await;
+        Self {
+            host,
+            backend: f.backend,
+            dir: f.dir,
+            running,
+        }
+    }
+
+    /// Connects an app and reads what it is told first.
+    async fn app(
+        &self,
+    ) -> (
+        ControlIpcClient,
+        Vec<ActiveSessionInfo>,
+        Vec<PendingPairing>,
+    ) {
+        let mut app = ControlIpcClient::connect(self.dir.path()).await.unwrap();
+        match heard(&mut app).await {
+            ServiceMessage::Snapshot {
+                sessions,
+                pending_pairings,
+            } => (app, sessions, pending_pairings),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An unknown client that has asked to pair.
+    async fn stranger(&self, identity: &DeviceIdentity) -> Client {
+        let (mut client, verdict) = Client::authenticate(&self.host, identity, CLIPBOARD).await;
+        assert_eq!(verdict["status"], "pairing_required");
+        client.send(ControlMessage::PairRequest).await;
+        client
+    }
+}
+
+async fn eventually(done: impl Fn() -> bool) {
+    let wait = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), wait).await.unwrap();
+}
+
+async fn heard(app: &mut ControlIpcClient) -> ServiceMessage {
+    let message = timeout(Duration::from_secs(10), app.receive()).await;
+    message.expect("nothing was said").expect("hung up")
+}
+
+async fn asked(app: &mut ControlIpcClient) -> PendingPairing {
+    match heard(app).await {
+        ServiceMessage::PairingRequested(request) => request,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn apps_need_the_token_and_the_file_goes_with_the_host() {
+    let service = Service::start().await;
+    let path = service.dir.path().join("control_ipc.json");
+    let descriptor: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let port = descriptor["port"].as_u64().unwrap() as u16;
+    let token = descriptor["token"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+
+    let wrong = "0".repeat(64);
+    for first in [
+        format!(r#"{{"Auth":{{"token":"{wrong}"}}}}"#),
+        r#"{"DisconnectSession":{"session_id":1}}"#.into(),
+        "GET / HTTP/1.1".into(),
+    ] {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(format!("{first}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let read = timeout(Duration::from_secs(4), stream.read_to_end(&mut answer));
+        let _ = read.await.expect("still connected");
+        assert!(answer.is_empty(), "{first}");
+    }
+
+    let (mut app, sessions, pending) = service.app().await;
+    assert!(sessions.is_empty() && pending.is_empty());
+    service.running.abort();
+    assert_eq!(app.receive().await, None);
+    eventually(|| !path.exists()).await;
+}
+
+#[tokio::test]
+async fn an_app_sees_and_controls_the_sessions() {
+    let service = Service::start().await;
+    let (mut early, ..) = service.app().await;
+    let (mut client, token) = Client::paired_with(&service.host).await;
+    let ServiceMessage::SessionConnected(info) = heard(&mut early).await else {
+        panic!("no session");
+    };
+    assert_eq!((&*info.device_name, info.permissions), ("test", ALL));
+    let session_id = info.session_id;
+    let (mut late, sessions, _) = service.app().await;
+    assert_eq!(sessions, [info]);
+
+    let list = "GET /files/list";
+    let allowed = http(&service.host, list, Some(&token), "").await.0;
+    assert_eq!(allowed, 200);
+    let permissions = SessionPermissions {
+        input: false,
+        files: false,
+        ..ALL
+    };
+    let set = AppMessage::SetSessionPermissions {
+        session_id,
+        permissions,
+    };
+    late.send(&set).await.unwrap();
+    // Told once the change was made, because one task does both.
+    let sessions = async {
+        loop {
+            let (_, sessions, _) = service.app().await;
+            if sessions[0].permissions == permissions {
+                return;
+            }
+        }
+    };
+    timeout(Duration::from_secs(10), sessions).await.unwrap();
+    let refused = http(&service.host, list, Some(&token), "").await.0;
+    assert_eq!(refused, 403);
+    client.sync().await;
+    service.backend.done.lock().clear();
+    client.send(ControlMessage::SendSas).await;
+    client.sync().await;
+    assert!(!service.backend.done.lock().contains(&"sas".into()));
+
+    late.send(&AppMessage::DisconnectSession { session_id })
+        .await
+        .unwrap();
+    while client.next().await.is_some() {}
+    let gone = ServiceMessage::SessionDisconnected { session_id };
+    assert_eq!(heard(&mut early).await, gone);
+    assert_eq!(heard(&mut late).await, gone);
+}
+
+#[tokio::test]
+async fn an_app_answers_pairing_requests() {
+    let service = Service::start().await;
+    let [friend, stranger] = [(); 2].map(|_| DeviceIdentity::generate());
+    let declined = ControlMessage::PairDecision { accepted: false };
+
+    // Nobody to ask.
+    let mut client = service.stranger(&friend).await;
+    assert_eq!(client.control().await, declined);
+
+    let (mut app, ..) = service.app().await;
+    let mut client = service.stranger(&friend).await;
+    let request = asked(&mut app).await;
+    assert_eq!(request.public_key, friend.public_key());
+    assert_eq!(request.device_name, "Laptop[2J");
+    let (mut other, _, pending) = service.app().await;
+    let request_id = request.request_id;
+    assert_eq!(pending, [request]);
+    let accepted = true;
+    let answer = AppMessage::RespondPairing {
+        request_id,
+        accepted,
+    };
+    app.send(&answer).await.unwrap();
+    let decision = ControlMessage::PairDecision { accepted };
+    assert_eq!(client.control().await, decision);
+    let cancelled = ServiceMessage::PairingCancelled { request_id };
+    assert_eq!(heard(&mut other).await, cancelled);
+    let saved = TrustStore::load(service.dir.path()).unwrap();
+    assert!(saved.is_trusted(&friend.public_key()));
+    drop((client, other));
+
+    // The next messages may be about the friend's session.
+    async fn next_request(app: &mut ControlIpcClient) -> PendingPairing {
+        loop {
+            if let ServiceMessage::PairingRequested(request) = heard(app).await {
+                return request;
+            }
+        }
+    }
+    let mut client = service.stranger(&stranger).await;
+    let request_id = next_request(&mut app).await.request_id;
+    let accepted = false;
+    let answer = AppMessage::RespondPairing {
+        request_id,
+        accepted,
+    };
+    app.send(&answer).await.unwrap();
+    assert_eq!(client.control().await, declined);
+
+    // The device gives up.
+    let client = service.stranger(&stranger).await;
+    let request_id = next_request(&mut app).await.request_id;
+    drop(client);
+    let cancelled = ServiceMessage::PairingCancelled { request_id };
+    while heard(&mut app).await != cancelled {}
+
+    // The last app closes.
+    let mut client = service.stranger(&stranger).await;
+    next_request(&mut app).await;
+    drop(app);
+    assert_eq!(client.control().await, declined);
+    assert!(!service.host.trust().is_trusted(&stranger.public_key()));
+}
+
+#[tokio::test]
+async fn windows_are_protected_until_their_app_leaves() {
+    // No real window has these.
+    const WINDOWS: [usize; 2] = [0x7fff_fff1, 0x7fff_fff3];
+    let service = Service::start().await;
+    let known = protected_windows();
+    let are_protected = |expected: [bool; 2]| {
+        let known = known.borrow();
+        WINDOWS.map(|id| known.contains(&id)) == expected
+    };
+    let (mut app, ..) = service.app().await;
+    for handle in WINDOWS {
+        let register = AppMessage::RegisterProtectedWindow { handle };
+        app.send(&register).await.unwrap();
+    }
+    eventually(|| are_protected([true, true])).await;
+    let handle = WINDOWS[0];
+    let unregister = AppMessage::UnregisterProtectedWindow { handle };
+    app.send(&unregister).await.unwrap();
+    eventually(|| are_protected([false, true])).await;
+    drop(app);
+    eventually(|| are_protected([false, false])).await;
 }
 
 /// The ID of the session that has just started.

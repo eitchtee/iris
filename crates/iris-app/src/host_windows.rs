@@ -4,7 +4,9 @@ use gpui::{
     point, prelude::*, px, size, AnyWindowHandle, App, Bounds, Context, Entity, SharedString,
     Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowId, WindowOptions,
 };
-use iris_host::protected_windows::{register_protected_window, unregister_protected_window};
+use iris_host::protected_windows::{
+    register_protected_window, unregister_protected_window, window_id,
+};
 use iris_input_capture::WindowHandle;
 
 use crate::capture_bridge::native_window;
@@ -213,7 +215,8 @@ fn in_corner(before: usize, cx: &App) -> Bounds<gpui::Pixels> {
     Bounds { origin, size }
 }
 
-/// Keeps remote input away from a window for as long as its view lives.
+/// Keeps remote input away from a window for as long as its view lives. The host bridge tells the
+/// service about it too.
 pub struct ProtectedWindow(Option<usize>);
 
 impl ProtectedWindow {
@@ -229,17 +232,18 @@ impl ProtectedWindow {
             }
             _ => None,
         };
-        if let Some(handle) = handle {
-            register_protected_window(handle);
+        let id = handle.map(window_id);
+        if let Some(id) = id {
+            register_protected_window(id);
         }
-        Self(handle)
+        Self(id)
     }
 }
 
 impl Drop for ProtectedWindow {
     fn drop(&mut self) {
-        if let Some(handle) = self.0 {
-            unregister_protected_window(handle);
+        if let Some(id) = self.0 {
+            unregister_protected_window(id);
         }
     }
 }

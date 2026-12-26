@@ -1,6 +1,7 @@
 //! The app's client, host and file backends talking to each other on this machine.
 
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iris_app::backends::files::HttpFiles;
@@ -10,7 +11,8 @@ use iris_app::integration::{FileSession, FileTransferBridge, HostBackendBridge};
 use iris_app::state::{HostEvent, PeerInfo};
 use iris_app::views::files_drawer::{FileEntry, FileTransferEvent, FileTransferRequest, Listing};
 use iris_app::Store;
-use iris_host::FileAccess;
+use iris_host::trust::{load_or_create_identity, TrustStore};
+use iris_host::{control_ipc, FileAccess, HostConfig, HostServer, SessionPermissions, StubBackend};
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::protocol::Capabilities;
 use tokio::runtime::Handle;
@@ -68,6 +70,7 @@ async fn pair_transfer_files_and_revoke() {
         &Handle::current(),
         HostSettings {
             data_dir: store.dir().into(),
+            service_dir: None,
             files: FileAccess::Jailed(files_root.clone()),
             ip: Ipv4Addr::LOCALHOST.into(),
         },
@@ -225,4 +228,78 @@ async fn pair_transfer_files_and_revoke() {
     client.send(ClientCommand::Disconnect);
     bridge.stop();
     until!(host, HostEvent::Stopped => ());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_app_decides_for_the_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let [app_dir, service_dir] = ["app", "service"].map(|name| dir.path().join(name));
+    let bridge = HostBridge::new(
+        &Handle::current(),
+        HostSettings {
+            data_dir: app_dir.clone(),
+            service_dir: Some(service_dir.clone()),
+            files: FileAccess::Jailed(dir.path().into()),
+            ip: Ipv4Addr::LOCALHOST.into(),
+        },
+    );
+    let (sender, mut host) = mpsc::unbounded_channel();
+    bridge.subscribe(sender);
+
+    // Starts after the app.
+    let (pairing, prompts) = mpsc::channel(8);
+    let (session_events, sessions) = mpsc::unbounded_channel();
+    let mut config = HostConfig::new(service_dir.clone(), pairing);
+    config.bind_addr = (Ipv4Addr::LOCALHOST, 0).into();
+    config.sessions = Some(session_events);
+    config.files = FileAccess::Jailed(dir.path().join("files"));
+    config.backend = Arc::new(StubBackend);
+    load_or_create_identity(&service_dir).unwrap();
+    let laptop = DeviceIdentity::generate();
+    let tablet = DeviceIdentity::generate();
+    let trust = TrustStore::load(&service_dir).unwrap();
+    trust.add_trusted(&tablet.public_key(), "tablet").unwrap();
+    let service = HostServer::start(config).await.unwrap();
+    let port = service.status().bind_addr.port();
+    let service = tokio::spawn({
+        let dir = service_dir.clone();
+        async move { control_ipc::serve(&service, &dir, prompts, sessions, false).await }
+    });
+
+    let (_tablet, _events) = connect(port, &tablet);
+    let session = until!(host, HostEvent::SessionStarted(session) => session);
+    assert_eq!(session.device_name, "tablet");
+
+    let (_laptop, mut events) = connect(port, &laptop);
+    let peer = PeerInfo {
+        name: "laptop".into(),
+        public_key: laptop.public_key(),
+    };
+    until!(host, HostEvent::PairingRequested(asked) if asked == peer => ());
+    // The app itself does not share, which changes nothing here.
+    bridge.stop();
+    bridge.decide_pairing(peer.public_key, true);
+    until!(host, HostEvent::TrustedClients(trusted) if trusted == [peer.clone()] => ());
+    until!(events, ClientEvent::Connected(_) => ());
+    let trust = TrustStore::load(&service_dir).unwrap();
+    assert!(trust.is_trusted(&laptop.public_key()));
+    let session = until!(host, HostEvent::SessionStarted(session) => session);
+    assert_eq!(session.device_name, "laptop");
+
+    let ended = tokio::spawn(async move { while events.recv().await.is_some() {} });
+    let permissions = SessionPermissions {
+        input: false,
+        ..session.permissions
+    };
+    bridge.set_session_permissions(session.session_id, permissions);
+    bridge.disconnect_session(session.session_id);
+    until!(host, HostEvent::SessionEnded(id) if id == session.session_id => ());
+    timeout(Duration::from_secs(20), ended)
+        .await
+        .expect("still connected")
+        .unwrap();
+
+    // The tablet's session goes with the service.
+    service.abort();
+    until!(host, HostEvent::SessionEnded(_) => ());
 }

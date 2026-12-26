@@ -14,10 +14,12 @@ screens. `IrisHostService` runs the host as `LocalSystem` instead, which may do 
 Iris stops sharing, because the service takes over the port, and copies itself to
 `%ProgramFiles%\Iris`. It does not need any other file.
 
-The service has no window to ask in, so it **refuses new pairings**. It gets a copy of the app's
-identity, certificate and paired clients. To add or revoke clients later, click **Disable Remote
-Unlock**, change them in the app, and enable it again. Revoking in the app alone does not affect the
-service.
+The service gets a copy of the app's identity, certificate and paired clients. It has no window of
+its own, so the app, open or in the tray, asks about new devices for it, and shows who is connected
+and what they may do. While the app is not running, the service **refuses new pairings**.
+
+To revoke clients, click **Disable Remote Unlock**, revoke them in the app, and enable it again.
+Revoking in the app alone does not affect the service.
 
 While the service runs, the app does not share by itself and shows **Sharing via Remote Unlock
 Service**. When you start a version of Iris other than the one the service runs, it asks once with a
@@ -64,6 +66,11 @@ iris-host --service  ──starts──▶   iris-host --worker     both as Loca
   `SoftwareSASGeneration` policy allows it (1 or 3). The worker signals the event
   `Global\IrisHostSendSas` and the service makes the call.
 
+- **The app.** The worker listens on a loopback port and writes that and a random token to
+  `%ProgramData%\Iris\control_ipc.json`. Besides `LocalSystem` and administrators, only the user who
+  is signed in to the worker's session can read that file. The app connects with the token, answers
+  pairing requests, controls sessions, and names its own windows that remote input must not reach.
+
 Only the console session is shared, not Remote Desktop sessions.
 
 ## Security
@@ -71,6 +78,9 @@ Only the console session is shared, not Remote Desktop sessions.
 - **A paired client has full control of the computer**, including while nobody is signed in. It
   still needs a Windows password to unlock, but it can approve UAC prompts of a signed-in
   administrator. Import only clients you trust that far.
+- **The user who is signed in can approve new clients without administrator rights**, and so can
+  every program that this user runs. Do not install the service on a computer whose users must not
+  become administrators.
 - The program is copied to `%ProgramFiles%\Iris`, and the service must not run from a folder that
   normal users can write to: whoever replaces the file becomes `LocalSystem`.
 - `%ProgramData%\Iris` holds the private key and the pairings. The installer gives access only to
@@ -90,5 +100,6 @@ Only the console session is shared, not Remote Desktop sessions.
 | Message | Meaning |
 | --- | --- |
 | `cannot listen on …` | Another program has the port, usually the Iris app. |
-| `refused to pair with …` | The client isn't among the imported ones. |
+| `refused to pair with …` | The client isn't paired, and the Iris app was not running to ask in. |
+| `the app cannot control this host: …` | The app can neither approve devices nor show who is connected. |
 | `the SoftwareSASGeneration policy does not let services send it` | A group policy turned it off. |

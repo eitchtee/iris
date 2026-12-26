@@ -25,6 +25,7 @@ use iris_proto::{
     protocol::PROTOCOL_VERSION,
 };
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -98,7 +99,7 @@ pub struct HostStatus {
 }
 
 /// What a session may do, besides showing the screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPermissions {
     /// Keyboard, mouse and Ctrl+Alt+Del.
     pub input: bool,
@@ -119,7 +120,7 @@ impl Default for SessionPermissions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveSessionInfo {
     /// Never used again while this program runs.
     pub session_id: u64,
