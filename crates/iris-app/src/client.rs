@@ -517,11 +517,12 @@ where
                 ControlMessage::StreamStats {
                     fps,
                     bitrate_kbps,
+                    encode_ms,
                     codec,
-                    ..
                 } => ClientEvent::StreamStats(StreamStats {
                     fps,
                     bitrate_kbps,
+                    encode_ms,
                     codec,
                 }),
                 ControlMessage::ClipboardUpdate {

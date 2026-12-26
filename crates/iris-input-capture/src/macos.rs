@@ -114,7 +114,8 @@ const OTHER_MOUSE_DRAGGED: u32 = 27;
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
-const TAPPED_EVENTS: [u32; 14] = [
+const KEYBOARD_EVENTS: [u32; 3] = [KEY_DOWN, KEY_UP, FLAGS_CHANGED];
+const MOUSE_EVENTS: [u32; 11] = [
     LEFT_MOUSE_DOWN,
     LEFT_MOUSE_UP,
     RIGHT_MOUSE_DOWN,
@@ -122,14 +123,21 @@ const TAPPED_EVENTS: [u32; 14] = [
     MOUSE_MOVED,
     LEFT_MOUSE_DRAGGED,
     RIGHT_MOUSE_DRAGGED,
-    KEY_DOWN,
-    KEY_UP,
-    FLAGS_CHANGED,
     SCROLL_WHEEL,
     OTHER_MOUSE_DOWN,
     OTHER_MOUSE_UP,
     OTHER_MOUSE_DRAGGED,
 ];
+
+/// The CGEventMask of a tap. Mouse events are left out unless they are captured, because even a
+/// tap that passes them on delays them and can upset other mouse and trackpad utilities.
+fn event_mask(mouse: bool) -> u64 {
+    let mouse_events: &[u32] = if mouse { &MOUSE_EVENTS } else { &[] };
+    KEYBOARD_EVENTS
+        .iter()
+        .chain(mouse_events)
+        .fold(0, |mask, event| mask | (1 << event))
+}
 
 // CGEventField
 const MOUSE_BUTTON_NUMBER: u32 = 3;
@@ -277,8 +285,9 @@ impl Session {
             self.tap = None;
         }
         // The tap comes before the pointer lock, so the escape chord always works.
-        if needs_keyboard && self.tap.is_none() {
-            self.tap = Some(EventTap::new(self.shared.clone())?);
+        if needs_keyboard && self.tap.as_ref().is_none_or(|tap| tap.mouse != locked) {
+            // The old tap goes only once the new one works, so no key slips through in between.
+            self.tap = Some(EventTap::new(self.shared.clone(), locked)?);
         }
         if locked && self.pointer_lock.is_none() {
             self.pointer_lock = Some(PointerLock::new()?);
@@ -320,6 +329,8 @@ struct TapContext {
 }
 
 struct EventTap {
+    /// Whether it taps the mouse besides the keyboard.
+    mouse: bool,
     port: CfOwned,
     source: CfOwned,
     /// The callback's user data, so it must outlive the port.
@@ -328,14 +339,11 @@ struct EventTap {
 
 impl EventTap {
     /// Adds the tap to the current thread's run loop.
-    fn new(shared: Shared) -> Result<Self, CaptureError> {
+    fn new(shared: Shared, mouse: bool) -> Result<Self, CaptureError> {
         let context = Rc::new(TapContext {
             shared,
             port: Cell::new(null()),
         });
-        let events = TAPPED_EVENTS
-            .iter()
-            .fold(0, |mask, event| mask | (1u64 << event));
         // SAFETY: `context` outlives the port, and the callback only runs on this thread.
         unsafe {
             let port = [HID_EVENT_TAP, SESSION_EVENT_TAP]
@@ -345,7 +353,7 @@ impl EventTap {
                         location,
                         HEAD_INSERT_EVENT_TAP,
                         EVENT_TAP_OPTION_DEFAULT,
-                        events,
+                        event_mask(mouse),
                         tap_callback,
                         Rc::as_ptr(&context).cast_mut().cast(),
                     ))
@@ -357,6 +365,7 @@ impl EventTap {
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source.0, kCFRunLoopDefaultMode);
             CGEventTapEnable(port.0, true);
             Ok(Self {
+                mouse,
                 port,
                 source,
                 _context: context,
@@ -481,5 +490,13 @@ mod tests {
     fn null_is_not_owned_or_released() {
         // SAFETY: null is allowed.
         assert!(unsafe { CfOwned::new(null()) }.is_none());
+    }
+
+    #[test]
+    fn the_mouse_is_tapped_only_when_captured() {
+        // As CoreGraphics numbers them: key down, key up and flags changed.
+        assert_eq!(event_mask(false), 0x1C00);
+        // Also mouse 1 to 7, scroll wheel 22, and other mouse buttons 25 to 27.
+        assert_eq!(event_mask(true), 0x0E40_1CFE);
     }
 }

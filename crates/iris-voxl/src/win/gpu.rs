@@ -4,21 +4,27 @@
 
 use std::fmt;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Once, Weak};
 
 use parking_lot::Mutex;
-use windows::core::{IUnknown_Vtbl, Interface};
+use windows::core::{Error, IUnknown_Vtbl, Interface, PCWSTR};
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
 };
-use windows::Win32::Foundation::{HMODULE, LUID, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_SUCCESS, HANDLE, HMODULE, LUID, RECT,
+};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice, IDXGISurface1};
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_INC_BASE_PRIORITY_NAME,
+    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HCURSOR, HICON};
 
 use crate::live_capture::{inside, measure};
@@ -47,8 +53,21 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 }
 
 /// Has the GPU do the work of `device` before that of games. This also puts the whole process
-/// in the realtime class, without which the priority of a device makes no difference.
-pub(crate) fn prioritize(device: &ID3D11Device) -> windows::core::Result<()> {
+/// in the realtime class, without which the priority of a device makes no difference. Windows
+/// refuses that to users who are not elevated, who then go without.
+pub(crate) fn prioritize(device: &ID3D11Device) {
+    static WARNED: Once = Once::new();
+    if let Err(e) = try_prioritize(device) {
+        // Devices are made again on every change of display or resolution.
+        WARNED.call_once(|| log::warn!("no realtime GPU priority: {e}"));
+    }
+}
+
+fn try_prioritize(device: &ID3D11Device) -> windows::core::Result<()> {
+    // Windows itself decides below whether this was needed.
+    if let Err(e) = enable_privilege(SE_INC_BASE_PRIORITY_NAME) {
+        log::debug!("cannot enable SeIncreaseBasePriorityPrivilege: {e}");
+    }
     unsafe {
         // The highest there is.
         device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7)?;
@@ -58,6 +77,32 @@ pub(crate) fn prioritize(device: &ID3D11Device) -> windows::core::Result<()> {
         )
         .ok()
     }
+}
+
+/// Enables a privilege that the user of this process holds, for the whole process.
+fn enable_privilege(name: PCWSTR) -> windows::core::Result<()> {
+    let mut privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Attributes: SE_PRIVILEGE_ENABLED,
+            ..Default::default()
+        }],
+    };
+    // SAFETY: `name` is a constant of Windows, and the token is closed once.
+    unsafe {
+        LookupPrivilegeValueW(None, name, &mut privileges.Privileges[0].Luid)?;
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token)?;
+        let adjusted = AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None);
+        // It also succeeds without the privilege, and tells only here.
+        let error = GetLastError();
+        let _ = CloseHandle(token);
+        adjusted?;
+        if error != ERROR_SUCCESS {
+            return Err(Error::from(error));
+        }
+    }
+    Ok(())
 }
 
 /// The device that everything in this process which uses a GPU shares, because a device can't
@@ -105,9 +150,7 @@ impl Gpu {
         // Encoders call it from their own threads.
         let threads: ID3D11Multithread = device.cast().context("ID3D11Multithread")?;
         let _ = unsafe { threads.SetMultithreadProtected(true) };
-        if let Err(e) = prioritize(&device) {
-            log::debug!("no GPU priority: {e}");
-        }
+        prioritize(&device);
         let gpu = Arc::new(Self {
             device,
             context: context.ok_or("no D3D11 context")?,
@@ -562,5 +605,23 @@ impl Screen {
                 .UpdateSubresource(&texture, 0, None, from, size.0 * 4, 0)
         };
         texture
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::ERROR_NOT_ALL_ASSIGNED;
+    use windows::Win32::Security::{SE_CHANGE_NOTIFY_NAME, SE_CREATE_TOKEN_NAME};
+
+    use super::*;
+
+    #[test]
+    fn a_privilege_that_is_not_held_is_an_error() {
+        // Everyone holds the first, and only Windows itself the second.
+        assert_eq!(enable_privilege(SE_CHANGE_NOTIFY_NAME), Ok(()));
+        assert_eq!(
+            enable_privilege(SE_CREATE_TOKEN_NAME),
+            Err(ERROR_NOT_ALL_ASSIGNED.into())
+        );
     }
 }

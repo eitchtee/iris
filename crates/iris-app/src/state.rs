@@ -336,6 +336,8 @@ pub struct SessionHudState {
 pub struct StreamStats {
     pub fps: f32,
     pub bitrate_kbps: u32,
+    /// What the host takes to encode a picture, on average.
+    pub encode_ms: f32,
     pub codec: VideoCodec,
 }
 

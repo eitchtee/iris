@@ -713,8 +713,9 @@ mod platform {
             unturn(&mut dup).map_err(|e| format!("a staging texture: {e}"))?;
         }
         // Or the copy of each image waits until a game has drawn its frame.
-        if let Err(e) = unsafe { dup.ctx.GetDevice() }.and_then(|d| prioritize(&d)) {
-            log::debug!("capturing gets no GPU priority: {e}");
+        match unsafe { dup.ctx.GetDevice() } {
+            Ok(device) => prioritize(&device),
+            Err(e) => log::warn!("capturing gets no GPU priority: {e}"),
         }
         Ok(Duplication::Memory(dup, turns))
     }

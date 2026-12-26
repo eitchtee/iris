@@ -1173,9 +1173,10 @@ impl SessionView {
                 }
                 .into(),
             );
+            parts.push(format!("Encode: {:.1} ms", stats.encode_ms));
         }
         if let Some(rtt) = self.hud.rtt_ms {
-            parts.push(format!("{rtt:.0} ms"));
+            parts.push(format!("RTT: {rtt:.0} ms"));
         }
         parts.join(" · ")
     }
@@ -2360,7 +2361,7 @@ mod tests {
     use super::*;
     use crate::capture_bridge::Capture;
     use crate::integration::{DecodedFrame, FileRequests};
-    use crate::state::SavedDevice;
+    use crate::state::{SavedDevice, StreamStats};
     use crate::toolbar_prefs::CollapsedItems;
     use crate::video_surface::VideoFrameSurface;
     use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest};
@@ -3415,6 +3416,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn stream_details_tell_encoding_from_the_round_trip(cx: &mut TestAppContext) {
+        let (view, _receiver, cx) = live_view(None, cx);
+        view.update(cx, |view, _| {
+            view.target.name = "Desk".into();
+            view.hud.apply(&ClientEvent::StreamStats(StreamStats {
+                fps: 59.9,
+                bitrate_kbps: 12_340,
+                encode_ms: 1.23,
+                codec: VideoCodec::Hevc,
+            }));
+            view.hud.apply(&ClientEvent::Pong { rtt_ms: 4.2 });
+            assert_eq!(
+                view.stream_details(),
+                "Desk · 60 fps · 12.3 Mbps · HEVC · Encode: 1.2 ms · RTT: 4 ms"
+            );
+        });
     }
 
     #[gpui::test]
