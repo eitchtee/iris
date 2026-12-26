@@ -101,6 +101,9 @@ pub enum ControlMessage {
         /// Sent with `accepted`: authorizes HTTP file requests while this session lasts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_token: Option<String>,
+        /// Sent with some `rejected`: what to tell the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 
     DisplayList {
@@ -437,13 +440,23 @@ mod tests {
                 ControlMessage::AuthResult {
                     status: AuthStatus::PairingRequired,
                     session_token: None,
+                    reason: None,
                 },
                 json!({"type": "auth_result", "status": "pairing_required"}),
             ),
             (
                 ControlMessage::AuthResult {
+                    status: AuthStatus::Rejected,
+                    session_token: None,
+                    reason: Some("busy".into()),
+                },
+                json!({"type": "auth_result", "status": "rejected", "reason": "busy"}),
+            ),
+            (
+                ControlMessage::AuthResult {
                     status: AuthStatus::Accepted,
                     session_token: Some("t0k".into()),
+                    reason: None,
                 },
                 json!({"type": "auth_result", "status": "accepted", "session_token": "t0k"}),
             ),

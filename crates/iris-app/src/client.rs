@@ -168,6 +168,9 @@ pub enum ClientError {
     ProtocolVersion(u32),
     #[error("The host rejected this device")]
     Rejected,
+    /// In the host's words.
+    #[error("{0}")]
+    Refused(String),
     #[error("The pairing request was declined")]
     PairingDeclined,
     #[error("The host sent an unexpected message during the handshake")]
@@ -454,7 +457,12 @@ async fn handshake(
         match next_control(&mut socket).await? {
             ControlMessage::PairDecision { accepted: true } => {}
             ControlMessage::PairDecision { accepted: false } => {
-                return Err(ClientError::PairingDeclined)
+                // Perhaps nobody declined.
+                let verdict = next_step(&mut socket).await.and_then(auth_result);
+                return Err(match verdict {
+                    Err(refused @ ClientError::Refused(_)) => refused,
+                    _ => ClientError::PairingDeclined,
+                });
             }
             _ => return Err(ClientError::UnexpectedMessage),
         }
@@ -506,8 +514,13 @@ impl Newest {
 fn auth_result(message: ControlMessage) -> Result<(AuthStatus, Option<String>), ClientError> {
     match message {
         ControlMessage::AuthResult {
+            reason: Some(reason),
+            ..
+        } => Err(ClientError::Refused(reason)),
+        ControlMessage::AuthResult {
             status,
             session_token,
+            ..
         } => Ok((status, session_token)),
         _ => Err(ClientError::UnexpectedMessage),
     }
@@ -947,6 +960,7 @@ mod tests {
         ControlMessage::AuthResult {
             status: AuthStatus::Accepted,
             session_token: Some("t0k".into()),
+            reason: None,
         }
     }
 
@@ -960,6 +974,7 @@ mod tests {
             ControlMessage::AuthResult {
                 status: AuthStatus::PairingRequired,
                 session_token: None,
+                reason: None,
             },
         )
         .await;
@@ -1097,10 +1112,33 @@ mod tests {
         let rejected = ControlMessage::AuthResult {
             status: AuthStatus::Rejected,
             session_token: None,
+            reason: None,
         };
         say(&mut socket, rejected).await;
         let reason = ClientError::Rejected.to_string();
         assert_eq!(events.recv().await, Some(ClientEvent::Disconnected(reason)));
+
+        // Without a reason, a person has declined.
+        let declined = ClientError::PairingDeclined.to_string();
+        for (reason, shown) in [(Some("Ask later".into()), "Ask later"), (None, &*declined)] {
+            let (_client, mut events) = host.connect(None);
+            let mut socket = host.authenticate(PROTOCOL_VERSION).await;
+            let answer = |status, reason| ControlMessage::AuthResult {
+                status,
+                session_token: None,
+                reason,
+            };
+            say(&mut socket, answer(AuthStatus::PairingRequired, None)).await;
+            assert!(matches!(
+                events.recv().await,
+                Some(ClientEvent::AwaitingApproval { .. })
+            ));
+            let accepted = false;
+            say(&mut socket, ControlMessage::PairDecision { accepted }).await;
+            say(&mut socket, answer(AuthStatus::Rejected, reason)).await;
+            let end = ClientEvent::Disconnected(shown.into());
+            assert_eq!(events.recv().await, Some(end));
+        }
 
         let (_client, mut events) = host.connect(None);
         let _socket = host.authenticate(PROTOCOL_VERSION + 1).await;
@@ -1263,6 +1301,7 @@ mod tests {
             let refusal = ControlMessage::AuthResult {
                 status,
                 session_token: None,
+                reason: None,
             };
             say(&mut socket, refusal).await;
             assert_ended(&mut events, &ClientError::Rejected.to_string()).await;

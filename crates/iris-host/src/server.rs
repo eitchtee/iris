@@ -39,7 +39,7 @@ use crate::{
     clean_name,
     discovery::HostAdvertiser,
     files, quic, session, storage, tls,
-    trust::{load_or_create_identity, PairingPrompt, TrustStore},
+    trust::{load_or_create_identity, BlockedClient, PairingPrompt, TrustStore},
     FileAccess, HostBackend, HostError, LiveHostBackend,
 };
 
@@ -343,12 +343,42 @@ impl HostHandle {
     pub fn revoke(&self, device_id: &str) -> Result<bool, HostError> {
         // First, because sessions that start look at it after they are listed as live.
         let was_paired = self.host.trust.remove_trusted(device_id)?;
+        self.end_sessions(device_id);
+        Ok(was_paired)
+    }
+
+    /// Unpairs a client, ends its sessions at once and refuses it without asking anyone, until
+    /// [`unblock_client`](Self::unblock_client). Without a name, it is listed by its label.
+    pub fn block_client(&self, device_id: &str, name: Option<String>) -> Result<(), HostError> {
+        let blocked = self.host.trust.block(device_id, name);
+        // Even if it could not be saved that the client is not paired any more.
+        if self
+            .host
+            .trust
+            .list_blocked()
+            .iter()
+            .any(|c| c.device_id == device_id)
+        {
+            self.end_sessions(device_id);
+        }
+        blocked
+    }
+
+    /// Lets a client ask to pair again. False if it wasn't blocked.
+    pub fn unblock_client(&self, device_id: &str) -> Result<bool, HostError> {
+        self.host.trust.unblock(device_id)
+    }
+
+    pub fn list_blocked_clients(&self) -> Vec<BlockedClient> {
+        self.host.trust.list_blocked()
+    }
+
+    fn end_sessions(&self, device_id: &str) {
         let mut live = self.host.live.lock();
-        let revoked = live.extract_if(.., |l| {
+        let ended = live.extract_if(.., |l| {
             DeviceId::from_public_key(&l.public_key).to_string() == device_id
         });
-        revoked.for_each(Live::end);
-        Ok(was_paired)
+        ended.for_each(Live::end);
     }
 
     /// Ends every session and waits until the port is free.

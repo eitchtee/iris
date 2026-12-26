@@ -7,7 +7,7 @@ use std::time::Duration;
 use iris_app::backends::decoder::{self, hevc_decode_available};
 use iris_app::backends::files::HttpFiles;
 use iris_app::backends::host::{HostBridge, HostSettings};
-use iris_app::client::{ClientCommand, ClientEvent, ConnectOptions, IrisClient};
+use iris_app::client::{ClientCommand, ClientError, ClientEvent, ConnectOptions, IrisClient};
 use iris_app::integration::{FileSession, FileTransferBridge, HostBackendBridge};
 use iris_app::state::{HostEvent, MediaTransportPref, PeerInfo};
 use iris_app::views::files_drawer::{FileEntry, FileTransferEvent, FileTransferRequest, Listing};
@@ -318,6 +318,21 @@ async fn the_app_decides_for_the_service() {
     let trust = TrustStore::load(&service_dir).unwrap();
     let names: Vec<_> = trust.list_trusted().into_iter().map(|c| c.label).collect();
     assert_eq!(names, ["work laptop"]);
+    let (_tablet, _events) = connect(port, &tablet);
+    until!(host, HostEvent::PairingRequested(asked) if asked.public_key == tablet.public_key() => ());
+    bridge.decide_pairing(tablet.public_key(), true);
+    until!(host, HostEvent::SessionStarted(_) => ());
+
+    bridge.block(tablet.public_key(), "tablet".into());
+    until!(host, HostEvent::SessionEnded(_) => ());
+    let (_blocked, mut events) = connect(port, &tablet);
+    let refusal = until!(events, ClientEvent::Disconnected(why) => why);
+    assert_eq!(refusal, ClientError::Rejected.to_string());
+    bridge.unblock(tablet.device_id().to_string());
+    let trust = || TrustStore::load(&service_dir).unwrap();
+    while !trust().list_blocked().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let (_tablet, _events) = connect(port, &tablet);
     until!(host, HostEvent::PairingRequested(asked) if asked.public_key == tablet.public_key() => ());
     bridge.decide_pairing(tablet.public_key(), true);

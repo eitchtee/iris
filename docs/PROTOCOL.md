@@ -65,6 +65,10 @@ The host verifies the signature with the key from `client_hello` before anything
 - Valid signature from an unknown key: `pairing_required`. The client may then send
   `pair_request`. The host shows its user the client's name and device ID. If the user
   accepts, the host stores the client's full public key.
+- Valid signature from a key that the user has blocked: `rejected`, without asking the user.
+
+A `rejected` can carry `reason`, a text for the client's user. The host sends one when nobody could
+be asked about a `pair_request`.
 
 A host whose user disconnects a client answers that client with `rejected` for the next 10 seconds,
 even though it stays paired, so that it doesn't reconnect by itself.

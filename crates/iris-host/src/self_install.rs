@@ -26,6 +26,8 @@ pub enum ServiceState {
 
 /// What a host needs for its clients to recognize it, and to recognize them.
 const PAIRING_FILES: [&str; 3] = ["identity.key", "tls.pem", "trusted_clients.json"];
+/// Missing until a client is blocked.
+const BLOCKED_FILE: &str = "blocked_clients.json";
 
 type Pairings = Vec<(&'static str, Vec<u8>)>;
 
@@ -33,6 +35,11 @@ type Pairings = Vec<(&'static str, Vec<u8>)>;
 fn read_pairings(dir: Option<&Path>) -> Result<Pairings, String> {
     let Some(dir) = dir else {
         return Ok(Vec::new());
+    };
+    let blocked = match std::fs::read(dir.join(BLOCKED_FILE)) {
+        // Replaces what the service has, as the other files do.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => b"[]".to_vec(),
+        read => read.map_err(|e| format!("{}: {e}", dir.join(BLOCKED_FILE).display()))?,
     };
     PAIRING_FILES
         .into_iter()
@@ -44,6 +51,7 @@ fn read_pairings(dir: Option<&Path>) -> Result<Pairings, String> {
             })?;
             Ok((name, data))
         })
+        .chain([Ok((BLOCKED_FILE, blocked))])
         .collect()
 }
 
@@ -945,8 +953,13 @@ mod tests {
 
         std::fs::write(dir.path().join("trusted_clients.json"), "[]").unwrap();
         let pairings = read_pairings(Some(dir.path())).unwrap();
-        assert_eq!(pairings.len(), 3);
+        assert_eq!(pairings.len(), 4);
         assert_eq!(pairings[2], ("trusted_clients.json", b"[]".to_vec()));
+        assert_eq!(pairings[3], ("blocked_clients.json", b"[]".to_vec()));
+
+        std::fs::write(dir.path().join("blocked_clients.json"), "blocked").unwrap();
+        let pairings = read_pairings(Some(dir.path())).unwrap();
+        assert_eq!(pairings[3].1, b"blocked");
     }
 
     #[test]

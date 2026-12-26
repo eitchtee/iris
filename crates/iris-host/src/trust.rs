@@ -9,10 +9,10 @@ use std::{
 use base64::{prelude::BASE64_STANDARD, Engine};
 use iris_proto::auth::{DeviceId, DeviceIdentity};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use crate::{storage, HostError};
+use crate::{clean_name, storage, HostError};
 
 /// Loads the host's long-term identity from `data_dir`, creating it on first use.
 pub fn load_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, HostError> {
@@ -28,7 +28,7 @@ pub fn load_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, HostEr
 }
 
 /// An unknown client asking to pair. It has already proved that it holds `public_key`.
-/// Dropping the prompt rejects the client.
+/// Dropping the prompt rejects the client too, and tells it that nobody was there to ask.
 #[derive(Debug)]
 pub struct PairingPrompt {
     /// What the user should compare with the ID the client shows.
@@ -54,24 +54,67 @@ impl TrustedClient {
     }
 }
 
-/// The paired clients, kept in `trusted_clients.json`.
+/// A client that is refused without asking anyone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedClient {
+    pub device_id: String,
+    pub name: String,
+    /// In Unix seconds.
+    pub blocked_at: u64,
+}
+
+/// The paired clients, kept in `trusted_clients.json`, and the blocked ones, kept in
+/// `blocked_clients.json`.
 #[derive(Debug)]
 pub struct TrustStore {
     path: PathBuf,
     clients: Mutex<Vec<TrustedClient>>,
+    blocked_path: PathBuf,
+    blocked: Mutex<Vec<BlockedClient>>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Empty if there is no such file.
+fn read_list<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, HostError> {
+    match std::fs::read(path) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| HostError::Corrupt {
+            path: path.into(),
+            reason: e.to_string(),
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(storage::error(path)(e)),
+    }
+}
+
+/// Applies `change` on disk first, so memory never trusts what a restart would not.
+/// Returns whether anything changed.
+fn update<T: Clone + PartialEq + Serialize>(
+    path: &Path,
+    list: &Mutex<Vec<T>>,
+    change: impl FnOnce(&mut Vec<T>),
+) -> Result<bool, HostError> {
+    let mut list = list.lock();
+    let mut new = list.clone();
+    change(&mut new);
+    if new == *list {
+        return Ok(false);
+    }
+    let json =
+        serde_json::to_vec_pretty(&new).map_err(|e| storage::error(path)(io::Error::from(e)))?;
+    storage::replace(path, &json)?;
+    *list = new;
+    Ok(true)
 }
 
 impl TrustStore {
     pub fn load(data_dir: &Path) -> Result<Self, HostError> {
         let path = data_dir.join("trusted_clients.json");
-        let clients: Vec<TrustedClient> = match std::fs::read(&path) {
-            Ok(json) => serde_json::from_slice(&json).map_err(|e| HostError::Corrupt {
-                path: path.clone(),
-                reason: e.to_string(),
-            })?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(storage::error(&path)(e)),
-        };
+        let clients: Vec<TrustedClient> = read_list(&path)?;
         // An ID that isn't its key's would show the user one device and trust another.
         for c in &clients {
             let id = c
@@ -84,14 +127,21 @@ impl TrustStore {
                 });
             }
         }
+        let blocked_path = data_dir.join("blocked_clients.json");
         Ok(Self {
             path,
             clients: Mutex::new(clients),
+            blocked: Mutex::new(read_list(&blocked_path)?),
+            blocked_path,
         })
     }
 
-    /// Takes the full key, because a device ID is too short to base trust on.
+    /// Takes the full key, because a device ID is too short to base trust on. Never true for a
+    /// blocked client.
     pub fn is_trusted(&self, public_key: &[u8; 32]) -> bool {
+        if self.is_blocked(public_key) {
+            return false;
+        }
         let key = BASE64_STANDARD.encode(public_key);
         self.clients.lock().iter().any(|c| c.public_key_b64 == key)
     }
@@ -113,9 +163,7 @@ impl TrustStore {
                 device_id: DeviceId::from_public_key(public_key).to_string(),
                 public_key_b64,
                 label: label.into(),
-                added_at_unix: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
+                added_at_unix: unix_now(),
             });
         })
         .map(drop)
@@ -147,20 +195,47 @@ impl TrustStore {
         self.clients.lock().clone()
     }
 
-    /// Applies `change` on disk first, so memory never trusts what a restart would not.
-    /// Returns whether anything changed.
-    fn update(&self, change: impl FnOnce(&mut Vec<TrustedClient>)) -> Result<bool, HostError> {
-        let mut clients = self.clients.lock();
-        let mut new = clients.clone();
-        change(&mut new);
-        if new == *clients {
-            return Ok(false);
+    pub fn is_blocked(&self, public_key: &[u8; 32]) -> bool {
+        let id = DeviceId::from_public_key(public_key).to_string();
+        self.blocked.lock().iter().any(|c| c.device_id == id)
+    }
+
+    /// Refuses a client from now on, and unpairs it. Without a name, it keeps its label.
+    pub fn block(&self, device_id: &str, name: Option<String>) -> Result<(), HostError> {
+        let label = || {
+            let clients = self.clients.lock();
+            let client = clients.iter().find(|c| c.device_id == device_id)?;
+            Some(client.label.clone())
+        };
+        let name = clean_name(&name.or_else(label).unwrap_or_default());
+        update(&self.blocked_path, &self.blocked, |blocked| {
+            blocked.retain(|c| c.device_id != device_id);
+            blocked.push(BlockedClient {
+                device_id: device_id.into(),
+                name,
+                blocked_at: unix_now(),
+            });
+        })?;
+        self.remove_trusted(device_id).map(drop)
+    }
+
+    /// Lets a client ask to pair again. False if it wasn't blocked.
+    pub fn unblock(&self, device_id: &str) -> Result<bool, HostError> {
+        // It may have been approved just as it was blocked.
+        if self.blocked.lock().iter().any(|c| c.device_id == device_id) {
+            self.remove_trusted(device_id)?;
         }
-        let json = serde_json::to_vec_pretty(&new)
-            .map_err(|e| storage::error(&self.path)(io::Error::from(e)))?;
-        storage::replace(&self.path, &json)?;
-        *clients = new;
-        Ok(true)
+        update(&self.blocked_path, &self.blocked, |blocked| {
+            blocked.retain(|c| c.device_id != device_id);
+        })
+    }
+
+    pub fn list_blocked(&self) -> Vec<BlockedClient> {
+        self.blocked.lock().clone()
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Vec<TrustedClient>)) -> Result<bool, HostError> {
+        update(&self.path, &self.clients, change)
     }
 }
 
@@ -226,6 +301,11 @@ mod tests {
             assert!(matches!(loaded, Err(HostError::Corrupt { .. })));
             assert_eq!(std::fs::read(&path).unwrap(), bad);
         }
+        std::fs::write(&path, "[]").unwrap();
+        // Ignoring it would let blocked clients ask again.
+        std::fs::write(dir.path().join("blocked_clients.json"), "{").unwrap();
+        let loaded = TrustStore::load(dir.path());
+        assert!(matches!(loaded, Err(HostError::Corrupt { .. })));
 
         std::fs::write(dir.path().join("identity.key"), b"short").unwrap();
         let identity = load_or_create_identity(dir.path());

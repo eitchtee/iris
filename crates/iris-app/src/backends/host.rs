@@ -10,8 +10,8 @@ use iris_host::control_ipc::{AppMessage, ControlIpcClient, PendingPairing, Servi
 use iris_host::protected_windows::protected_windows;
 use iris_host::trust::TrustStore;
 use iris_host::{
-    self_install, FileAccess, HostConfig, HostError, HostHandle, HostServer, HostSessionEvent,
-    PairingPrompt, SessionPermissions,
+    self_install, BlockedClient, FileAccess, HostConfig, HostError, HostHandle, HostServer,
+    HostSessionEvent, PairingPrompt, SessionPermissions,
 };
 use iris_proto::auth::DeviceId;
 use tokio::runtime::Handle;
@@ -33,6 +33,13 @@ const NOT_REVOKED_BY_SERVICE: &str = "This device was revoked in the app, but th
     Service did not confirm it and may still let the device connect. To revoke it there too, \
     disable Remote Unlock and enable it again.";
 
+const NOT_BLOCKED_BY_SERVICE: &str = "This device was blocked in the app, but the Remote Unlock \
+    Service did not confirm it and may still let the device connect. To block it there too, \
+    disable Remote Unlock and enable it again.";
+const NOT_UNBLOCKED_BY_SERVICE: &str = "This device was unblocked in the app, but the Remote \
+    Unlock Service did not confirm it and may still refuse the device. To unblock it there too, \
+    disable Remote Unlock and enable it again.";
+
 /// `None` when the system would not say.
 type ServiceQuery = fn() -> Option<ServiceState>;
 
@@ -52,6 +59,10 @@ enum Command {
     Stop,
     Decide([u8; 32], bool),
     Revoke([u8; 32]),
+    SubscribeBlocked(UnboundedSender<Vec<BlockedClient>>),
+    Block([u8; 32], String),
+    /// By device ID.
+    Unblock(String),
     Rename([u8; 32], String),
     SetPermissions(u64, SessionPermissions),
     Disconnect(u64),
@@ -108,6 +119,18 @@ impl HostBackendBridge for HostBridge {
 
     fn revoke(&self, public_key: [u8; 32]) {
         self.send(Command::Revoke(public_key));
+    }
+
+    fn subscribe_blocked(&self, blocked: UnboundedSender<Vec<BlockedClient>>) {
+        self.send(Command::SubscribeBlocked(blocked));
+    }
+
+    fn block(&self, public_key: [u8; 32], name: String) {
+        self.send(Command::Block(public_key, name));
+    }
+
+    fn unblock(&self, device_id: String) {
+        self.send(Command::Unblock(device_id));
     }
 
     fn rename(&self, public_key: [u8; 32], label: String) {
@@ -313,14 +336,18 @@ struct Sharing {
     service: UnboundedSender<AppMessage>,
     query_service: ServiceQuery,
     service_connected: bool,
-    /// IDs of devices that the service was told to revoke and has not answered for.
-    revoking: Vec<String>,
+    /// IDs of devices that the service was told to revoke, block or unblock and has not answered
+    /// for, and what to warn of if it doesn't.
+    unconfirmed: Vec<(String, &'static str)>,
     service_sessions: Vec<u64>,
     /// As `waiting`, but asked by the service.
     service_waiting: HashMap<[u8; 32], PendingPairing>,
     viewers: usize,
     /// As last reported.
     trusted: Option<Vec<PeerInfo>>,
+    blocked_events: Option<UnboundedSender<Vec<BlockedClient>>>,
+    /// As last reported.
+    blocked: Option<Vec<BlockedClient>>,
 }
 
 async fn run(
@@ -338,7 +365,7 @@ async fn run(
         service,
         query_service,
         service_connected: false,
-        revoking: Vec::new(),
+        unconfirmed: Vec::new(),
         service_sessions: Vec::new(),
         service_waiting: HashMap::new(),
         settings,
@@ -350,6 +377,8 @@ async fn run(
         waiting: HashMap::new(),
         viewers: 0,
         trusted: None,
+        blocked_events: None,
+        blocked: None,
     };
     let mut tick = interval(TICK);
     loop {
@@ -424,7 +453,44 @@ impl Sharing {
                     )));
                 }
                 self.report_trusted();
-                self.revoke_in_service(id);
+                let message = AppMessage::RevokeClient {
+                    device_id: id.clone(),
+                };
+                self.tell_service(message, id, NOT_REVOKED_BY_SERVICE);
+            }
+            Command::SubscribeBlocked(events) => {
+                self.blocked_events = Some(events);
+                self.blocked = None;
+            }
+            Command::Block(key, name) => {
+                let id = DeviceId::from_public_key(&key).to_string();
+                let blocked = match &self.host {
+                    Some(host) => host.block_client(&id, Some(name.clone())),
+                    None => self.with_trust(|trust| trust.block(&id, Some(name.clone()))),
+                };
+                if let Err(error) = blocked {
+                    self.emit(HostEvent::Error(format!(
+                        "Could not block this device: {error}"
+                    )));
+                }
+                self.report_trusted();
+                let message = AppMessage::BlockClient {
+                    device_id: id.clone(),
+                    name,
+                };
+                self.tell_service(message, id, NOT_BLOCKED_BY_SERVICE);
+            }
+            Command::Unblock(id) => {
+                if let Err(error) = self.with_trust(|trust| trust.unblock(&id)) {
+                    self.emit(HostEvent::Error(format!(
+                        "Could not unblock this device: {error}"
+                    )));
+                }
+                self.report_trusted();
+                let message = AppMessage::UnblockClient {
+                    device_id: id.clone(),
+                };
+                self.tell_service(message, id, NOT_UNBLOCKED_BY_SERVICE);
             }
             Command::Rename(key, label) => {
                 if let Err(error) = self.with_trust(|trust| trust.rename_trusted(&key, &label)) {
@@ -487,11 +553,12 @@ impl Sharing {
         }
     }
 
-    /// Warns if the service may go on trusting the device, also once it starts again.
-    fn revoke_in_service(&mut self, device_id: String) {
+    /// Shows `warning` if the service may not do what `message` says about the device, also once it
+    /// starts again.
+    fn tell_service(&mut self, message: AppMessage, device_id: String, warning: &'static str) {
         if self.service_connected {
-            self.revoking.push(device_id.clone());
-            let _ = self.service.send(AppMessage::RevokeClient { device_id });
+            self.unconfirmed.push((device_id, warning));
+            let _ = self.service.send(message);
         } else if let Some(events) = self
             .events
             .clone()
@@ -501,9 +568,22 @@ impl Sharing {
             // Asking the system takes a moment.
             tokio::task::spawn_blocking(move || {
                 if query() != Some(ServiceState::NotInstalled) {
-                    let _ = events.send(HostEvent::Error(NOT_REVOKED_BY_SERVICE.into()));
+                    let _ = events.send(HostEvent::Error(warning.into()));
                 }
             });
+        }
+    }
+
+    /// The service has done what `warning` is about, or failed to.
+    fn confirmed(&mut self, device_id: String, warning: &'static str, error: Option<String>) {
+        let order = (device_id, warning);
+        // Another app may have asked.
+        let Some(index) = self.unconfirmed.iter().position(|o| *o == order) else {
+            return;
+        };
+        self.unconfirmed.swap_remove(index);
+        if let Some(error) = error {
+            self.emit(HostEvent::Error(format!("{warning} ({error})")));
         }
     }
 
@@ -590,21 +670,18 @@ impl Sharing {
                 }
             }
             Some(ServiceMessage::ClientRevoked { device_id, error }) => {
-                // Another app may have asked.
-                let Some(index) = self.revoking.iter().position(|id| *id == device_id) else {
-                    return;
-                };
-                self.revoking.swap_remove(index);
-                if let Some(error) = error {
-                    self.emit(HostEvent::Error(format!(
-                        "{NOT_REVOKED_BY_SERVICE} ({error})"
-                    )));
-                }
+                self.confirmed(device_id, NOT_REVOKED_BY_SERVICE, error);
+            }
+            Some(ServiceMessage::ClientBlocked { device_id, error }) => {
+                self.confirmed(device_id, NOT_BLOCKED_BY_SERVICE, error);
+            }
+            Some(ServiceMessage::ClientUnblocked { device_id, error }) => {
+                self.confirmed(device_id, NOT_UNBLOCKED_BY_SERVICE, error);
             }
             None => {
                 self.service_connected = false;
-                if !std::mem::take(&mut self.revoking).is_empty() {
-                    self.emit(HostEvent::Error(NOT_REVOKED_BY_SERVICE.into()));
+                for (_, warning) in std::mem::take(&mut self.unconfirmed) {
+                    self.emit(HostEvent::Error(warning.into()));
                 }
                 for id in std::mem::take(&mut self.service_sessions) {
                     self.emit(HostEvent::SessionEnded(id));
@@ -659,8 +736,9 @@ impl Sharing {
     }
 
     fn report_trusted(&mut self) {
-        let trusted = match self.with_trust(|trust| Ok(trust.list_trusted())) {
-            Ok(trusted) => trusted,
+        let lists = self.with_trust(|trust| Ok((trust.list_trusted(), trust.list_blocked())));
+        let (trusted, blocked) = match lists {
+            Ok(lists) => lists,
             Err(error) => {
                 return self.emit(HostEvent::Error(format!(
                     "Could not load trusted devices: {error}"
@@ -679,6 +757,12 @@ impl Sharing {
         if self.trusted.as_ref() != Some(&trusted) {
             self.trusted = Some(trusted.clone());
             self.emit(HostEvent::TrustedClients(trusted));
+        }
+        if self.blocked.as_ref() != Some(&blocked) {
+            self.blocked = Some(blocked.clone());
+            if let Some(events) = &self.blocked_events {
+                let _ = events.send(blocked);
+            }
         }
     }
 }
@@ -743,6 +827,31 @@ mod tests {
         while let Ok(Some(event)) = timeout(Duration::from_millis(500), events.recv()).await {
             assert!(!matches!(event, HostEvent::Error(_)), "{event:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn blocking_reports_the_list_and_warns_if_a_service_cannot_be_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app");
+        let trust = TrustStore::load(&app_dir).unwrap();
+        trust.add_trusted(&[7; 32], "laptop").unwrap();
+        let (bridge, mut events) = follow(dir.path(), || Some(ServiceState::Stopped));
+        let (sender, mut lists) = mpsc::unbounded_channel();
+        bridge.subscribe_blocked(sender);
+
+        bridge.block([7; 32], "laptop".into());
+        assert_eq!(error(&mut events).await, NOT_BLOCKED_BY_SERVICE);
+        let blocked = lists.recv().await.unwrap();
+        assert_eq!(blocked[0].name, "laptop");
+        let trust = TrustStore::load(&app_dir).unwrap();
+        assert!(trust.list_trusted().is_empty());
+        assert_eq!(trust.list_blocked(), blocked);
+
+        bridge.unblock(blocked[0].device_id.clone());
+        assert_eq!(error(&mut events).await, NOT_UNBLOCKED_BY_SERVICE);
+        assert!(lists.recv().await.unwrap().is_empty());
+        let trust = TrustStore::load(&app_dir).unwrap();
+        assert!(trust.list_blocked().is_empty());
     }
 
     #[tokio::test]
