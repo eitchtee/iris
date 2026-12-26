@@ -24,7 +24,7 @@ from the two peers cannot be compared directly.
 | Group | Client → host | Host → client | Either way |
 | --- | --- | --- | --- |
 | Session | `client_hello`, `auth_response`, `pair_request` | `server_hello`, `auth_challenge`, `pair_decision`, `auth_result` | |
-| Displays | `select_display`, `set_follow_mode`, `request_keyframe` | `display_list`, `display_changed` | |
+| Displays | `select_display`, `set_follow_mode`, `set_show_host_cursor`, `request_keyframe` | `display_list`, `display_changed` | |
 | Input | `set_input_mode`, `input_event` | | |
 | Clipboard | | | `clipboard_update` |
 | Audio | `set_host_audio_mute` | | |
@@ -98,6 +98,7 @@ Unknown bits are ignored.
 | 8 | `AUTO_GAME_MODE` (see [Automatic game mode](#automatic-game-mode)) |
 | 9 | `AUDIO` (see [Audio](#audio)) |
 | 10 | `HOST_AUDIO_MUTE` |
+| 11 | `HOST_CURSOR` (see [Host cursor](#host-cursor)) |
 
 ## Binary frames
 
@@ -188,6 +189,13 @@ generation in the same way. Clients should wait at least a second before they as
 
 `mouse_move_abs` repeats the `display_gen` of the frame the user was looking at. The host
 drops moves from older generations, so they cannot land on the wrong display.
+
+### Host cursor
+
+The video leaves the host's cursor out, because clients show their own. `set_show_host_cursor` has a
+boolean `show`: whether the host draws its cursor into the video, in its current shape. It needs
+`HOST_CURSOR`, applies only to the session that sent it, and stays on across display switches. A
+session starts with it off. Changing it starts no new generation.
 
 ## Audio
 

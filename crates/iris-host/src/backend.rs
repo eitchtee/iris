@@ -119,6 +119,10 @@ pub trait FrameSource {
     /// Moves on to another display, or to the same one after its geometry changed. The next frame
     /// is a whole picture of it, even if nothing on it changes.
     fn switch_display(&mut self, display: &DisplayInfo) -> Result<(), String>;
+
+    /// Whether frames include the machine's own cursor, on this display and later ones. They don't
+    /// at first.
+    fn set_show_cursor(&mut self, _show: bool) {}
 }
 
 /// Shares the real screen, clipboard, keyboard and mouse.
@@ -178,7 +182,8 @@ impl HostBackend for LiveHostBackend {
         let mut all = Capabilities::AUTO_FOLLOW
             | Capabilities::AUTO_GAME_MODE
             | Capabilities::AUDIO
-            | Capabilities::HOST_AUDIO_MUTE;
+            | Capabilities::HOST_AUDIO_MUTE
+            | Capabilities::HOST_CURSOR;
         if self.set_clipboard.is_some() {
             all = all | Capabilities::CLIPBOARD;
         }
@@ -278,6 +283,10 @@ impl FrameSource for ScreenCapturer {
 
     fn switch_display(&mut self, display: &DisplayInfo) -> Result<(), String> {
         ScreenCapturer::switch_display(self, &display.id)
+    }
+
+    fn set_show_cursor(&mut self, show: bool) {
+        ScreenCapturer::set_show_cursor(self, show);
     }
 }
 

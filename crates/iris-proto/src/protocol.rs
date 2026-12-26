@@ -25,6 +25,7 @@ impl Capabilities {
     pub const AUTO_GAME_MODE: Self = Self(1 << 8);
     pub const AUDIO: Self = Self(1 << 9);
     pub const HOST_AUDIO_MUTE: Self = Self(1 << 10);
+    pub const HOST_CURSOR: Self = Self(1 << 11);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -135,6 +136,10 @@ pub enum ControlMessage {
     /// Silence the host's own speakers. Clients still get the sound.
     SetHostAudioMute {
         muted: bool,
+    },
+    /// Draw the host's own cursor into this client's video.
+    SetShowHostCursor {
+        show: bool,
     },
 
     Ping {
@@ -475,6 +480,10 @@ mod tests {
             (
                 ControlMessage::SetHostAudioMute { muted: true },
                 json!({"type": "set_host_audio_mute", "muted": true}),
+            ),
+            (
+                ControlMessage::SetShowHostCursor { show: true },
+                json!({"type": "set_show_host_cursor", "show": true}),
             ),
             (
                 ControlMessage::Ping { client_ts_us: 5 },

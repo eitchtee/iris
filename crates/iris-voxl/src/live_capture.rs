@@ -83,6 +83,7 @@ pub struct CapturedFrame {
     pub timestamp_us: u64,
 }
 
+#[derive(Clone)]
 struct Picture {
     width: usize,
     height: usize,
@@ -94,6 +95,7 @@ struct Picture {
 pub struct ScreenCapturer {
     /// `None` after a failed switch.
     source: Option<platform::Source>,
+    show_cursor: bool,
     started: Instant,
 }
 
@@ -102,6 +104,7 @@ impl ScreenCapturer {
     pub fn new(display_id: &str) -> Result<Self, String> {
         Ok(Self {
             source: Some(platform::Source::open(display_id)?),
+            show_cursor: false,
             started: Instant::now(),
         })
     }
@@ -111,8 +114,22 @@ impl ScreenCapturer {
     pub fn switch_display(&mut self, display_id: &str) -> Result<(), String> {
         // First, because Windows doesn't let one process capture a display twice.
         self.source = None;
-        self.source = Some(platform::Source::open(display_id)?);
+        let source = self.source.insert(platform::Source::open(display_id)?);
+        if self.show_cursor {
+            source.set_show_cursor(true);
+        }
         Ok(())
+    }
+
+    /// Whether pictures include the machine's own cursor, on this display and later ones. They
+    /// don't at first.
+    pub fn set_show_cursor(&mut self, show: bool) {
+        if std::mem::replace(&mut self.show_cursor, show) == show {
+            return;
+        }
+        if let Some(source) = &mut self.source {
+            source.set_show_cursor(show);
+        }
     }
 
     /// The display as it is now. `None` if it didn't change for a moment.
@@ -140,6 +157,13 @@ fn fit(width: usize, height: usize) -> (usize, usize) {
         return (width, height);
     }
     ((w * scale) as usize & !1, (h * scale) as usize & !1)
+}
+
+/// Which of the `len` rows or columns of a cursor that starts at `at` are inside a picture with
+/// `side` of them.
+#[cfg(any(target_os = "windows", test))]
+fn inside(at: i32, len: i32, side: i32) -> std::ops::Range<i32> {
+    (-at).clamp(0, len)..(side - at).clamp(0, len)
 }
 
 /// Copies BGRA rows of `pitch` bytes to `out`, without padding and turned clockwise by `turns`
@@ -200,12 +224,17 @@ mod platform {
         IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     };
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC,
-        SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, GetObjectW,
+        ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ,
+        SRCCOPY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HCURSOR,
+        HICON, ICONINFO,
     };
 
-    use super::{copy_turned, fit, Picture, Pixels, Pool, WAIT};
+    use super::{copy_turned, fit, inside, Picture, Pixels, Pool, WAIT};
     use crate::displays::{list_displays, PhysicalPixels};
     use crate::hw_encoder::prioritize;
     use crate::win::capture::{open_dup, Dup};
@@ -229,6 +258,172 @@ mod platform {
         last: Option<Pixels>,
         looked: Instant,
         pool: Pool,
+        show_cursor: bool,
+        /// The last picture, without a cursor, and the cursor that was drawn on it.
+        clean: Option<Picture>,
+        drawn: Option<Cursor>,
+        scratch: Option<Scratch>,
+    }
+
+    /// Where the cursor is on the desktop, and its shape.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Cursor {
+        shape: HCURSOR,
+        x: i32,
+        y: i32,
+    }
+
+    impl Cursor {
+        /// `None` while it is hidden or on another display.
+        fn on(display: &DisplayInfo) -> Option<Self> {
+            let _dpi = PhysicalPixels::enter();
+            let mut info = CURSORINFO {
+                cbSize: size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            // Fails while a desktop shows that this process may not see.
+            unsafe { GetCursorInfo(&mut info) }.ok()?;
+            let (x, y) = (info.ptScreenPos.x, info.ptScreenPos.y);
+            let here = (display.x..display.x + display.width as i32).contains(&x)
+                && (display.y..display.y + display.height as i32).contains(&y);
+            let shown = info.flags.0 & CURSOR_SHOWING.0 != 0 && !info.hCursor.is_invalid();
+            (here && shown).then_some(Self {
+                shape: info.hCursor,
+                x,
+                y,
+            })
+        }
+    }
+
+    /// A small bitmap that GDI can draw on.
+    struct Scratch {
+        dc: HDC,
+        bitmap: HBITMAP,
+        old: HGDIOBJ,
+        bits: *mut u8,
+        width: i32,
+        height: i32,
+    }
+
+    impl Scratch {
+        fn new(width: i32, height: i32) -> windows::core::Result<Self> {
+            let mut bits = std::ptr::null_mut();
+            unsafe {
+                let info = bitmap_info(width, height);
+                let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+                let dc = CreateCompatibleDC(None);
+                Ok(Self {
+                    dc,
+                    bitmap,
+                    old: SelectObject(dc, bitmap.into()),
+                    bits: bits.cast(),
+                    width,
+                    height,
+                })
+            }
+        }
+
+        fn pixels(&mut self) -> &mut [u8] {
+            let len = (self.width * self.height * 4) as usize;
+            // SAFETY: the bitmap has this size and lives as long as this.
+            unsafe {
+                let _ = GdiFlush();
+                std::slice::from_raw_parts_mut(self.bits, len)
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.dc, self.old);
+                let _ = DeleteObject(self.bitmap.into());
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+
+    fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+        BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                // Top row first.
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The size of a cursor and its hotspot.
+    fn measure(shape: HCURSOR) -> windows::core::Result<((i32, i32), (i32, i32))> {
+        let mut icon = ICONINFO::default();
+        let mut mask = BITMAP::default();
+        unsafe {
+            GetIconInfo(HICON(shape.0), &mut icon)?;
+            let size = size_of::<BITMAP>() as i32;
+            let got = GetObjectW(icon.hbmMask.into(), size, Some((&raw mut mask).cast()));
+            let _ = DeleteObject(icon.hbmMask.into());
+            if icon.hbmColor.is_invalid() {
+                // Without colours, the mask has a second image below the first.
+                mask.bmHeight /= 2;
+            } else {
+                let _ = DeleteObject(icon.hbmColor.into());
+            }
+            if got == 0 || mask.bmWidth <= 0 || mask.bmHeight <= 0 {
+                return Err(E_UNEXPECTED.into());
+            }
+        }
+        let hotspot = (icon.xHotspot as i32, icon.yHotspot as i32);
+        Ok(((mask.bmWidth, mask.bmHeight), hotspot))
+    }
+
+    /// Draws a cursor whose hotspot is at `at` on BGRA rows of `width` pixels, which show the
+    /// display at `scale`. GDI draws on a copy of what is below the cursor, so shapes that invert
+    /// the screen, such as the text cursor, look as they do on the machine itself.
+    fn draw_cursor(
+        shape: HCURSOR,
+        at: (i32, i32),
+        scale: f64,
+        out: &mut [u8],
+        width: usize,
+        scratch: &mut Option<Scratch>,
+    ) -> windows::core::Result<()> {
+        let (size, hotspot) = measure(shape)?;
+        let scaled = |n: i32| (n as f64 * scale).round() as i32;
+        let (w, h) = (scaled(size.0).max(1), scaled(size.1).max(1));
+        let (left, top) = (scaled(at.0 - hotspot.0), scaled(at.1 - hotspot.1));
+
+        let scratch = match scratch {
+            Some(s) if (s.width, s.height) == (w, h) => s,
+            stale => stale.insert(Scratch::new(w, h)?),
+        };
+        let columns = inside(left, w, width as i32);
+        let rows = inside(top, h, (out.len() / (width * 4)) as i32);
+        if columns.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let len = columns.len() * 4;
+        // Where each row starts in the scratch bitmap and in the picture.
+        let starts = rows.map(|y| {
+            let from = (y * w + columns.start) as usize * 4;
+            let to = (top + y) as usize * width + (left + columns.start) as usize;
+            (from, to * 4)
+        });
+        let pixels = scratch.pixels();
+        for (small, big) in starts.clone() {
+            pixels[small..][..len].copy_from_slice(&out[big..][..len]);
+        }
+        unsafe { DrawIconEx(scratch.dc, 0, 0, HICON(shape.0), w, h, 0, None, DI_NORMAL)? };
+        let pixels = scratch.pixels();
+        for (small, big) in starts {
+            out[big..][..len].copy_from_slice(&pixels[small..][..len]);
+        }
+        Ok(())
     }
 
     impl Source {
@@ -246,6 +441,10 @@ mod platform {
                 last: None,
                 looked: Instant::now(),
                 pool: Pool::default(),
+                show_cursor: false,
+                clean: None,
+                drawn: None,
+                scratch: None,
             };
             if let Err(e) = source.duplicate() {
                 log::info!("capturing {display_id} with GDI: {e}");
@@ -280,7 +479,48 @@ mod platform {
             Ok(())
         }
 
+        pub fn set_show_cursor(&mut self, show: bool) {
+            self.show_cursor = show;
+        }
+
+        /// The next picture, which is the last one again if only the cursor changed.
         pub fn next(&mut self) -> Result<Option<Picture>, String> {
+            let fresh = self.next_clean()?;
+            let cursor = self
+                .show_cursor
+                .then(|| Cursor::on(&self.display))
+                .flatten();
+            if fresh.is_none() && cursor == self.drawn {
+                return Ok(None);
+            }
+            if fresh.is_some() {
+                self.clean = fresh;
+            }
+            let Some(clean) = &self.clean else {
+                return Ok(None);
+            };
+            self.drawn = cursor;
+            let Some(cursor) = cursor else {
+                return Ok(Some(clean.clone()));
+            };
+            let at = (cursor.x - self.display.x, cursor.y - self.display.y);
+            let scale = clean.width as f64 / self.display.width as f64;
+            let scratch = &mut self.scratch;
+            let bgra = self.pool.pixels(clean.bgra.len(), |out| {
+                out.copy_from_slice(&clean.bgra);
+                // Programs may destroy their cursor at any time.
+                if let Err(e) = draw_cursor(cursor.shape, at, scale, out, clean.width, scratch) {
+                    log::debug!("cannot draw the cursor: {e}");
+                }
+            });
+            Ok(Some(Picture {
+                bgra,
+                ..clean.clone()
+            }))
+        }
+
+        /// Waits for a picture without the cursor. Returns early with `None` when the mouse moves.
+        fn next_clean(&mut self) -> Result<Option<Picture>, String> {
             // Without this, GDI would keep showing the desktop it started on.
             if is_running_as_system() && win_desktop::follow_input_desktop() == Ok(true) {
                 log::info!("the input desktop changed");
@@ -419,19 +659,7 @@ mod platform {
         let _dpi = PhysicalPixels::enter();
         let (from_w, from_h) = (display.width as usize, display.height as usize);
         let (width, height) = fit(from_w, from_h);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                // Top row first.
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let info = bitmap_info(width as i32, height as i32);
         let mut bits = std::ptr::null_mut();
         unsafe {
             let screen = GetDC(None);
@@ -497,13 +725,78 @@ mod platform {
         };
         use windows::Win32::Graphics::Gdi::{PatBlt, BLACKNESS, WHITENESS};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_POPUP, WS_VISIBLE,
+            CreateWindowExW, DestroyWindow, LoadCursorW, IDC_ARROW, IDC_IBEAM, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
         };
 
         use super::*;
         use crate::encoder_trait::{EncoderConfig, Frame, FrameFormat, Plane, VideoEncoder};
         use crate::hw_encoder::MediaFoundationEncoder;
+
+        #[test]
+        fn cursors_are_drawn_around_their_hotspot_and_clipped() {
+            const SIDE: usize = 200;
+            let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap();
+            let beam = unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap();
+            let mut scratch = None;
+            // The bounds of what changed on a grey level: left, top, right, bottom.
+            let mut draw = |shape, at, scale, grey: u8| {
+                let mut out = vec![grey; SIDE * SIDE * 4];
+                draw_cursor(shape, at, scale, &mut out, SIDE, &mut scratch).unwrap();
+                let changed = out
+                    .chunks(4)
+                    .enumerate()
+                    .filter(|(_, p)| p[..3].iter().any(|c| c.abs_diff(grey) > 64))
+                    .map(|(i, _)| ((i % SIDE) as i32, (i / SIDE) as i32));
+                changed.fold(None, |b, (x, y)| {
+                    let (l, t, r, b) = b.unwrap_or((x, y, x, y));
+                    Some((l.min(x), t.min(y), r.max(x), b.max(y)))
+                })
+            };
+            let near = |a: i32, b: i32| (a - b).abs() <= 3;
+
+            // The tip of the arrow is its hotspot.
+            let whole = draw(arrow, (60, 70), 1.0, 128).unwrap();
+            assert!(near(whole.0, 60) && near(whole.1, 70), "{whole:?}");
+            // Text cursors invert the screen and are around their hotspot.
+            for grey in [0, 255] {
+                let seen = draw(beam, (100, 100), 1.0, grey).expect("a visible text cursor");
+                assert!(seen.0 <= 100 && seen.2 >= 100, "{seen:?}");
+                assert!(seen.1 < 100 && seen.3 > 100, "{seen:?}");
+            }
+            // At half the size, everything is half as far from the origin.
+            let half = draw(arrow, (60, 70), 0.5, 128).unwrap();
+            assert!(near(half.0, 30) && near(half.1, 35), "{half:?}");
+            assert!(near(half.3 - half.1, (whole.3 - whole.1) / 2), "{half:?}");
+            // Only what is on the picture shows, also at its last pixel.
+            let edge = SIDE as i32 - 1;
+            let corner = draw(arrow, (edge - 4, edge - 4), 1.0, 128).unwrap();
+            assert!(near(corner.0, edge - 4) && corner.3 == edge, "{corner:?}");
+            draw(arrow, (edge, edge), 1.0, 128);
+            draw(beam, (0, 0), 1.0, 0);
+            assert_eq!(draw(arrow, (-500, 0), 1.0, 128), None);
+        }
+
+        /// Without moving the user's mouse.
+        #[test]
+        #[ignore = "needs a desktop that is not locked, with the cursor showing"]
+        fn the_cursor_comes_and_goes_on_a_still_picture() {
+            let displays = list_displays().unwrap();
+            let display = displays.iter().find(|d| Cursor::on(d).is_some());
+            let mut source = Source::open(&display.expect("a cursor").id).unwrap();
+            let mut next = |show| {
+                source.set_show_cursor(show);
+                let picture = (0..40).find_map(|_| source.next().unwrap());
+                (picture.expect("a picture"), source.drawn)
+            };
+            assert_eq!(next(false).1, None);
+            let (with, drawn) = next(true);
+            println!("{drawn:?}");
+            assert!(drawn.is_some());
+            let (without, drawn) = next(false);
+            assert_eq!(drawn, None);
+            assert!(*with.bgra != *without.bgra);
+        }
 
         #[test]
         #[ignore = "needs a desktop that is not locked, on which something moves"]
@@ -863,7 +1156,7 @@ mod platform {
                     });
                     cfg.setPixelFormat(kCVPixelFormatType_32BGRA);
                     cfg.setColorSpaceName(&*(kCGColorSpaceSRGB as *const CFString));
-                    // Clients show their own pointer.
+                    // Clients show their own pointer, unless they ask for this one.
                     cfg.setShowsCursor(false);
                     cfg.setCaptureResolution(SCCaptureResolutionType::Best);
                 },
@@ -878,6 +1171,11 @@ mod platform {
                 },
             )?;
             Ok(Self { latest, stream })
+        }
+
+        pub fn set_show_cursor(&mut self, show: bool) {
+            self.stream
+                .reconfigure(|cfg| unsafe { cfg.setShowsCursor(show) });
         }
 
         pub fn next(&mut self) -> Result<Option<Picture>, String> {
@@ -946,6 +1244,8 @@ mod platform {
             Err("screen capture is not supported on this OS".into())
         }
 
+        pub fn set_show_cursor(&mut self, _: bool) {}
+
         pub fn next(&mut self) -> Result<Option<super::Picture>, String> {
             std::thread::sleep(super::WAIT);
             Ok(None)
@@ -966,6 +1266,16 @@ mod tests {
         assert_eq!(fit(7680, 4320), (4096, 2304));
         let (w, h) = fit(4096, 4096);
         assert!(w == h && w * h <= 4096 * 2304 && w > 3000, "{w}x{h}");
+    }
+
+    #[test]
+    fn cursors_are_cut_off_at_the_edges() {
+        assert_eq!(inside(10, 32, 100), 0..32);
+        assert_eq!(inside(-5, 32, 100), 5..32);
+        assert_eq!(inside(90, 32, 100), 0..10);
+        assert_eq!(inside(-5, 32, 10), 5..15);
+        assert!(inside(-32, 32, 100).is_empty());
+        assert!(inside(100, 32, 100).is_empty());
     }
 
     #[test]
