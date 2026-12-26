@@ -270,21 +270,17 @@ struct Blit {
 }
 
 impl Blit {
-    /// Turns clockwise by `turns` quarters. `size` is that of the result, which leaves out what
-    /// is beyond it instead of scaling.
+    /// Turns clockwise by `turns` quarters. Takes the top left `shown` pixels, and scales them to
+    /// `size` if that is not what they have once turned.
     fn new(
         gpu: &Gpu,
         from: &ID3D11Texture2D,
+        (width, height): (u32, u32),
         turns: usize,
         size: (u32, u32),
     ) -> Result<Self, String> {
         let video: ID3D11VideoDevice = gpu.device.cast().context("ID3D11VideoDevice")?;
         let context: ID3D11VideoContext = gpu.context.cast().context("ID3D11VideoContext")?;
-        let (width, height) = if turns % 2 == 0 {
-            size
-        } else {
-            (size.1, size.0)
-        };
         let rate = DXGI_RATIONAL {
             Numerator: 60,
             Denominator: 1,
@@ -399,6 +395,8 @@ struct Slot {
 pub(crate) struct Screen {
     gpu: Arc<Gpu>,
     size: (u32, u32),
+    /// The size of its pictures. Both sides are even.
+    picture_size: (u32, u32),
     /// Where images land before they are turned, on displays that need it.
     turn: Option<(ID3D11Texture2D, Blit, ID3D11VideoProcessorOutputView)>,
     /// The display without a cursor.
@@ -413,8 +411,14 @@ pub(crate) struct Screen {
 }
 
 impl Screen {
-    /// For images of `size`, which the display shows turned clockwise by `turns` quarters.
-    pub(crate) fn new(gpu: Arc<Gpu>, size: (u32, u32), turns: usize) -> Result<Self, String> {
+    /// For images of `size`, which the display shows turned clockwise by `turns` quarters. Pictures
+    /// are upright and scaled to `picture_size`.
+    pub(crate) fn new(
+        gpu: Arc<Gpu>,
+        size: (u32, u32),
+        turns: usize,
+        picture_size: (u32, u32),
+    ) -> Result<Self, String> {
         let bgra = |size| gpu.texture(size, DXGI_FORMAT_B8G8R8A8_UNORM, |_| {});
         let shown = if turns % 2 == 0 {
             size
@@ -427,15 +431,18 @@ impl Screen {
             None
         } else {
             let landing = bgra(size)?;
-            let blit = Blit::new(&gpu, &landing, turns, shown)?;
+            let blit = Blit::new(&gpu, &landing, size, turns, shown)?;
             let target = blit.target(&clean)?;
             Some((landing, blit, target))
         };
         // An odd last row or column is left out.
-        let convert = Blit::new(&gpu, &composed, 0, (shown.0 & !1, shown.1 & !1))?;
+        let even = |(width, height): (u32, u32)| (width & !1, height & !1);
+        let picture_size = even(picture_size);
+        let convert = Blit::new(&gpu, &composed, even(shown), 0, picture_size)?;
         Ok(Self {
             gpu,
             size: shown,
+            picture_size,
             turn,
             clean,
             seen: false,
@@ -449,6 +456,10 @@ impl Screen {
     /// Width and height as the display shows them.
     pub(crate) fn size(&self) -> (usize, usize) {
         (self.size.0 as usize, self.size.1 as usize)
+    }
+
+    pub(crate) fn picture_size(&self) -> (u32, u32) {
+        self.picture_size
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -496,8 +507,8 @@ impl Screen {
             self.convert.run(&slot.target)?;
             slot.texture.clone()
         } else {
-            let even = (self.size.0 & !1, self.size.1 & !1);
-            let texture = self.gpu.texture(even, DXGI_FORMAT_NV12, |_| {})?;
+            let size = self.picture_size;
+            let texture = self.gpu.texture(size, DXGI_FORMAT_NV12, |_| {})?;
             let target = self.convert.target(&texture)?;
             self.convert.run(&target)?;
             if self.slots.len() < PICTURES {

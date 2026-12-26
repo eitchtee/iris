@@ -38,6 +38,9 @@ impl Capabilities {
     /// Video, sound and mouse movement can also go over QUIC, on the UDP port with the number of the
     /// TCP one.
     pub const QUIC_MEDIA: Self = Self(1 << 14);
+    /// The host can stream at other resolutions, for clients that ask with
+    /// [`ControlMessage::SetStreamQuality`].
+    pub const STREAM_QUALITY: Self = Self(1 << 15);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -129,6 +132,11 @@ pub enum ControlMessage {
     /// for hosts with [`Capabilities::QUIC_MEDIA`].
     SetMediaTransport {
         transport: MediaTransport,
+    },
+    /// How much of the display's resolution the video keeps. Only for hosts with
+    /// [`Capabilities::STREAM_QUALITY`].
+    SetStreamQuality {
+        quality: StreamQuality,
     },
 
     SetInputMode {
@@ -354,6 +362,18 @@ pub enum MediaTransport {
     Quic,
 }
 
+/// How much of the display's resolution the video keeps. It is never scaled up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamQuality {
+    /// The fastest.
+    #[default]
+    Balanced,
+    Sharp,
+    /// All of it, as far as the video codecs can hold it.
+    Native,
+}
+
 /// Bytes as standard padded base64, checking the length of fixed-size arrays.
 mod base64_bytes {
     use base64::{prelude::BASE64_STANDARD, Engine};
@@ -477,6 +497,24 @@ mod tests {
                     transport: MediaTransport::Quic,
                 },
                 json!({"type": "set_media_transport", "transport": "quic"}),
+            ),
+            (
+                ControlMessage::SetStreamQuality {
+                    quality: StreamQuality::Balanced,
+                },
+                json!({"type": "set_stream_quality", "quality": "balanced"}),
+            ),
+            (
+                ControlMessage::SetStreamQuality {
+                    quality: StreamQuality::Sharp,
+                },
+                json!({"type": "set_stream_quality", "quality": "sharp"}),
+            ),
+            (
+                ControlMessage::SetStreamQuality {
+                    quality: StreamQuality::Native,
+                },
+                json!({"type": "set_stream_quality", "quality": "native"}),
             ),
             (
                 ControlMessage::RequestKeyframe,

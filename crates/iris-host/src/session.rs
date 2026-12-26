@@ -21,8 +21,8 @@ use iris_proto::{
     frame::BinaryFrame,
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DesktopState,
-        DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, ServerHello, VideoCodec,
-        PROTOCOL_VERSION,
+        DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, ServerHello, StreamQuality,
+        VideoCodec, PROTOCOL_VERSION,
     },
 };
 use iris_voxl::{
@@ -476,6 +476,7 @@ struct Show {
     cursor: bool,
     /// As the client asked.
     codec: VideoCodec,
+    quality: StreamQuality,
 }
 
 /// The threads that capture and encode. They end when this is dropped.
@@ -504,6 +505,7 @@ struct Session {
     show_cursor: bool,
     /// What the client asked for.
     codec: VideoCodec,
+    quality: StreamQuality,
     follow: FollowController,
     mouse_grab: MouseGrabDetector,
     cursor_shape: CursorShapeTracker,
@@ -583,6 +585,7 @@ impl Session {
             stream: None,
             show_cursor: false,
             codec: VideoCodec::H264,
+            quality: StreamQuality::default(),
             follow: FollowController::default(),
             mouse_grab: MouseGrabDetector::default(),
             cursor_shape: CursorShapeTracker::default(),
@@ -743,6 +746,7 @@ impl Session {
             generation,
             cursor: self.show_cursor,
             codec: self.codec,
+            quality: self.quality,
         };
         if let Some(stream) = &mut self.stream {
             match stream.show.send(show) {
@@ -865,6 +869,12 @@ impl Session {
                 }
                 _ => {}
             },
+            ControlMessage::SetStreamQuality { quality } => {
+                if quality != self.quality {
+                    self.quality = quality;
+                    self.restart_stream()?;
+                }
+            }
             ControlMessage::SetMediaTransport { transport } => {
                 if transport == MediaTransport::Tcp {
                     self.detach_quic()?;
@@ -911,6 +921,7 @@ impl Session {
                         generation: self.generation.load(Ordering::Relaxed),
                         cursor: show,
                         codec: self.codec,
+                        quality: self.quality,
                     });
                 }
             }
@@ -1086,6 +1097,7 @@ fn capture(
     let _close = Close(mailbox);
     let mut source = backend.open_display(&show.display)?;
     source.set_show_cursor(show.cursor);
+    source.set_quality(show.quality)?;
     let mut last: Option<CapturedFrame> = None;
     let mut due = Instant::now();
     while !mailbox.slot.lock().closed {
@@ -1101,6 +1113,10 @@ fn capture(
             if next.display != show.display {
                 last = None;
                 source.switch_display(&next.display)?;
+            }
+            if next.quality != show.quality {
+                last = None;
+                source.set_quality(next.quality)?;
             }
             if next.cursor != show.cursor {
                 source.set_show_cursor(next.cursor);
@@ -1429,6 +1445,7 @@ mod tests {
             generation,
             cursor: false,
             codec,
+            quality: StreamQuality::default(),
         }
     }
 
@@ -1608,6 +1625,7 @@ mod live_tests {
                     generation: 1,
                     cursor: false,
                     codec: VideoCodec::H264,
+                    quality: StreamQuality::default(),
                 };
                 let (backend, out) = (&backend, out.downgrade());
                 let runtime = runtime.handle();

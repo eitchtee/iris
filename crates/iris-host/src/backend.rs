@@ -11,6 +11,7 @@ use iris_proto::{
     frame::BinaryFrame,
     protocol::{
         Capabilities, ClipboardContent, CursorShape, DesktopState, DisplayInfo, InputEvent,
+        StreamQuality,
     },
 };
 use iris_voxl::{
@@ -131,6 +132,13 @@ pub trait FrameSource {
     /// Whether frames include the machine's own cursor, on this display and later ones. They don't
     /// at first.
     fn set_show_cursor(&mut self, _show: bool) {}
+
+    /// How much of the resolution frames keep, on this display and later ones. At first it is
+    /// [`StreamQuality::Balanced`]. After a change, the next frame is a whole picture, even if
+    /// nothing on the display changes.
+    fn set_quality(&mut self, _quality: StreamQuality) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Shares the real screen, clipboard, keyboard and mouse.
@@ -205,7 +213,7 @@ impl HostBackend for LiveHostBackend {
             all = all | Capabilities::HEVC;
         }
         if cfg!(any(windows, target_os = "macos")) {
-            all = all | Capabilities::CURSOR_SHAPE;
+            all = all | Capabilities::CURSOR_SHAPE | Capabilities::STREAM_QUALITY;
         }
         #[cfg(windows)]
         if iris_voxl::win_desktop::is_running_as_system() {
@@ -317,6 +325,10 @@ impl FrameSource for ScreenCapturer {
 
     fn set_show_cursor(&mut self, show: bool) {
         ScreenCapturer::set_show_cursor(self, show);
+    }
+
+    fn set_quality(&mut self, quality: StreamQuality) -> Result<(), String> {
+        ScreenCapturer::set_quality(self, quality)
     }
 }
 

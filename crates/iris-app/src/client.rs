@@ -59,7 +59,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::HOST_AUDIO_MUTE.0
         | Capabilities::HOST_CURSOR.0
         | Capabilities::CURSOR_SHAPE.0
-        | Capabilities::QUIC_MEDIA.0,
+        | Capabilities::QUIC_MEDIA.0
+        | Capabilities::STREAM_QUALITY.0,
 );
 
 #[derive(Debug, Clone)]
@@ -148,6 +149,8 @@ pub enum ClientCommand {
     SetVideoCodec(VideoCodec),
     /// Applies at once. Hosts without [`Capabilities::QUIC_MEDIA`] stay with TCP.
     SetMediaTransport(MediaTransportPref),
+    /// Not sent to hosts without [`Capabilities::STREAM_QUALITY`].
+    SetStreamQuality(StreamQuality),
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -249,8 +252,8 @@ impl IrisClient {
     }
 
     /// Commands sent before `Connected` or after the end are ignored. While reconnecting, only
-    /// the choice of display, follow mode, input mode, muted host speakers, host cursor, codec and
-    /// transport is kept.
+    /// the choice of display, follow mode, input mode, muted host speakers, host cursor, codec,
+    /// quality and transport is kept.
     pub fn send(&self, command: ClientCommand) {
         let _ = self.commands.send(command);
     }
@@ -271,6 +274,7 @@ struct Choices {
     host_audio_muted: Option<bool>,
     show_host_cursor: Option<bool>,
     video_codec: Option<VideoCodec>,
+    stream_quality: Option<StreamQuality>,
     /// Followed by [`quic::run`].
     media_transport: watch::Sender<MediaTransportPref>,
 }
@@ -284,6 +288,7 @@ impl Choices {
             ClientCommand::SetHostAudioMute(muted) => self.host_audio_muted = Some(*muted),
             ClientCommand::SetShowHostCursor(show) => self.show_host_cursor = Some(*show),
             ClientCommand::SetVideoCodec(codec) => self.video_codec = Some(*codec),
+            ClientCommand::SetStreamQuality(quality) => self.stream_quality = Some(*quality),
             ClientCommand::SetMediaTransport(pref) => {
                 self.media_transport.send_replace(*pref);
             }
@@ -298,6 +303,7 @@ impl Choices {
         let mute = self.host_audio_muted.map(ClientCommand::SetHostAudioMute);
         let cursor = self.show_host_cursor.map(ClientCommand::SetShowHostCursor);
         let codec = self.video_codec.map(ClientCommand::SetVideoCodec);
+        let quality = self.stream_quality.map(ClientCommand::SetStreamQuality);
         display
             .into_iter()
             .chain(follow)
@@ -305,6 +311,7 @@ impl Choices {
             .chain(mute)
             .chain(cursor)
             .chain(codec)
+            .chain(quality)
     }
 }
 
@@ -686,6 +693,7 @@ fn understands(host: Capabilities, command: &ClientCommand) -> bool {
     match command {
         ClientCommand::SetVideoCodec(_) => host.contains(Capabilities::HEVC),
         ClientCommand::SetMediaTransport(_) => host.contains(Capabilities::QUIC_MEDIA),
+        ClientCommand::SetStreamQuality(_) => host.contains(Capabilities::STREAM_QUALITY),
         _ => true,
     }
 }
@@ -764,6 +772,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SetHostAudioMute(muted) => ControlMessage::SetHostAudioMute { muted },
         ClientCommand::SetShowHostCursor(show) => ControlMessage::SetShowHostCursor { show },
         ClientCommand::SetVideoCodec(codec) => ControlMessage::SetVideoCodec { codec },
+        ClientCommand::SetStreamQuality(quality) => ControlMessage::SetStreamQuality { quality },
         ClientCommand::SetMediaTransport(pref) => ControlMessage::SetMediaTransport {
             transport: match pref {
                 MediaTransportPref::Tcp => MediaTransport::Tcp,
@@ -1337,10 +1346,14 @@ mod tests {
         let ask = ControlMessage::SetVideoCodec {
             codec: VideoCodec::Hevc,
         };
+        let sharp = ControlMessage::SetStreamQuality {
+            quality: StreamQuality::Sharp,
+        };
         let keyframe = ControlMessage::RequestKeyframe;
         let (client, mut events) = host.connect(None);
         let mut socket = host.admit(&mut events).await;
         client.send(ClientCommand::SetVideoCodec(VideoCodec::Hevc));
+        client.send(ClientCommand::SetStreamQuality(StreamQuality::Sharp));
         let tcp = ClientCommand::SetMediaTransport(MediaTransportPref::Tcp);
         client.send(tcp);
         client.send(ClientCommand::RequestKeyframe);
@@ -1350,6 +1363,7 @@ mod tests {
         let old = host.capabilities;
         for (capabilities, expected) in [
             (old | Capabilities::HEVC, vec![&ask, &ask, &keyframe]),
+            (old | Capabilities::STREAM_QUALITY, vec![&sharp, &keyframe]),
             (old, vec![&keyframe]),
         ] {
             host.capabilities = capabilities;

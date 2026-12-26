@@ -24,7 +24,7 @@ use iris_proto::{
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, CursorShape,
         DesktopState, DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, MouseButton,
-        VideoCodec, PROTOCOL_VERSION, QUIC_ALPN, QUIC_ATTACHED,
+        StreamQuality, VideoCodec, PROTOCOL_VERSION, QUIC_ALPN, QUIC_ATTACHED,
     },
 };
 use iris_voxl::{
@@ -70,6 +70,8 @@ struct TestBackend {
     audio: Mutex<Vec<mpsc::Sender<BinaryFrame>>>,
     /// What capturing was told about the cursor, and the display it was on.
     cursor: Arc<Mutex<Vec<(String, bool)>>>,
+    /// The qualities that capturing was told, and the display it was on.
+    qualities: Arc<Mutex<Vec<(String, StreamQuality)>>>,
 }
 
 fn display(id: &str, width: u32) -> DisplayInfo {
@@ -107,6 +109,7 @@ impl HostBackend for TestBackend {
             unseen: Some(display.clone()),
             display: display.clone(),
             cursor: self.cursor.clone(),
+            qualities: self.qualities.clone(),
         }))
     }
 
@@ -164,11 +167,13 @@ impl HostBackend for TestBackend {
 }
 
 /// A display on which nothing changes, so it has only one frame each time it is opened.
-/// Showing the cursor or not makes another.
+/// Showing the cursor or not makes another, and so does a quality, of which `Native` has twice the
+/// size.
 struct StillSource {
     unseen: Option<DisplayInfo>,
     display: DisplayInfo,
     cursor: Arc<Mutex<Vec<(String, bool)>>>,
+    qualities: Arc<Mutex<Vec<(String, StreamQuality)>>>,
 }
 
 impl FrameSource for StillSource {
@@ -200,6 +205,18 @@ impl FrameSource for StillSource {
     fn set_show_cursor(&mut self, show: bool) {
         self.unseen = Some(self.display.clone());
         self.cursor.lock().push((self.display.id.clone(), show));
+    }
+
+    fn set_quality(&mut self, quality: StreamQuality) -> Result<(), String> {
+        let mut display = self.display.clone();
+        if quality == StreamQuality::Native {
+            display.width *= 2;
+            display.height *= 2;
+        }
+        self.unseen = Some(display);
+        let told = (self.display.id.clone(), quality);
+        self.qualities.lock().push(told);
+        Ok(())
     }
 }
 
@@ -1106,6 +1123,37 @@ async fn clients_choose_the_codec() {
         unreachable!()
     };
     assert_eq!(codec, hevc);
+}
+
+#[tokio::test]
+async fn clients_choose_the_quality() {
+    let f = start().await;
+    *f.backend.big.lock() = true;
+    let (mut client, _) = Client::paired(&f).await;
+    let display_id = "big".into();
+    client
+        .send(ControlMessage::SelectDisplay { display_id })
+        .await;
+    while client.video().await != (true, 2) {}
+
+    // A repeated choice changes nothing, or the generation would be another.
+    for (quality, display_gen) in [
+        (StreamQuality::Native, 3),
+        (StreamQuality::Sharp, 4),
+        (StreamQuality::Balanced, 5),
+    ] {
+        for _ in 0..2 {
+            client
+                .send(ControlMessage::SetStreamQuality { quality })
+                .await;
+        }
+        // Nothing in the old size goes out as a part of the new generation.
+        assert_eq!(client.video().await, (true, display_gen));
+        let told = f.backend.qualities.lock().last().cloned();
+        assert_eq!(told, Some(("big".into(), quality)));
+    }
+    // Once when capturing began, and once for each change.
+    assert_eq!(f.backend.qualities.lock().len(), 4);
 }
 
 #[tokio::test]
