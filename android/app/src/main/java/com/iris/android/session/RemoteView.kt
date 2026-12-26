@@ -2,6 +2,7 @@ package com.iris.android.session
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
@@ -29,6 +30,8 @@ import com.iris.android.input.StylusInput
 import com.iris.android.input.TouchFrame
 import com.iris.android.input.TouchGestures
 import com.iris.android.input.TouchPhase
+import com.iris.android.input.TouchpadGesture
+import com.iris.android.input.TouchpadGestures
 import com.iris.android.input.TrackpadGestures
 import com.iris.android.input.Viewport
 import kotlin.math.roundToInt
@@ -46,6 +49,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
 
     private val trackpad = TrackpadGestures(session.pointer, CoreInput, viewport, ::place)
     private val direct = DirectGestures(session.pointer, CoreInput, viewport, ::schedule, ::place)
+    private val touchpad = TouchpadGestures(session.pointer, CoreInput, viewport, ::place)
     private val palm = PalmRejection()
     private val stylus = StylusInput(session.pointer, CoreInput)
     private val mouse = MouseButtons(CoreInput)
@@ -157,6 +161,11 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
 
     private fun pointerEvent(event: MotionEvent): Boolean {
         if (!live) return true
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            wheel(event)
+            return true
+        }
+        if (touchpadEvent(event)) return true
         val stylusIndex = (0 until event.pointerCount).firstOrNull {
             val tool = event.getToolType(it)
             tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER
@@ -202,7 +211,6 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
 
     private fun mouseEvent(event: MotionEvent) {
         if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) return
-        if (event.actionMasked == MotionEvent.ACTION_SCROLL) return wheel(event)
         // While captured, the position stays where it was.
         if (!hasPointerCapture()) {
             session.pointer.moveTo(
@@ -224,6 +232,40 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         event.getAxisValue(MotionEvent.AXIS_HSCROLL),
         event.getAxisValue(MotionEvent.AXIS_VSCROLL),
     )
+
+    /** Returns whether the event belongs to a gesture that Android has recognised on a touchpad. */
+    private fun touchpadEvent(event: MotionEvent): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        val phase = when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> TouchPhase.DOWN
+            // A pinch has a second made-up finger, which comes and goes within the gesture.
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> TouchPhase.MOVE
+            MotionEvent.ACTION_UP -> TouchPhase.UP
+            MotionEvent.ACTION_CANCEL -> TouchPhase.CANCEL
+            else -> return false
+        }
+        val gesture = when (event.classification) {
+            MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE -> TouchpadGesture.SCROLL
+            MotionEvent.CLASSIFICATION_PINCH -> TouchpadGesture.PINCH
+            else -> null
+        }
+        // Each sample counts from the one before it.
+        var scrollX = event.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE)
+        var scrollY = event.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE)
+        var scale = event.getAxisValue(MotionEvent.AXIS_GESTURE_PINCH_SCALE_FACTOR)
+        for (index in 0 until event.historySize) {
+            scrollX += event.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE, index)
+            scrollY += event.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, index)
+            scale *= event.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_PINCH_SCALE_FACTOR, index)
+        }
+        return touchpad.onTouch(
+            phase,
+            gesture,
+            at = Finger(event.x / density, event.y / density),
+            scrolled = Finger(scrollX / density, scrollY / density),
+            scale = scale,
+        )
+    }
 
     private fun touchEvent(event: MotionEvent, wanted: TouchGestures) {
         val action = event.actionMasked
@@ -256,14 +298,15 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
 
     override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
         if (!live) return true
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            wheel(event)
+            return true
+        }
+        if (touchpadEvent(event)) return true
         if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
             // Where the fingers are on the pad.
             touchEvent(event, trackpad)
             mouse.update(event.buttonState)
-            return true
-        }
-        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
-            wheel(event)
             return true
         }
         // The position is how far the mouse has moved since the last event.

@@ -10,9 +10,14 @@ import com.iris.android.input.TouchPhase.CANCEL
 import com.iris.android.input.TouchPhase.DOWN
 import com.iris.android.input.TouchPhase.MOVE
 import com.iris.android.input.TouchPhase.UP
+import com.iris.android.input.TouchpadGesture
+import com.iris.android.input.TouchpadGesture.PINCH
+import com.iris.android.input.TouchpadGesture.SCROLL
+import com.iris.android.input.TouchpadGestures
 import com.iris.android.input.TrackpadGestures
 import com.iris.android.input.Viewport
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,6 +32,7 @@ class GesturesTest {
     private val viewport = Viewport().apply { resize(1000f, 500f, 2000, 1000) }
     private var zooms = 0
     private val trackpad = TrackpadGestures(pointer, out, viewport) { zooms++ }
+    private val touchpad = TouchpadGestures(pointer, out, viewport) { zooms++ }
     private var longPress: (() -> Unit)? = null
     private val direct = DirectGestures(pointer, out, viewport, { _, action ->
         longPress = action
@@ -206,6 +212,65 @@ class GesturesTest {
         // Zoomed around the middle, so that stays, and the rest moves away from it.
         direct.tap(2000, 0 to 250)
         assertEquals("move 0.25 0.50", out.take().first())
+    }
+
+    private fun touchpad(
+        phase: TouchPhase,
+        gesture: TouchpadGesture?,
+        at: Pair<Int, Int> = 500 to 250,
+        scrolled: Pair<Int, Int> = 0 to 0,
+        scale: Float = 0f,
+    ) = touchpad.onTouch(
+        phase,
+        gesture,
+        Finger(at.first.toFloat(), at.second.toFloat()),
+        Finger(scrolled.first.toFloat(), scrolled.second.toFloat()),
+        scale,
+    )
+
+    @Test
+    fun `two fingers on a hardware touchpad scroll as on the screen, without a click`() {
+        assertTrue(touchpad(DOWN, SCROLL))
+        // Android reports the distance against the movement of the fingers.
+        assertTrue(touchpad(MOVE, SCROLL, at = 500 to 290, scrolled = 0 to -40))
+        assertTrue(touchpad(MOVE, SCROLL, at = 540 to 290, scrolled = -40 to 0))
+        // The gesture lasts until the fingers leave, and some touchpads give only positions.
+        assertTrue(touchpad(MOVE, null, at = 540 to 310))
+        assertTrue(touchpad(MOVE, SCROLL, at = 540 to 310))
+        assertTrue(touchpad(UP, SCROLL, at = 540 to 310))
+        assertEquals(
+            listOf("scroll 0.00 1.00", "scroll -1.00 0.00", "scroll 0.00 0.50"),
+            out.take().map { it.replace("-0.00", "0.00") },
+        )
+    }
+
+    @Test
+    fun `a hardware touchpad clicks and drags again after a gesture`() {
+        for (end in listOf(UP, CANCEL)) {
+            touchpad(DOWN, SCROLL)
+            touchpad(end, SCROLL)
+            assertFalse(touchpad(DOWN, null))
+            assertFalse(touchpad(MOVE, null, at = 600 to 250))
+        }
+        // The end of a gesture can get lost, as when the connection drops.
+        touchpad(DOWN, SCROLL)
+        assertFalse(touchpad(DOWN, null))
+        assertEquals(emptyList<String>(), out.take())
+    }
+
+    @Test
+    fun `a pinch on a hardware touchpad zooms around the pointer`() {
+        pointer.moveTo(0.25f, 0.5f)
+        out.take()
+        touchpad(DOWN, PINCH, scale = 1f)
+        touchpad(MOVE, PINCH, at = 150 to 250, scale = 2f)
+        assertEquals(2f, viewport.zoom, 0.01f)
+        assertEquals(250f, viewport.left + pointer.x * viewport.width, 0.01f)
+        touchpad(MOVE, PINCH, at = 150 to 250, scale = 0f)
+        touchpad(UP, PINCH)
+        assertEquals(2f, viewport.zoom, 0.01f)
+        assertEquals(1, zooms)
+        assertEquals(emptyList<String>(), out.take())
     }
 
     @Test

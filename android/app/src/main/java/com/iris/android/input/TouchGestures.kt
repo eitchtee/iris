@@ -180,6 +180,51 @@ class TrackpadGestures(
     }
 }
 
+/** What Android 14 and later make of two fingers on a hardware touchpad. */
+enum class TouchpadGesture { SCROLL, PINCH }
+
+/** Android presses a made-up finger at the pointer for these gestures, which is no click and moves no pointer. */
+class TouchpadGestures(
+    private val pointer: RemotePointer,
+    private val out: RemoteInput,
+    /** In dp. */
+    private val viewport: Viewport,
+    private val onZoom: () -> Unit,
+) {
+    private var active: TouchpadGesture? = null
+    private var last = Finger(0f, 0f)
+
+    /**
+     * Returns whether the event belongs to a gesture. [scrolled] is in dp and against the movement of
+     * the fingers, and [scale] is 0 when unknown. Both are since the last event.
+     */
+    fun onTouch(phase: TouchPhase, gesture: TouchpadGesture?, at: Finger, scrolled: Finger, scale: Float): Boolean {
+        if (phase == TouchPhase.DOWN || active == null) {
+            active = gesture
+            last = at
+        }
+        val current = active ?: return false
+        when (phase) {
+            TouchPhase.MOVE -> when (current) {
+                TouchpadGesture.SCROLL -> when {
+                    scrolled.x != 0f || scrolled.y != 0f -> out.scrollWith(scrolled, Finger(0f, 0f))
+                    at != last -> out.scrollWith(last, at)
+                }
+                TouchpadGesture.PINCH -> if (scale > 0) {
+                    val x = viewport.left + pointer.x * viewport.width
+                    val y = viewport.top + pointer.y * viewport.height
+                    viewport.pinch(scale, x, y, 0f, 0f)
+                    onZoom()
+                }
+            }
+            TouchPhase.UP, TouchPhase.CANCEL -> active = null
+            TouchPhase.DOWN -> {}
+        }
+        last = at
+        return true
+    }
+}
+
 /** Fingers touch what is under them. */
 class DirectGestures(
     private val pointer: RemotePointer,
