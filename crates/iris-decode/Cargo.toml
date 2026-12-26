@@ -1,6 +1,6 @@
 [package]
 name = "iris-decode"
-description = "Hardware H.264 decoding and low-latency audio output for Iris clients"
+description = "Hardware H.264 and HEVC decoding and low-latency audio output for Iris clients"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
