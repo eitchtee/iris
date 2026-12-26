@@ -51,6 +51,9 @@ cargo run --release -p iris-app
 
 While sharing is on, opening Iris again resumes it. **Stop sharing** ends that.
 
+Closing the main window leaves Iris, and sharing, running in the system tray or the menu bar. Quit
+from the menu of that icon, or turn off **Close to system tray** in the settings.
+
 To also reach the lock screen, approve your devices and then click **Enable Remote Unlock** under
 **Readiness** on the same page. Iris asks for an administrator and installs the service itself.
 

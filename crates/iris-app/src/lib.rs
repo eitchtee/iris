@@ -15,6 +15,7 @@ mod keys;
 pub mod state;
 mod text_input;
 pub mod toolbar_prefs;
+mod tray;
 mod ui;
 pub mod video_surface;
 pub mod views;

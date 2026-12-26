@@ -1,45 +1,111 @@
 //! The main window with its navigation rail, and a window for each session.
 
 use std::rc::Rc;
+use std::time::Duration;
+use std::{io, mem};
 
 use gpui::{
-    div, prelude::*, px, rgb, size, AnyWindowHandle, App, Bounds, Context, Div, ElementId, Entity,
-    FocusHandle, FontWeight, Role, SharedString, Stateful, Subscription, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowId, WindowOptions,
+    actions, div, prelude::*, px, rgb, size, AnyWindowHandle, App, Bounds, Context, Div, ElementId,
+    Entity, FocusHandle, FontWeight, Global, KeyBinding, Menu, MenuItem, QuitMode, Role,
+    SharedString, Stateful, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowId, WindowOptions,
 };
 use tokio::runtime::Handle;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::icons::{self, IrisAssets};
 use crate::integration::Integrations;
-use crate::state::Store;
+use crate::state::{HostStatus, Store};
 use crate::text_input;
 use crate::toolbar_prefs::ToolbarPrefsStore;
+use crate::tray::{self, Command, Entry, Tray};
 use crate::ui::{dot, icon, muted, navigate_focus, theme, window_frame};
 use crate::views::devices::{ConnectRequested, DevicesView, SessionTarget};
 use crate::views::host::{status_color, HostView};
 use crate::views::session::{session_title, SessionEnv, SessionEvent, SessionView};
 use crate::views::settings::SettingsView;
 
-/// Opens the main window and runs until every window is closed.
+actions!(iris, [Quit, CloseWindow]);
+
+/// How long quitting waits for the host to say goodbye to its viewers.
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Keeps the app when the main window is closed, and sharing with it.
+struct Running(Entity<IrisApp>);
+
+impl Global for Running {}
+
+/// Opens the main window and runs until the user quits, which closing every window does too unless
+/// the app stays in the tray.
 ///
 /// A host backend must use the identity from the same `store`: the UI shows its device ID.
 pub fn run(store: Store, runtime: Handle, integrations: Integrations) {
-    let application = gpui_platform::application().with_assets(IrisAssets);
+    let application = gpui_platform::application()
+        .with_assets(IrisAssets)
+        .with_quit_mode(QuitMode::Explicit);
+    // A click on the Dock icon while no window is open.
+    application.on_reopen(|cx| {
+        let Some(Running(app)) = cx.try_global() else {
+            return;
+        };
+        app.clone().update(cx, |app, cx| app.open_main(cx));
+    });
     application.run(move |cx| {
         text_input::bind_keys(cx);
-        // Sessions go on without the main window.
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+        bind_actions(cx);
+        match IrisApp::load(store, integrations, runtime, cx) {
+            Ok(app) => {
+                let (commands, received) = mpsc::unbounded_channel();
+                app.update(cx, |app, cx| {
+                    if let Some(tray) = tray::create(commands) {
+                        app.show_tray(tray, received, cx);
+                    }
+                    app.open_main(cx);
+                });
+                cx.set_global(Running(app));
             }
-        })
-        .detach();
-        cx.open_window(window_options("Iris", cx), move |window, cx| {
-            cx.new(|cx| Root::new(store, integrations, runtime, window, cx))
-        })
-        .detach_and_log_err(cx);
-        cx.activate(true);
+            Err(error) => {
+                let error = format!("Iris cannot load this device's identity: {error}");
+                cx.on_window_closed(|cx, _| cx.quit()).detach();
+                cx.open_window(window_options("Iris", cx), |_, cx| {
+                    cx.new(|_| Failed(error))
+                })
+                .detach_and_log_err(cx);
+                cx.activate(true);
+            }
+        }
     });
+}
+
+fn bind_actions(cx: &mut App) {
+    // Deferred, because a window cannot be closed while it handles a key.
+    cx.on_action(|_: &CloseWindow, cx| {
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window() {
+                close(window, cx);
+            }
+        });
+    });
+    cx.on_action(|_: &Quit, cx| match cx.try_global() {
+        Some(Running(app)) => app.clone().update(cx, |app, cx| app.quit(cx)),
+        None => cx.quit(),
+    });
+    // While a session captures the keyboard, these never get here.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+        ]);
+        cx.set_menus([
+            Menu::new("Iris").items([MenuItem::action("Quit Iris", Quit)]),
+            Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
+        ]);
+    }
+}
+
+fn close(window: AnyWindowHandle, cx: &mut App) {
+    // Fails only for a window that is closing already.
+    let _ = window.update(cx, |_, window, _| window.remove_window());
 }
 
 fn window_options(title: impl Into<SharedString>, cx: &App) -> WindowOptions {
@@ -55,44 +121,29 @@ fn window_options(title: impl Into<SharedString>, cx: &App) -> WindowOptions {
     }
 }
 
-enum Root {
-    Ready(Entity<IrisApp>),
-    Failed(String),
-}
+/// Shown instead of the app without an identity.
+struct Failed(String);
 
-impl Root {
-    fn new(
-        store: Store,
-        integrations: Integrations,
-        runtime: Handle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        match store.load_or_create_identity() {
-            Ok(identity) => {
-                let env = SessionEnv {
-                    runtime,
-                    identity,
-                    device_name: gethostname::gethostname().to_string_lossy().into_owned(),
-                    decoder: integrations.decoder.clone(),
-                    files: None,
-                    store: store.clone(),
-                    toolbar: cx.new(|_| ToolbarPrefsStore::load(store.dir())),
-                };
-                Self::Ready(cx.new(|cx| IrisApp::new(store, env, integrations, window, cx)))
-            }
-            Err(error) => Self::Failed(format!("Iris cannot load this device's identity: {error}")),
-        }
-    }
-}
-
-impl Render for Root {
+impl Render for Failed {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        window_frame().map(|root| match self {
-            Self::Ready(app) => root.child(app.clone()),
-            Self::Failed(error) => root.p_8().child(error.clone()),
-        })
+        window_frame().p_8().child(self.0.clone())
     }
+}
+
+/// The root of the main window.
+struct MainWindow(Entity<IrisApp>);
+
+impl Render for MainWindow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        window_frame().child(self.0.clone())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MainState {
+    Closed,
+    Opening,
+    Open(AnyWindowHandle),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,23 +174,48 @@ struct SessionHandle {
     _subscription: Subscription,
 }
 
+/// Lives as long as the program, whether or not the main window shows it.
 struct IrisApp {
     env: Rc<SessionEnv>,
+    main: MainState,
+    /// `None` where there is none, and while quitting.
+    tray: Option<Tray>,
+    /// What the tray shows.
+    tray_menu: Vec<Entry>,
+    quitting: bool,
     tab: Tab,
     devices: Entity<DevicesView>,
     host: Entity<HostView>,
     settings: Entity<SettingsView>,
     sessions: Vec<OpenSession>,
     focus: FocusHandle,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl IrisApp {
+    /// Fails without this device's identity.
+    fn load(
+        store: Store,
+        integrations: Integrations,
+        runtime: Handle,
+        cx: &mut App,
+    ) -> io::Result<Entity<Self>> {
+        let env = SessionEnv {
+            runtime,
+            identity: store.load_or_create_identity()?,
+            device_name: gethostname::gethostname().to_string_lossy().into_owned(),
+            decoder: integrations.decoder.clone(),
+            files: None,
+            store: store.clone(),
+            toolbar: cx.new(|_| ToolbarPrefsStore::load(store.dir())),
+        };
+        Ok(cx.new(|cx| Self::new(store, env, integrations, cx)))
+    }
+
     fn new(
         store: Store,
         mut env: SessionEnv,
         integrations: Integrations,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let Integrations {
@@ -152,17 +228,20 @@ impl IrisApp {
         let device_id = env.identity.device_id();
         let device_name = env.device_name.clone();
         let devices = cx.new(|cx| DevicesView::new(store.clone(), discovery, cx));
-        let host = cx.new(|cx| HostView::new(store, host, device_id, device_name, cx));
-        let settings = cx.new(|cx| SettingsView::new(env.toolbar.clone(), cx));
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
+        let host = cx.new(|cx| HostView::new(store.clone(), host, device_id, device_name, cx));
+        let settings = cx.new(|cx| SettingsView::new(store, env.toolbar.clone(), cx));
         Self {
             _subscriptions: [
                 cx.subscribe(&devices, |this, _, ConnectRequested(target), cx| {
                     this.open_session(target.clone(), cx);
                 }),
-                // The rail shows the sharing status.
-                cx.observe(&host, |_, _, cx| cx.notify()),
+                cx.observe(&devices, |this, _, cx| this.refresh_tray(cx)),
+                // The rail and the tray show the sharing status.
+                cx.observe(&host, |this, _, cx| {
+                    this.refresh_tray(cx);
+                    this.finish_quit(cx);
+                    cx.notify();
+                }),
                 cx.on_window_closed({
                     let app = cx.weak_entity();
                     move |cx, closed| {
@@ -171,12 +250,124 @@ impl IrisApp {
                 }),
             ],
             env: Rc::new(env),
+            main: MainState::Closed,
+            tray: None,
+            tray_menu: Vec::new(),
+            quitting: false,
             tab: Tab::Devices,
             devices,
             host,
             settings,
             sessions: Vec::new(),
-            focus,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    /// Opens the main window, or brings it to the front.
+    fn open_main(&mut self, cx: &mut Context<Self>) {
+        match self.main {
+            MainState::Open(window) => activate(window, cx),
+            MainState::Opening => {}
+            MainState::Closed => {
+                self.main = MainState::Opening;
+                let app = cx.entity();
+                let options = window_options("Iris", cx);
+                let opening = cx.open_window(options, move |window, cx| {
+                    app.update(cx, |app, cx| {
+                        app.main = MainState::Open(window.window_handle());
+                        app.focus.focus(window, cx);
+                    });
+                    cx.new(|_| MainWindow(app))
+                });
+                cx.spawn(async move |this, cx| {
+                    if opening.await.is_err() {
+                        let _ = this.update(cx, |this, cx| {
+                            this.main = MainState::Closed;
+                            this.quit_if_unreachable(cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        cx.activate(true);
+    }
+
+    fn show_tray(
+        &mut self,
+        tray: Tray,
+        mut commands: UnboundedReceiver<Command>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tray = Some(tray);
+        self.refresh_tray(cx);
+        cx.spawn(async move |this, cx| {
+            while let Some(command) = commands.recv().await {
+                if this
+                    .update(cx, |this, cx| this.command(command, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn command(&mut self, command: Command, cx: &mut Context<Self>) {
+        match command {
+            Command::Open => self.open_main(cx),
+            Command::Connect(address) => {
+                self.devices
+                    .update(cx, |devices, cx| devices.connect(&address, None, cx));
+                cx.activate(true);
+            }
+            Command::Quit => self.quit(cx),
+        }
+    }
+
+    fn refresh_tray(&mut self, cx: &App) {
+        let Some(tray) = &self.tray else { return };
+        let sharing = self.host.read(cx).state().status;
+        let menu = tray::menu(sharing, self.devices.read(cx).saved());
+        // The views change more often than what the menu shows of them.
+        if menu != self.tray_menu {
+            tray(&menu);
+            self.tray_menu = menu;
+        }
+    }
+
+    /// Without a window or the tray nothing could bring the app back.
+    fn quit_if_unreachable(&mut self, cx: &mut Context<Self>) {
+        let in_tray = self.tray.is_some() && self.settings.read(cx).close_to_tray();
+        if cx.windows().is_empty() && !in_tray {
+            self.quit(cx);
+        }
+    }
+
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        if mem::replace(&mut self.quitting, true) {
+            return;
+        }
+        self.tray = None;
+        // Deferred, because a window cannot be closed while it handles a key.
+        cx.defer(|cx| {
+            for window in cx.windows() {
+                close(window, cx);
+            }
+        });
+        self.host.read(cx).suspend();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(STOP_TIMEOUT).await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+        self.finish_quit(cx);
+    }
+
+    fn finish_quit(&self, cx: &App) {
+        if self.quitting && self.host.read(cx).state().status == HostStatus::Stopped {
+            cx.quit();
         }
     }
 
@@ -204,7 +395,7 @@ impl IrisApp {
         let opening = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| SessionView::new(env, target, window, cx));
             let handle = window.window_handle();
-            // Fails if the main window was closed meanwhile; the session needs no one else.
+            // Fails only while the app ends.
             let _ = app.update(cx, |app, cx| app.session_opened(&view, handle, cx));
             cx.new(|_| SessionWindow(view))
         });
@@ -244,6 +435,10 @@ impl IrisApp {
             let window = open.window.as_ref().map(|handle| handle.window.window_id());
             window != Some(closed)
         });
+        if matches!(self.main, MainState::Open(window) if window.window_id() == closed) {
+            self.main = MainState::Closed;
+        }
+        self.quit_if_unreachable(cx);
         cx.notify();
     }
 
@@ -440,11 +635,233 @@ impl Render for IrisApp {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use iris_host::FileAccess;
+    use tokio::sync::mpsc::UnboundedSender;
 
     use super::*;
-    use crate::state::{HostSessionPrefs, SavedDevice};
+    use crate::integration::HostBackendBridge;
+    use crate::state::{AppConfig, HostEvent, HostSessionPrefs, SavedDevice};
     use crate::toolbar_prefs::ToolbarEdge;
+
+    fn open_app(
+        store: Store,
+        integrations: Integrations,
+        runtime: Handle,
+        cx: &mut TestAppContext,
+    ) -> (Entity<IrisApp>, AnyWindowHandle) {
+        let app = cx.update(|cx| {
+            cx.set_quit_mode(QuitMode::Explicit);
+            bind_actions(cx);
+            let app = IrisApp::load(store, integrations, runtime, cx).unwrap();
+            cx.set_global(Running(app.clone()));
+            app
+        });
+        app.update(cx, |app, cx| app.open_main(cx));
+        cx.run_until_parked();
+        let window = main_window(&app, cx).unwrap();
+        (app, window)
+    }
+
+    fn device(name: &str, fullscreen: bool) -> SavedDevice {
+        SavedDevice {
+            name: name.into(),
+            os: None,
+            address: format!("{name}:7890"),
+            cert_sha256: [0; 32],
+            prefs: HostSessionPrefs {
+                fullscreen,
+                ..Default::default()
+            },
+            custom_name: false,
+        }
+    }
+
+    fn main_window(app: &Entity<IrisApp>, cx: &TestAppContext) -> Option<AnyWindowHandle> {
+        app.read_with(cx, |app, _| match app.main {
+            MainState::Open(window) => Some(window),
+            _ => None,
+        })
+    }
+
+    /// Notes the starts and stops, and tells the app of them as the real one does.
+    #[derive(Clone, Default)]
+    struct FakeHost {
+        calls: Rc<RefCell<Vec<&'static str>>>,
+        events: Rc<RefCell<Option<UnboundedSender<HostEvent>>>>,
+    }
+
+    impl FakeHost {
+        fn answer(&self, call: &'static str, event: HostEvent) {
+            self.calls.borrow_mut().push(call);
+            let _ = self.events.borrow().as_ref().unwrap().send(event);
+        }
+    }
+
+    impl HostBackendBridge for FakeHost {
+        fn file_access(&self) -> &FileAccess {
+            &FileAccess::FullSystem
+        }
+        fn subscribe(&self, events: UnboundedSender<HostEvent>) {
+            self.events.replace(Some(events));
+        }
+        fn start(&self, port: u16) {
+            self.answer("start", HostEvent::Listening { port });
+        }
+        fn stop(&self) {
+            self.answer("stop", HostEvent::Stopped);
+        }
+        fn decide_pairing(&self, _: [u8; 32], _: bool) {}
+        fn revoke(&self, _: [u8; 32]) {}
+        fn set_remote_unlock(&self, _: bool) {}
+    }
+
+    /// An app that shares, with a saved device named `desk`, and what its tray shows.
+    struct InTray {
+        app: Entity<IrisApp>,
+        main: AnyWindowHandle,
+        host: FakeHost,
+        store: Store,
+        menu: Rc<RefCell<Vec<Entry>>>,
+        commands: UnboundedSender<Command>,
+        _runtime: tokio::runtime::Runtime,
+        _folder: tempfile::TempDir,
+    }
+
+    impl InTray {
+        fn open(close_to_tray: bool, cx: &mut TestAppContext) -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let folder = tempfile::tempdir().unwrap();
+            let store = Store::at(folder.path().into());
+            let config = AppConfig {
+                auto_share: true,
+                close_to_tray,
+                ..Default::default()
+            };
+            store.save_config(&config).unwrap();
+            store.save_devices(&[device("desk", false)]).unwrap();
+            let host = FakeHost::default();
+            let integrations = Integrations {
+                host: Some(Box::new(host.clone())),
+                ..Default::default()
+            };
+            let handle = runtime.handle().clone();
+            let (app, main) = open_app(store.clone(), integrations, handle, cx);
+            let menu = Rc::<RefCell<Vec<Entry>>>::default();
+            let shown = menu.clone();
+            let (commands, received) = mpsc::unbounded_channel();
+            app.update(cx, |app, cx| {
+                let tray = Box::new(move |menu: &[Entry]| {
+                    shown.replace(menu.into());
+                });
+                app.show_tray(tray, received, cx);
+            });
+            Self {
+                app,
+                main,
+                host,
+                store,
+                menu,
+                commands,
+                _runtime: runtime,
+                _folder: folder,
+            }
+        }
+
+        fn command(&self, command: Command, cx: &mut TestAppContext) {
+            self.commands.send(command).unwrap();
+            cx.run_until_parked();
+        }
+
+        fn quitting(&self, cx: &TestAppContext) -> bool {
+            self.app.read_with(cx, |app, _| app.quitting)
+        }
+    }
+
+    fn dispatch(action: impl gpui::Action, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.update(|cx| cx.dispatch_action(&action));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn sharing_goes_on_in_the_tray_until_the_user_quits(cx: &mut TestAppContext) {
+        let tray = InTray::open(true, cx);
+        dispatch(CloseWindow, tray.main, cx);
+        assert!(cx.windows().is_empty());
+        assert!(!tray.quitting(cx));
+        assert_eq!(*tray.host.calls.borrow(), ["start"]);
+
+        // A double click opens one window.
+        tray.commands.send(Command::Open).unwrap();
+        tray.command(Command::Open, cx);
+        assert_eq!(cx.windows().len(), 1);
+        let main = main_window(&tray.app, cx).unwrap();
+        let status = tray
+            .app
+            .read_with(cx, |app, cx| app.host.read(cx).state().status);
+        assert_eq!(status, HostStatus::Listening { port: 7890 });
+        assert_eq!(*tray.host.calls.borrow(), ["start"]);
+
+        tray.command(Command::Connect("desk:7890".into()), cx);
+        tray.command(Command::Connect("desk:7890".into()), cx);
+        assert_eq!(cx.windows().len(), 2);
+
+        dispatch(Quit, main, cx);
+        assert!(tray.quitting(cx));
+        assert!(cx.windows().is_empty());
+        assert!(tray.app.read_with(cx, |app, _| app.tray.is_none()));
+        assert_eq!(*tray.host.calls.borrow(), ["start", "stop"]);
+        // The next start shares again.
+        assert!(tray.store.load_config().unwrap().auto_share);
+    }
+
+    #[gpui::test]
+    fn without_the_tray_the_last_window_quits(cx: &mut TestAppContext) {
+        let tray = InTray::open(false, cx);
+        tray.command(Command::Connect("desk:7890".into()), cx);
+        let mut sessions = cx.windows();
+        sessions.retain(|window| *window != tray.main);
+        dispatch(CloseWindow, tray.main, cx);
+        assert!(!tray.quitting(cx));
+        dispatch(CloseWindow, sessions[0], cx);
+        assert!(tray.quitting(cx));
+        assert_eq!(*tray.host.calls.borrow(), ["start", "stop"]);
+    }
+
+    #[gpui::test]
+    fn an_icon_that_could_not_be_made_does_not_strand_the_app(cx: &mut TestAppContext) {
+        let tray = InTray::open(true, cx);
+        tray.app.update(cx, |app, _| app.tray = None);
+        dispatch(CloseWindow, tray.main, cx);
+        assert!(tray.quitting(cx));
+    }
+
+    #[gpui::test]
+    fn the_tray_follows_sharing_and_the_saved_devices(cx: &mut TestAppContext) {
+        let tray = InTray::open(true, cx);
+        cx.run_until_parked();
+        let shows = |entry: Entry| tray.menu.borrow().contains(&entry);
+        let desk = |name: &str| Entry::Item(name.into(), Command::Connect("desk:7890".into()));
+        assert!(shows(Entry::Label("Sharing: Active (:7890)".into())));
+        assert!(shows(desk("desk")));
+
+        tray.host.stop();
+        let renamed = tray.store.rename_device("desk:7890", "attic");
+        tray.app.update(cx, |app, cx| {
+            app.devices
+                .update(cx, |devices, cx| devices.show_saved(renamed, cx));
+        });
+        cx.run_until_parked();
+        assert!(shows(Entry::Label("Sharing: Off".into())));
+        assert!(shows(desk("attic")));
+    }
 
     #[gpui::test]
     fn every_host_gets_a_window_of_its_own(cx: &mut TestAppContext) {
@@ -455,14 +872,7 @@ mod tests {
         let handle = runtime.handle().clone();
         let folder = tempfile::tempdir().unwrap();
         let store = Store::at(folder.path().into());
-        let main = cx
-            .add_window(|window, cx| Root::new(store, Integrations::default(), handle, window, cx));
-        let app = main
-            .read_with(cx, |root, _| match root {
-                Root::Ready(app) => app.clone(),
-                Root::Failed(error) => panic!("{error}"),
-            })
-            .unwrap();
+        let (app, main) = open_app(store, Integrations::default(), handle, cx);
         let connect = |name: &str, cx: &mut TestAppContext| {
             let target = SessionTarget {
                 name: name.into(),
@@ -490,7 +900,7 @@ mod tests {
         assert_eq!(cx.windows().len(), 3);
         assert_eq!(cx.update(|cx| cx.active_window()), Some(desk));
 
-        let mut rail = VisualTestContext::from_window(main.into(), cx);
+        let mut rail = VisualTestContext::from_window(main, cx);
         let entry = rail.debug_bounds("open-session-1").unwrap();
         rail.simulate_click(entry.center(), Modifiers::none());
         assert_eq!(cx.update(|cx| cx.active_window()), Some(attic));
@@ -516,7 +926,6 @@ mod tests {
         let desk = window_of(1, cx);
 
         // Sessions outlive the main window.
-        drop(app);
         main.update(cx, |_, window, _| window.remove_window())
             .unwrap();
         cx.run_until_parked();
@@ -538,45 +947,22 @@ mod tests {
         let handle = runtime.handle().clone();
         let folder = tempfile::tempdir().unwrap();
         let store = Store::at(folder.path().into());
-        let device = |name: &str, fullscreen| SavedDevice {
-            name: name.into(),
-            os: None,
-            address: format!("{name}:7890"),
-            cert_sha256: [0; 32],
-            prefs: HostSessionPrefs {
-                fullscreen,
-                ..Default::default()
-            },
-            custom_name: false,
-        };
         store
             .save_devices(&[device("desk", true), device("attic", false)])
             .unwrap();
-        let main = cx
-            .add_window(|window, cx| Root::new(store, Integrations::default(), handle, window, cx));
+        let (app, _) = open_app(store, Integrations::default(), handle, cx);
         for (name, expected) in [("desk", true), ("attic", false), ("unsaved", false)] {
-            main.update(cx, |root, _, cx| {
-                let Root::Ready(app) = root else {
-                    panic!("no identity")
-                };
-                let target = SessionTarget {
-                    name: name.into(),
-                    address: format!("{name}:7890"),
-                    pinned_cert: None,
-                };
-                app.update(cx, |app, cx| app.open_session(target, cx));
-            })
-            .unwrap();
+            let target = SessionTarget {
+                name: name.into(),
+                address: format!("{name}:7890"),
+                pinned_cert: None,
+            };
+            app.update(cx, |app, cx| app.open_session(target, cx));
             cx.run_until_parked();
-            let window = main
-                .read_with(cx, |root, cx| match root {
-                    Root::Ready(app) => {
-                        let open = app.read(cx).sessions.last().unwrap();
-                        open.window.as_ref().unwrap().window
-                    }
-                    Root::Failed(error) => panic!("{error}"),
-                })
-                .unwrap();
+            let window = app.read_with(cx, |app, _| {
+                let open = app.sessions.last().unwrap();
+                open.window.as_ref().unwrap().window
+            });
             let fullscreen = window.update(cx, |_, window, _| window.is_fullscreen());
             assert_eq!(fullscreen.unwrap(), expected, "{name}");
         }

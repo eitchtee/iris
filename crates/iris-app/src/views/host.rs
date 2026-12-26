@@ -103,10 +103,8 @@ impl HostView {
                 return;
             };
             self.state.starting();
-            self.config = AppConfig {
-                host_port,
-                auto_share: true,
-            };
+            self.config.host_port = host_port;
+            self.config.auto_share = true;
             backend.start(host_port);
         } else {
             self.config.auto_share = false;
@@ -116,8 +114,25 @@ impl HostView {
         cx.notify();
     }
 
+    /// Ends sharing until the app is opened again. `state` tells when it is over.
+    pub fn suspend(&self) {
+        if let Some(backend) = &self.backend {
+            backend.stop();
+        }
+    }
+
     fn save_config(&mut self) {
-        if let Err(error) = self.store.save_config(&self.config) {
+        let AppConfig {
+            host_port,
+            auto_share,
+            ..
+        } = self.config;
+        // The settings page changes the rest.
+        let saved = self.store.update_config(|config| {
+            config.host_port = host_port;
+            config.auto_share = auto_share;
+        });
+        if let Err(error) = saved {
             self.state.error = Some(format!("Could not save settings: {error}"));
         }
     }
@@ -550,6 +565,7 @@ mod tests {
         let config = |auto_share| AppConfig {
             host_port: 9000,
             auto_share,
+            close_to_tray: false,
         };
         store.save_config(&config(true)).unwrap();
         let calls = Calls::default();
@@ -608,6 +624,7 @@ mod tests {
         let config = |auto_share| AppConfig {
             host_port: 9000,
             auto_share,
+            close_to_tray: false,
         };
         store.save_config(&config(false)).unwrap();
         let open = |cx: &mut TestAppContext| {

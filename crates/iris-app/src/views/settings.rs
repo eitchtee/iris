@@ -1,7 +1,12 @@
-//! Settings of the session toolbar. Open sessions follow them at once.
+//! Settings of the app and of the session toolbar. Open sessions follow them at once.
 
-use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, Role, Stateful, Subscription, Window};
+use std::io;
 
+use gpui::{
+    div, prelude::*, px, rgb, Context, Div, ElementId, Entity, Role, Stateful, Subscription, Window,
+};
+
+use crate::state::Store;
 use crate::toolbar_prefs::{CollapsedItems, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore, CENTER};
 use crate::ui::{self, button, card, notice, row, theme, ButtonKind};
 
@@ -26,19 +31,43 @@ const ITEMS: [(&str, Item); 4] = [
 ];
 
 pub struct SettingsView {
+    store: Store,
+    close_to_tray: bool,
     toolbar: Entity<ToolbarPrefsStore>,
     error: Option<String>,
     _subscription: Subscription,
 }
 
 impl SettingsView {
-    pub fn new(toolbar: Entity<ToolbarPrefsStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Store, toolbar: Entity<ToolbarPrefsStore>, cx: &mut Context<Self>) -> Self {
         Self {
+            // The host page reports a file that cannot be read.
+            close_to_tray: store.load_config().unwrap_or_default().close_to_tray,
+            store,
             // Dragging the toolbar in a session changes them too.
             _subscription: cx.observe(&toolbar, |_, _, cx| cx.notify()),
             toolbar,
             error: None,
         }
+    }
+
+    pub fn close_to_tray(&self) -> bool {
+        self.close_to_tray
+    }
+
+    fn toggle_close_to_tray(&mut self, cx: &mut Context<Self>) {
+        let on = !self.close_to_tray;
+        // Stays in use even if it cannot be saved, as the toolbar's settings do.
+        self.close_to_tray = on;
+        let saved = self.store.update_config(|config| config.close_to_tray = on);
+        self.show_result(saved, cx);
+    }
+
+    fn show_result(&mut self, saved: io::Result<()>, cx: &mut Context<Self>) {
+        self.error = saved
+            .err()
+            .map(|error| format!("Could not save settings: {error}"));
+        cx.notify();
     }
 
     fn change(&mut self, change: impl FnOnce(&mut ToolbarPrefs), cx: &mut Context<Self>) {
@@ -47,10 +76,7 @@ impl SettingsView {
             change(&mut prefs);
             toolbar.save(prefs, cx)
         });
-        self.error = saved
-            .err()
-            .map(|error| format!("Could not save settings: {error}"));
-        cx.notify();
+        self.show_result(saved, cx);
     }
 
     fn position(&self, prefs: ToolbarPrefs, cx: &mut Context<Self>) -> Div {
@@ -103,19 +129,25 @@ impl SettingsView {
         let mut items = prefs.collapsed_items;
         let rows = ITEMS.into_iter().enumerate().map(|(index, (label, item))| {
             let on = *item(&mut items);
-            switch_row(index, label, on).on_click(cx.listener(move |this, _, _, cx| {
-                this.change(|prefs| *item(&mut prefs.collapsed_items) = !on, cx);
-            }))
+            switch_row(("item", index), index == 0, label, on)
+                .debug_selector(|| format!("item-{index}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change(|prefs| *item(&mut prefs.collapsed_items) = !on, cx);
+                }))
         });
         card().children(rows)
     }
 }
 
-fn switch_row(index: usize, label: &'static str, on: bool) -> Stateful<Div> {
+fn switch_row(
+    id: impl Into<ElementId>,
+    first: bool,
+    label: &'static str,
+    on: bool,
+) -> Stateful<Div> {
     let track = if on { theme::ACCENT } else { theme::BORDER };
-    row(index == 0)
-        .id(("item", index))
-        .debug_selector(|| format!("item-{index}"))
+    row(first)
+        .id(id)
         .role(Role::Switch)
         .aria_label(label)
         .aria_toggled(on.into())
@@ -143,8 +175,24 @@ impl Render for SettingsView {
         let prefs = self.toolbar.read(cx).prefs();
         let position = self.position(prefs, cx);
         let items = self.items(prefs, cx);
+        let tray = switch_row(
+            "close-to-tray",
+            true,
+            "Close to system tray",
+            self.close_to_tray,
+        )
+        .debug_selector(|| "close-to-tray".into())
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_close_to_tray(cx)));
         ui::page("Settings")
             .children(self.error.clone().map(|error| notice(error, theme::DANGER)))
+            .child(
+                ui::section("Main window")
+                    .child(card().child(tray))
+                    .child(ui::muted(
+                        "Closing the window keeps Iris running, and sharing if that is on. Quit \
+                         from the tray icon.",
+                    )),
+            )
             .child(
                 ui::section("Session toolbar position")
                     .child(position)
@@ -168,12 +216,18 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
+    use crate::state::AppConfig;
 
     #[gpui::test]
     fn every_control_is_saved(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let toolbar = cx.new(|_| ToolbarPrefsStore::load(dir.path()));
-        let (_view, cx) = cx.add_window_view(|_, cx| SettingsView::new(toolbar.clone(), cx));
+        let store = Store::at(dir.path().into());
+        store
+            .update_config(|config| config.host_port = 9000)
+            .unwrap();
+        let views = store.clone();
+        let (_view, cx) = cx.add_window_view(|_, cx| SettingsView::new(views, toolbar.clone(), cx));
         // As a drag leaves it.
         let dragged = ToolbarPrefs {
             position: 0.2,
@@ -195,6 +249,16 @@ mod tests {
             }
         );
         assert_eq!(click("center", cx).position, CENTER);
+
+        for close_to_tray in [false, true] {
+            click("close-to-tray", cx);
+            let expected = AppConfig {
+                host_port: 9000,
+                close_to_tray,
+                ..Default::default()
+            };
+            assert_eq!(store.load_config().unwrap(), expected);
+        }
 
         let on = |items: CollapsedItems| {
             [

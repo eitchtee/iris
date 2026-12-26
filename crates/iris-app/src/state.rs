@@ -23,6 +23,13 @@ pub struct AppConfig {
     /// Whether opening the app resumes sharing.
     #[serde(default)]
     pub auto_share: bool,
+    /// Whether closing the main window leaves the app running in the tray.
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -30,6 +37,7 @@ impl Default for AppConfig {
         Self {
             host_port: DEFAULT_PORT,
             auto_share: false,
+            close_to_tray: true,
         }
     }
 }
@@ -157,6 +165,13 @@ impl Store {
 
     pub fn save_config(&self, config: &AppConfig) -> io::Result<()> {
         self.save("config.json", config)
+    }
+
+    /// Changes the file, so that views holding an older copy undo nothing.
+    pub fn update_config(&self, change: impl FnOnce(&mut AppConfig)) -> io::Result<()> {
+        let mut config = self.load_config()?;
+        change(&mut config);
+        self.save_config(&config)
     }
 
     pub fn load_devices(&self) -> io::Result<Vec<SavedDevice>> {
@@ -660,6 +675,7 @@ mod tests {
         let config = AppConfig {
             host_port: 9000,
             auto_share: true,
+            close_to_tray: false,
         };
         let devices = vec![device("a:1", Some(HostOs::MacOs)), device("b:2", None)];
         store.save_config(&config).unwrap();
@@ -672,12 +688,13 @@ mod tests {
     }
 
     #[test]
-    fn settings_from_before_auto_share_do_not_share() {
+    fn settings_from_before_auto_share_and_the_tray_get_their_defaults() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("config.json"), r#"{"host_port":8000}"#).unwrap();
         let old = AppConfig {
             host_port: 8000,
             auto_share: false,
+            close_to_tray: true,
         };
         assert_eq!(Store::at(dir.path().into()).load_config().unwrap(), old);
     }

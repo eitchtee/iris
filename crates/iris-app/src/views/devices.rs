@@ -182,7 +182,11 @@ impl DevicesView {
         self.show_saved(saved, cx);
     }
 
-    fn show_saved(&mut self, saved: io::Result<Vec<SavedDevice>>, cx: &mut Context<Self>) {
+    pub(crate) fn show_saved(
+        &mut self,
+        saved: io::Result<Vec<SavedDevice>>,
+        cx: &mut Context<Self>,
+    ) {
         self.error = match saved {
             Ok(saved) => {
                 self.saved = saved;
@@ -214,12 +218,16 @@ impl DevicesView {
         cx.notify();
     }
 
+    pub fn saved(&self) -> &[SavedDevice] {
+        &self.saved
+    }
+
     fn quick_connect(&mut self, cx: &mut Context<Self>) {
         let address = self.address.read(cx).text().to_owned();
         self.connect(&address, None, cx);
     }
 
-    fn connect(&mut self, address: &str, name: Option<String>, cx: &mut Context<Self>) {
+    pub fn connect(&mut self, address: &str, name: Option<String>, cx: &mut Context<Self>) {
         match normalize_address(address) {
             Ok(address) => {
                 self.error = None;
