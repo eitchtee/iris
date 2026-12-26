@@ -111,3 +111,43 @@ fun SavedDevice.candidates(nearby: List<NearbyHost>): List<String> {
     val announced = nearby.filter { it.deviceId == deviceId }.map { it.address }
     return (announced + addresses).distinct()
 }
+
+/**
+ * The saved device that a typed address means, if any, and every address to try, best first.
+ * [typed] is normalized, and [portTyped] tells whether its port is the user's choice.
+ */
+fun resolveTyped(
+    typed: String,
+    portTyped: Boolean,
+    saved: List<SavedDevice>,
+    nearby: List<NearbyHost>,
+): Pair<SavedDevice?, List<String>> {
+    val host = hostOf(typed)
+    val name = baseName(host)
+    val machineName = '.' !in name && ':' !in name
+    saved.find { typed in it.addresses }?.let { device ->
+        val candidates = device.candidates(nearby)
+        // The system's DNS may not know a machine's name, so what is known goes first.
+        return device to if (machineName) candidates - typed + typed else listOf(typed) + (candidates - typed)
+    }
+    // Behind a router, another port of the same address can be another machine.
+    if (portTyped && !machineName) return null to listOf(typed)
+    val found = nearby.find { baseName(it.name) == name || hostOf(it.address) == host }
+    val known = saved.find { device ->
+        baseName(device.name) == name ||
+            device.addresses.any { baseName(hostOf(it)) == name }
+    } ?: saved.find { it.deviceId == found?.deviceId }
+    val resolved = known?.candidates(nearby) ?: listOfNotNull(found?.address)
+    val port = typed.substringAfterLast(':')
+    val candidates = if (portTyped) resolved.map { "${it.substringBeforeLast(':')}:$port" } else resolved
+    return known to (candidates + typed).distinct()
+}
+
+/** The host of a normalized `host:port`. */
+private fun hostOf(address: String) = address.substringBeforeLast(':').trim('[', ']')
+
+/** A device's name without what the local network or Tailscale adds to it. */
+private fun baseName(name: String): String {
+    val lower = name.trimEnd('.').lowercase()
+    return if (lower.endsWith(".ts.net")) lower.substringBefore('.') else lower.removeSuffix(".local")
+}

@@ -11,6 +11,7 @@ import com.iris.android.data.SavedDevice
 import com.iris.android.data.Store
 import com.iris.android.data.StreamQuality
 import com.iris.android.data.candidates
+import com.iris.android.data.resolveTyped
 import com.iris.android.data.withConnected
 import com.iris.android.session.codecConfig
 import com.iris.android.session.nalUnits
@@ -53,6 +54,35 @@ class DataTest {
         val nearby = listOf("ID-a" to "new:7890", "ID-b" to "other:7890")
             .map { (id, address) -> NearbyHost(id, id, null, address) }
         assertEquals(listOf("new:7890", "old:7890"), device("a", "old:7890").candidates(nearby))
+    }
+
+    @Test
+    fun `a typed name leads to the machine`() {
+        val desk = device("Desk", "192.168.1.50:7890", "desk:7890")
+        // The user's name for the host that announces itself as "attic".
+        val studio = device("Studio", "192.168.1.60:7890")
+        val office = device("Office", "office.example.com:7890")
+        val nearby = listOf(
+            NearbyHost("ID-m", "MONOLITH", null, "192.168.1.17:7900"),
+            NearbyHost("ID-Desk", "desk", null, "192.168.1.51:7890"),
+            NearbyHost("ID-Studio", "attic", null, "192.168.1.61:7890"),
+        )
+        fun check(typed: String, portTyped: Boolean, known: SavedDevice?, vararg addresses: String) = assertEquals(
+            known to addresses.toList(),
+            resolveTyped(typed, portTyped, listOf(desk, studio, office), nearby),
+        )
+        check("monolith:7890", false, null, "192.168.1.17:7900", "monolith:7890")
+        check("monolith.local:7890", false, null, "192.168.1.17:7900", "monolith.local:7890")
+        check("monolith:9000", true, null, "192.168.1.17:9000", "monolith:9000")
+        check("monolith.tail1.ts.net:9000", true, null, "192.168.1.17:9000", "monolith.tail1.ts.net:9000")
+        check("desk:7890", false, desk, "192.168.1.51:7890", "192.168.1.50:7890", "desk:7890")
+        check("desk:9000", true, desk, "192.168.1.51:9000", "192.168.1.50:9000", "desk:9000")
+        check("studio:7890", false, studio, "192.168.1.61:7890", "192.168.1.60:7890", "studio:7890")
+        check("attic:7890", false, studio, "192.168.1.61:7890", "192.168.1.60:7890", "attic:7890")
+        // An address that is no name goes first, or alone if it may be another machine.
+        check("192.168.1.50:7890", true, desk, "192.168.1.50:7890", "192.168.1.51:7890", "desk:7890")
+        check("office.example.com:9000", true, null, "office.example.com:9000")
+        check("unknown:7890", false, null, "unknown:7890")
     }
 
     @Test

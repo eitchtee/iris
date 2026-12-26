@@ -150,7 +150,7 @@ private fun ConnectBar(connect: (String) -> Boolean) {
                 invalid = false
             },
             modifier = Modifier.weight(1f),
-            placeholder = { Text("Address or Tailscale name", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            placeholder = { Text("IP address or host:port", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             isError = invalid,
             supportingText = if (invalid) ({ Text("Enter a name or an IP address") }) else null,
             singleLine = true,

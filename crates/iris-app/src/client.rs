@@ -66,8 +66,8 @@ const CAPABILITIES: Capabilities = Capabilities(
 
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// From [`normalize_address`]. Tried in this order until the host answers. More than one needs
-    /// `pinned_cert` to tell the host from others.
+    /// From [`normalize_address`]. Tried in this order until the host answers. Without
+    /// `pinned_cert`, whichever answers first is trusted, so all must be meant for the same host.
     pub addresses: Vec<String>,
     pub identity: DeviceIdentity,
     pub device_name: String,

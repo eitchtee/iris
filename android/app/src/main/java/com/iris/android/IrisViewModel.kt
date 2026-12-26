@@ -16,6 +16,7 @@ import com.iris.android.data.Store
 import com.iris.android.data.TouchMode
 import com.iris.android.data.candidates
 import com.iris.android.data.nearbyHosts
+import com.iris.android.data.resolveTyped
 import com.iris.android.data.withConnected
 import com.iris.android.session.SessionController
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,13 +41,9 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
     /** Returns whether it is an address at all. */
     fun connect(input: String): Boolean {
         val address = IrisCore.normalizeAddress(input) ?: return false
+        val (saved, addresses) = resolveTyped(address, ':' in input, devices.value, nearby.value)
         // A saved host has to show the certificate that it had.
-        val saved = devices.value.find { address in it.addresses }
-        if (saved != null) {
-            start(listOf(address) + (saved.candidates(nearby.value) - address), saved, saved.name)
-        } else {
-            start(listOf(address), null, input.trim())
-        }
+        start(addresses, saved, saved?.name ?: input.trim())
         return true
     }
 

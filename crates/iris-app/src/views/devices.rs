@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::client::{normalize_address, ConnectedHost};
 use crate::icons;
 use crate::integration::DiscoveredHostInfo;
-use crate::state::{upsert_device, HostOs, HostSessionPrefs, SavedDevice, Store};
+use crate::state::{resolve_typed, upsert_device, HostOs, HostSessionPrefs, SavedDevice, Store};
 use crate::text_input::{Submitted, TextInput};
 use crate::ui::{
     self, button, dot, icon, notice, overflow_menu, segment, segments, theme, ButtonKind, MenuItem,
@@ -257,25 +257,20 @@ impl DevicesView {
     }
 
     pub fn connect(&mut self, address: &str, name: Option<String>, cx: &mut Context<Self>) {
+        let port_typed = address.contains(':');
         match normalize_address(address) {
             Ok(address) => {
                 self.error = None;
-                let mut saved = self.saved.iter();
-                let known = saved
-                    .clone()
-                    .find(|device| device.address == address)
-                    .or_else(|| saved.find(|device| device.has_address(&address)));
                 let discovered = self.discovered.as_deref().unwrap_or_default();
+                let (known, candidates) =
+                    resolve_typed(&address, port_typed, &self.saved, discovered);
                 cx.emit(ConnectRequested(SessionTarget {
                     name: known
                         .map(|device| device.name.clone())
                         .or(name)
                         .unwrap_or_else(|| address.clone()),
                     pinned_cert: known.map(|device| device.cert_sha256),
-                    candidates: known.map_or_else(
-                        || vec![address.clone()],
-                        |device| device.candidates(discovered),
-                    ),
+                    candidates,
                     address: known.map_or(address, |device| device.address.clone()),
                 }));
             }
@@ -667,6 +662,106 @@ mod tests {
         let saved = store.load_devices().unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].alternate_addresses, [tailnet]);
+    }
+
+    #[gpui::test]
+    fn a_typed_name_leads_to_the_machine(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let device = |name: &str, address: &str, cert| SavedDevice {
+            name: name.into(),
+            os: None,
+            address: address.into(),
+            alternate_addresses: Vec::new(),
+            cert_sha256: [cert; 32],
+            prefs: HostSessionPrefs::default(),
+            custom_name: false,
+        };
+        let saved = [
+            device("Desk", "192.168.1.50:7890", 1),
+            // The user's name for the host that announces itself as "attic".
+            device("Studio", "192.168.1.60:7890", 2),
+            device("Office", "office.example.com:7890", 3),
+        ];
+        store.save_devices(&saved).unwrap();
+        let (hosts, discovery) = tokio::sync::mpsc::unbounded_channel();
+        let view = cx.new(|cx| DevicesView::new(store, Some(discovery), cx));
+        let found = |name: &str, address: &str| DiscoveredHostInfo {
+            name: name.into(),
+            os: None,
+            address: address.into(),
+        };
+        hosts
+            .send(vec![
+                found("MONOLITH (Tailscale)", "100.105.161.17:7890"),
+                found("desk (Tailscale)", "100.64.0.2:7890"),
+                found("attic", "192.168.1.60:7890"),
+                found("laptop", "192.168.1.70:7900"),
+                found("six", "[fd00::2]:7890"),
+            ])
+            .unwrap();
+        cx.run_until_parked();
+        let targets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let requested = targets.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&view, move |_, ConnectRequested(target), _| {
+                requested.borrow_mut().push(target.clone());
+            })
+        });
+
+        let cases: [(&str, &[&str], Option<u8>); 14] = [
+            ("monolith", &["100.105.161.17:7890", "monolith:7890"], None),
+            (
+                "Monolith:9000",
+                &["100.105.161.17:9000", "monolith:9000"],
+                None,
+            ),
+            (
+                "monolith.local",
+                &["100.105.161.17:7890", "monolith.local:7890"],
+                None,
+            ),
+            (
+                "monolith.tail123.ts.net:7891",
+                &["100.105.161.17:7891", "monolith.tail123.ts.net:7891"],
+                None,
+            ),
+            (
+                "desk",
+                &["100.64.0.2:7890", "192.168.1.50:7890", "desk:7890"],
+                Some(1),
+            ),
+            (
+                "desk:9000",
+                &["100.64.0.2:9000", "192.168.1.50:9000", "desk:9000"],
+                Some(1),
+            ),
+            ("studio", &["192.168.1.60:7890", "studio:7890"], Some(2)),
+            ("attic", &["192.168.1.60:7890", "attic:7890"], Some(2)),
+            // The port that the host announces, unless the user chose the default.
+            ("laptop", &["192.168.1.70:7900", "laptop:7890"], None),
+            ("laptop:7890", &["192.168.1.70:7890", "laptop:7890"], None),
+            (
+                "192.168.1.70",
+                &["192.168.1.70:7900", "192.168.1.70:7890"],
+                None,
+            ),
+            ("six:9000", &["[fd00::2]:9000", "six:9000"], None),
+            // May be another machine, whose certificate differs.
+            (
+                "office.example.com:9000",
+                &["office.example.com:9000"],
+                None,
+            ),
+            ("unknown", &["unknown:7890"], None),
+        ];
+        for (typed, candidates, cert) in cases {
+            view.update(cx, |view, cx| view.connect(typed, None, cx));
+            cx.run_until_parked();
+            let target = targets.borrow_mut().pop().unwrap();
+            assert_eq!(target.candidates, candidates, "{typed}");
+            assert_eq!(target.pinned_cert, cert.map(|cert| [cert; 32]), "{typed}");
+        }
     }
 
     #[gpui::test]

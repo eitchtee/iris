@@ -241,13 +241,16 @@ impl SavedDevice {
     /// Whether `found` seems to be this host. Names prove nothing, so whoever connects there has to
     /// check the certificate.
     pub fn matches(&self, found: &DiscoveredHostInfo) -> bool {
-        let name = base_name(&found.name);
+        self.has_address(&found.address) || self.is_called(&found.name)
+    }
+
+    fn is_called(&self, name: &str) -> bool {
+        let name = base_name(name);
         let hosts = self.addresses().map(|address| host_of(address));
-        self.has_address(&found.address)
-            || hosts
-                .filter(|host| host.parse::<IpAddr>().is_err())
-                .chain([self.name.as_str()])
-                .any(|known| base_name(known) == name)
+        hosts
+            .filter(|host| host.parse::<IpAddr>().is_err())
+            .chain([self.name.as_str()])
+            .any(|known| base_name(known) == name)
     }
 
     /// Every address to try, best first: those that discovery sees now, then the rest, and the
@@ -264,6 +267,63 @@ impl SavedDevice {
         candidates.sort_by_key(|address| (!online.contains(&address), !is_local(address)));
         candidates
     }
+}
+
+/// The saved device that a typed address means, if any, and every address to try, best first.
+/// `typed` is normalized, and `port_typed` tells whether its port is the user's choice.
+pub fn resolve_typed<'a>(
+    typed: &str,
+    port_typed: bool,
+    saved: &'a [SavedDevice],
+    discovered: &[DiscoveredHostInfo],
+) -> (Option<&'a SavedDevice>, Vec<String>) {
+    let mut devices = saved.iter();
+    let exact = devices
+        .clone()
+        .find(|device| device.address == typed)
+        .or_else(|| devices.clone().find(|device| device.has_address(typed)));
+    if let Some(device) = exact {
+        return (Some(device), device.candidates(discovered));
+    }
+    let host = host_of(typed);
+    let name = base_name(host);
+    // Behind a router, another port of the same address can be another machine.
+    if port_typed && name.contains(['.', ':']) {
+        return (None, vec![typed.into()]);
+    }
+    let found = discovered
+        .iter()
+        .find(|found| base_name(&found.name) == name || host_of(&found.address) == host);
+    let known = devices
+        .clone()
+        .find(|device| device.is_called(host))
+        // The user may have renamed it.
+        .or_else(|| {
+            found.and_then(|found| devices.find(|device| device.has_address(&found.address)))
+        });
+    let resolved = match known {
+        Some(device) => device.candidates(discovered),
+        None => found
+            .map(|found| found.address.clone())
+            .into_iter()
+            .collect(),
+    };
+    let mut candidates = Vec::new();
+    for mut address in resolved {
+        if let (true, Some((host, _)), Some((_, port))) =
+            (port_typed, address.rsplit_once(':'), typed.rsplit_once(':'))
+        {
+            address = format!("{host}:{port}");
+        }
+        if !candidates.contains(&address) {
+            candidates.push(address);
+        }
+    }
+    // The system's DNS may know the name too.
+    if !candidates.iter().any(|address| address == typed) {
+        candidates.push(typed.into());
+    }
+    (known, candidates)
 }
 
 /// The host of a normalized `host:port`.
