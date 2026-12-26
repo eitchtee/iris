@@ -64,8 +64,8 @@ pub type DecoderFactory = Arc<dyn Fn() -> Result<Box<dyn FrameReceiver>, String>
 pub trait HostBackendBridge {
     /// What viewers can browse, download and upload.
     fn file_access(&self) -> &FileAccess;
-    /// Called once at startup. Expected right away: `TrustedClients`. On Windows,
-    /// `WindowsService` follows, and again whenever it changes. `ServiceOutdated` comes at most
+    /// Called once at startup. Expected right away: `TrustedClients`. On Windows
+    /// and macOS, `Service` follows, and again whenever it changes. `ServiceOutdated` comes at most
     /// once, after the service was found.
     fn subscribe(&self, events: UnboundedSender<HostEvent>);
     /// Answered by `Listening` or `Failed`.

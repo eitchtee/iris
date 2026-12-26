@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+pub use iris_host::self_install::ServiceState;
 use iris_input_capture::CaptureMode;
 use iris_proto::auth::{DeviceId, DeviceIdentity};
 use iris_proto::protocol::{
@@ -524,14 +525,6 @@ pub enum HostStatus {
     },
 }
 
-/// The Windows service that can show and control the lock screen and UAC prompts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServiceState {
-    Running,
-    Stopped,
-    NotInstalled,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEvent {
     Listening {
@@ -549,9 +542,9 @@ pub enum HostEvent {
         public_key: [u8; 32],
     },
     TrustedClients(Vec<PeerInfo>),
-    /// `None` when Windows would not say.
-    WindowsService(Option<ServiceState>),
-    /// The Windows service runs another version of this program.
+    /// `None` when the system would not say.
+    Service(Option<ServiceState>),
+    /// The service runs another version of this program.
     ServiceOutdated,
     /// Installing, updating or removing remote unlock is over.
     RemoteUnlockChanged(Result<(), String>),
@@ -563,8 +556,8 @@ pub struct HostPanelState {
     pub viewers: usize,
     pub pending: Vec<PeerInfo>,
     pub trusted: Vec<PeerInfo>,
-    /// `None` until Windows has told.
-    pub windows_service: Option<ServiceState>,
+    /// `None` until the system has told.
+    pub service: Option<ServiceState>,
     /// The service runs another version of this program.
     pub service_outdated: bool,
     /// While remote unlock is being installed, updated or removed.
@@ -596,7 +589,7 @@ impl HostPanelState {
                 self.take_pending(&public_key);
             }
             HostEvent::TrustedClients(trusted) => self.trusted = trusted,
-            HostEvent::WindowsService(service) => self.windows_service = service,
+            HostEvent::Service(service) => self.service = service,
             HostEvent::ServiceOutdated => self.service_outdated = true,
             HostEvent::RemoteUnlockChanged(result) => {
                 self.changing_unlock = false;
@@ -611,9 +604,9 @@ impl HostPanelState {
         }
     }
 
-    /// The Windows service is the host, instead of this app.
+    /// The service for remote unlock is the host, instead of this app.
     pub fn shared_by_service(&self) -> bool {
-        self.windows_service == Some(ServiceState::Running)
+        self.service == Some(ServiceState::Running)
     }
 
     pub fn take_pending(&mut self, public_key: &[u8; 32]) -> Option<PeerInfo> {
@@ -931,8 +924,8 @@ mod tests {
     #[test]
     fn a_running_service_counts_as_sharing() {
         let failed = |error: &str| HostEvent::Failed(format!("Could not share: {error}"));
-        let port_taken = || failed("cannot listen on 0.0.0.0:7890: in use (os error 10048)");
-        let running = || HostEvent::WindowsService(Some(ServiceState::Running));
+        let port_taken = || failed("cannot listen on 0.0.0.0:7890: in use (os error 48)");
+        let running = || HostEvent::Service(Some(ServiceState::Running));
 
         // Whichever comes first.
         for events in [[port_taken(), running()], [running(), port_taken()]] {
@@ -948,7 +941,7 @@ mod tests {
         panel.apply(running());
         assert!(panel.error.is_some());
 
-        panel.apply(HostEvent::WindowsService(Some(ServiceState::Stopped)));
+        panel.apply(HostEvent::Service(Some(ServiceState::Stopped)));
         assert_eq!(panel.status_label(), "Stopped");
         panel.apply(port_taken());
         assert!(panel.error.is_some());

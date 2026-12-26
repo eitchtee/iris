@@ -10,9 +10,13 @@ use gpui::{
     SharedString, Stateful, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
     WindowId, WindowOptions,
 };
+#[cfg(target_os = "macos")]
+use iris_input_capture::WindowHandle;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+#[cfg(target_os = "macos")]
+use crate::capture_bridge::native_window;
 use crate::icons::{self, IrisAssets};
 use crate::integration::Integrations;
 use crate::state::{HostStatus, Store};
@@ -81,7 +85,14 @@ fn bind_actions(cx: &mut App) {
     // Deferred, because a window cannot be closed while it handles a key.
     cx.on_action(|_: &CloseWindow, cx| {
         cx.defer(|cx| {
-            if let Some(window) = cx.active_window() {
+            let Some(window) = cx.active_window() else {
+                return;
+            };
+            let hidden = window.update(cx, |_, window, cx| match cx.try_global() {
+                Some(Running(app)) => app.clone().update(cx, |app, cx| app.hide_main(window, cx)),
+                None => false,
+            });
+            if !hidden.unwrap_or(false) {
                 close(window, cx);
             }
         });
@@ -106,6 +117,31 @@ fn bind_actions(cx: &mut App) {
 fn close(window: AnyWindowHandle, cx: &mut App) {
     // Fails only for a window that is closing already.
     let _ = window.update(cx, |_, window, _| window.remove_window());
+}
+
+/// Takes the window off the screen without closing it. `activate` brings it back.
+fn hide(window: &Window, cx: &App) {
+    let fullscreen = window.is_fullscreen();
+    if fullscreen {
+        // Its space would stay behind, empty, if only the window went.
+        cx.hide();
+    }
+    #[cfg(target_os = "macos")]
+    if let (false, WindowHandle::MacOsNsView(view)) = (fullscreen, native_window(window)) {
+        use objc2::rc::Retained;
+        use objc2_app_kit::NSView;
+
+        // SAFETY: GPUI's view, which lives as long as `window`, on the main thread.
+        let view = unsafe { Retained::retain(view as *mut NSView) };
+        let native = view.and_then(|view| view.window());
+        // Later, because AppKit calls GPUI back while the window goes, and GPUI is busy now.
+        cx.spawn(async move |_| {
+            if let Some(native) = native {
+                native.orderOut(None);
+            }
+        })
+        .detach();
+    }
 }
 
 fn window_options(title: impl Into<SharedString>, cx: &App) -> WindowOptions {
@@ -144,6 +180,8 @@ enum MainState {
     Closed,
     Opening,
     Open(AnyWindowHandle),
+    /// Off the screen, see `IrisApp::hide_main`.
+    Hidden(AnyWindowHandle),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,6 +216,8 @@ struct SessionHandle {
 struct IrisApp {
     env: Rc<SessionEnv>,
     main: MainState,
+    /// Whether closing the main window to the tray only hides it.
+    hides_main: bool,
     /// `None` where there is none, and while quitting.
     tray: Option<Tray>,
     /// What the tray shows.
@@ -252,6 +292,7 @@ impl IrisApp {
             ],
             env: Rc::new(env),
             main: MainState::Closed,
+            hides_main: cfg!(target_os = "macos"),
             tray: None,
             tray_menu: Vec::new(),
             quitting: false,
@@ -267,13 +308,21 @@ impl IrisApp {
     /// Opens the main window, or brings it to the front.
     fn open_main(&mut self, cx: &mut Context<Self>) {
         match self.main {
-            MainState::Open(window) => activate(window, cx),
+            MainState::Open(window) | MainState::Hidden(window) => {
+                self.main = MainState::Open(window);
+                activate(window, cx);
+            }
             MainState::Opening => {}
             MainState::Closed => {
                 self.main = MainState::Opening;
                 let app = cx.entity();
                 let options = window_options("Iris", cx);
                 let opening = cx.open_window(options, move |window, cx| {
+                    let closing = app.downgrade();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        let hidden = closing.update(cx, |app, cx| app.hide_main(window, cx));
+                        !hidden.unwrap_or(false)
+                    });
                     app.update(cx, |app, cx| {
                         app.main = MainState::Open(window.window_handle());
                         app.focus.focus(window, cx);
@@ -296,7 +345,7 @@ impl IrisApp {
 
     /// Brings the main window back for the approval if it was closed.
     fn show_request(&mut self, cx: &mut Context<Self>) {
-        if self.quitting || !matches!(self.main, MainState::Closed) {
+        if self.quitting || !matches!(self.main, MainState::Closed | MainState::Hidden(_)) {
             return;
         }
         self.tab = Tab::Host;
@@ -347,10 +396,27 @@ impl IrisApp {
         }
     }
 
+    /// Hides the main window instead of closing it if the app stays in the tray. On macOS, users saw
+    /// the app end after its last window closed, for a reason not found yet, so one is always kept.
+    /// `false` if `window` should close.
+    fn hide_main(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let main = window.window_handle();
+        let is_main = matches!(self.main, MainState::Open(open) if open == main);
+        if !self.hides_main || !is_main || self.quitting || !self.stays_in_tray(cx) {
+            return false;
+        }
+        self.main = MainState::Hidden(main);
+        hide(window, cx);
+        true
+    }
+
+    fn stays_in_tray(&self, cx: &App) -> bool {
+        self.tray.is_some() && self.settings.read(cx).close_to_tray()
+    }
+
     /// Without a window or the tray nothing could bring the app back.
     fn quit_if_unreachable(&mut self, cx: &mut Context<Self>) {
-        let in_tray = self.tray.is_some() && self.settings.read(cx).close_to_tray();
-        if cx.windows().is_empty() && !in_tray {
+        if cx.windows().is_empty() && !self.stays_in_tray(cx) {
             self.quit(cx);
         }
     }
@@ -445,7 +511,8 @@ impl IrisApp {
             let window = open.window.as_ref().map(|handle| handle.window.window_id());
             window != Some(closed)
         });
-        if matches!(self.main, MainState::Open(window) if window.window_id() == closed) {
+        if matches!(self.main, MainState::Open(window) | MainState::Hidden(window) if window.window_id() == closed)
+        {
             self.main = MainState::Closed;
         }
         self.quit_if_unreachable(cx);
@@ -717,7 +784,7 @@ mod tests {
             &FileAccess::FullSystem
         }
         fn subscribe(&self, events: UnboundedSender<HostEvent>) {
-            let _ = events.send(HostEvent::WindowsService(Some(ServiceState::NotInstalled)));
+            let _ = events.send(HostEvent::Service(Some(ServiceState::NotInstalled)));
             self.events.replace(Some(events));
         }
         fn start(&self, port: u16) {
@@ -772,6 +839,8 @@ mod tests {
                     shown.replace(menu.into());
                 });
                 app.show_tray(tray, received, cx);
+                // The same on every system, except where a test wants it.
+                app.hides_main = false;
             });
             Self {
                 app,
@@ -833,6 +902,42 @@ mod tests {
         assert_eq!(*tray.host.calls.borrow(), ["start", "stop"]);
         // The next start shares again.
         assert!(tray.store.load_config().unwrap().auto_share);
+    }
+
+    #[gpui::test]
+    fn a_hidden_main_window_comes_back(cx: &mut TestAppContext) {
+        let tray = InTray::open(true, cx);
+        tray.app.update(cx, |app, _| app.hides_main = true);
+        let hidden = |cx: &TestAppContext| {
+            tray.app
+                .read_with(cx, |app, _| matches!(app.main, MainState::Hidden(_)))
+        };
+
+        // The button in the title bar, then Cmd+W.
+        assert!(!VisualTestContext::from_window(tray.main, cx).simulate_close());
+        assert!(hidden(cx));
+        tray.command(Command::Open, cx);
+        assert_eq!(main_window(&tray.app, cx), Some(tray.main));
+        dispatch(CloseWindow, tray.main, cx);
+        assert!(hidden(cx));
+        assert_eq!(cx.windows(), [tray.main]);
+
+        let peer = PeerInfo {
+            name: "laptop".into(),
+            public_key: [1; 32],
+        };
+        let events = tray.host.events.borrow().clone().unwrap();
+        events.send(HostEvent::PairingRequested(peer)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(main_window(&tray.app, cx), Some(tray.main));
+        assert!(!tray.quitting(cx));
+
+        // Closes for good without the tray.
+        tray.app.update(cx, |app, _| app.tray = None);
+        assert!(VisualTestContext::from_window(tray.main, cx).simulate_close());
+
+        dispatch(Quit, tray.main, cx);
+        assert!(cx.windows().is_empty());
     }
 
     #[gpui::test]

@@ -194,7 +194,7 @@ mod tests {
                 item("Quit Iris", Command::Quit),
             ]
         );
-        host.windows_service = Some(ServiceState::Running);
+        host.service = Some(ServiceState::Running);
         assert_eq!(
             menu(&host, &[])[1],
             Entry::Online("Sharing (Service)".into())

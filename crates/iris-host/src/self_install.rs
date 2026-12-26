@@ -11,6 +11,19 @@ pub use platform::{
     uninstall_remote_unlock,
 };
 
+#[cfg(target_os = "macos")]
+pub use platform::status;
+
+use crate::{storage, tls, trust, HostError};
+
+/// The service that can show and control the lock screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    Running,
+    Stopped,
+    NotInstalled,
+}
+
 /// What a host needs for its clients to recognize it, and to recognize them.
 const PAIRING_FILES: [&str; 3] = ["identity.key", "tls.pem", "trusted_clients.json"];
 
@@ -34,11 +47,24 @@ fn read_pairings(dir: Option<&Path>) -> Result<Pairings, String> {
         .collect()
 }
 
+/// Creates what a new installation of the app does not have yet, with no paired clients.
+///
+/// Called before the administrator prompt, so that the files belong to the user and not to root.
+fn create_missing_pairings(dir: &Path) -> Result<(), String> {
+    let create = || -> Result<(), HostError> {
+        trust::load_or_create_identity(dir)?;
+        tls::load_or_create(dir, &[])?;
+        storage::read_or_create(&dir.join("trusted_clients.json"), || Ok(b"[]".to_vec()))?;
+        Ok(())
+    };
+    create().map_err(|e| e.to_string())
+}
+
 fn current_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use platform::installed_service_needs_update;
 #[cfg(windows)]
 pub(crate) use platform::show_error;
@@ -98,7 +124,7 @@ mod platform {
         service_manager::{ServiceManager, ServiceManagerAccess},
     };
 
-    use super::{current_exe, read_pairings, Pairings};
+    use super::{create_missing_pairings, current_exe, read_pairings, Pairings};
     use crate::{
         cli::Options,
         storage,
@@ -241,6 +267,7 @@ mod platform {
     /// Installs this program after asking the user with a UAC prompt. Blocks until that is done, so
     /// don't call it on the UI thread. Stop sharing first: the service uses the same port.
     pub fn prompt_install_remote_unlock(import_pairings_from: &Path) -> Result<(), String> {
+        create_missing_pairings(import_pairings_from)?;
         elevate(&install_parameters(import_pairings_from))
     }
 
@@ -551,8 +578,12 @@ mod platform {
 
     use tempfile::NamedTempFile;
 
-    use super::{current_exe, read_pairings, AGENTS, SESSION_AGENT};
+    use super::{
+        agent_state, app_arguments, create_missing_pairings, current_exe, read_pairings,
+        ServiceState, AGENTS, HOST_ARGUMENT, SESSION_AGENT,
+    };
 
+    /// What the login window's job runs, as root. Not the app, which its user can replace.
     const PROGRAM: &str = "/usr/local/bin/iris-host";
     const DATA_DIR: &str = "/Library/Application Support/Iris";
     const LAUNCH_AGENTS: &str = "/Library/LaunchAgents";
@@ -567,14 +598,17 @@ mod platform {
     /// the user who owns `import_pairings_from`, or who is logged in. Needs root.
     ///
     /// The service refuses clients that are not in `import_pairings_from`, a data directory whose
-    /// identity and pairings replace the service's. The user must still allow
-    /// `/usr/local/bin/iris-host` under Screen Recording and Accessibility.
+    /// identity and pairings replace the service's.
+    ///
+    /// The session's job runs the app that `exe_path` comes with, and so has its permissions. The
+    /// login window's has only those that the user gives to `/usr/local/bin/iris-host`.
     pub fn install_remote_unlock(
         exe_path: &Path,
         import_pairings_from: Option<&Path>,
     ) -> Result<(), String> {
         let pairings = read_pairings(import_pairings_from)?;
         let program = fs::read(exe_path).map_err(|e| format!("{}: {e}", exe_path.display()))?;
+        let session = session_arguments(exe_path)?;
         let user = owner(import_pairings_from.unwrap_or(Path::new(CONSOLE)))?;
 
         // Files first: without root they fail before anything has changed.
@@ -587,6 +621,10 @@ mod platform {
             place(&data_dir.join(name), &data, 0o600, user)?;
         }
         for (label, plist) in AGENTS {
+            let plist = match label {
+                SESSION_AGENT => plist.replace(HOST_ARGUMENT, &session),
+                _ => plist.into(),
+            };
             place(&plist_path(label), plist.as_bytes(), 0o644, ROOT)?;
         }
 
@@ -620,10 +658,39 @@ mod platform {
         stop_agent(user.0)
     }
 
+    /// Whether the session's job runs. Needs no special rights, but must run in that session.
+    pub fn status() -> Result<ServiceState, String> {
+        let job = launchctl(&["list", SESSION_AGENT])?;
+        let listed = String::from_utf8_lossy(&job.stdout);
+        Ok(agent_state(
+            job.status.success().then_some(&*listed),
+            plist_path(SESSION_AGENT).exists(),
+        ))
+    }
+
+    /// Whether the jobs run another program than this app would install. `false` if nothing can
+    /// tell. Reads both programs whole, so don't call it on the UI thread.
+    pub fn installed_service_needs_update() -> bool {
+        let differs = || -> Result<bool, String> {
+            let host = host_program()?;
+            let session = session_arguments(&host)?;
+            let program = fs::read(&host).map_err(|e| e.to_string())?;
+            // Not the whole list, to which users may have added options.
+            let same_session = fs::read_to_string(plist_path(SESSION_AGENT))
+                .is_ok_and(|plist| plist.contains(&session));
+            let same_program = fs::read(PROGRAM).is_ok_and(|installed| installed == program);
+            Ok(!same_session || !same_program)
+        };
+        differs().unwrap_or(false)
+    }
+
     /// Installs the `iris-host` that comes with the app after macOS asks for a password or Touch
     /// ID. Blocks until that is done, so don't call it on the UI thread. Stop sharing first: the
     /// service uses the same port.
     pub fn prompt_install_remote_unlock(import_pairings_from: &Path) -> Result<(), String> {
+        create_missing_pairings(import_pairings_from)?;
+        // Fails before anyone has to enter a password.
+        session_arguments(&host_program()?)?;
         elevate(&[
             "--install-service".as_ref(),
             "--import-pairings-from".as_ref(),
@@ -661,8 +728,7 @@ mod platform {
     }
 
     /// `iris-host` itself, or the one that comes with the app: in Iris.app's `Resources`, or next to
-    /// the app in a build directory. The app can't stand in for it, because launchd starts the
-    /// program without a subcommand.
+    /// the app in a build directory.
     pub fn host_program() -> Result<PathBuf, String> {
         let exe = current_exe()?;
         if exe.file_name().is_some_and(|name| name == "iris-host") {
@@ -673,6 +739,22 @@ mod platform {
             .into_iter()
             .find(|path| path.is_file())
             .ok_or_else(|| format!("no iris-host comes with {}", exe.display()))
+    }
+
+    /// How the session's job starts the app that `host` comes with, or a copy of `host` if it comes
+    /// with none.
+    fn session_arguments(host: &Path) -> Result<String, String> {
+        let dir = host.parent().unwrap_or(Path::new("/"));
+        let app = [dir.join("../MacOS/iris-app"), dir.join("iris-app")]
+            .into_iter()
+            .find(|path| path.is_file());
+        let Some(app) = app else {
+            return Ok(HOST_ARGUMENT.into());
+        };
+        let app = app
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", app.display()))?;
+        app_arguments(&app)
     }
 
     fn plist_path(label: &str) -> PathBuf {
@@ -771,6 +853,43 @@ const AGENTS: [(&str, &str); 2] = [
     ),
 ];
 
+/// The program in [`AGENTS`].
+#[cfg(any(target_os = "macos", test))]
+const HOST_ARGUMENT: &str = "<string>/usr/local/bin/iris-host</string>";
+
+/// What takes the place of [`HOST_ARGUMENT`] in the session's job. macOS gives permissions to the
+/// app's bundle, so only a program in it has them.
+#[cfg(any(target_os = "macos", test))]
+fn app_arguments(app: &Path) -> Result<String, String> {
+    let path = app
+        .to_str()
+        .ok_or_else(|| format!("{} is not valid Unicode", app.display()))?;
+    // From the disk image, or where macOS runs a downloaded app that was not moved. Both go away.
+    if path.starts_with("/Volumes/") || path.contains("/AppTranslocation/") {
+        return Err("Move Iris to the Applications folder and open it there first".into());
+    }
+    let path = path.replace('&', "&amp;").replace('<', "&lt;");
+    Ok(format!(
+        "<string>{path}</string>\n\t\t<string>--host</string>"
+    ))
+}
+
+/// Reads what `launchctl list` prints about a job, `None` if it is not loaded.
+#[cfg(any(target_os = "macos", test))]
+fn agent_state(listed: Option<&str>, installed: bool) -> ServiceState {
+    let has_process = |job: &str| {
+        job.lines()
+            .any(|line| line.trim_start().starts_with("\"PID\" = "))
+    };
+    if listed.is_some_and(has_process) {
+        ServiceState::Running
+    } else if installed || listed.is_some() {
+        ServiceState::Stopped
+    } else {
+        ServiceState::NotInstalled
+    }
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use std::path::Path;
@@ -812,6 +931,80 @@ mod tests {
         let pairings = read_pairings(Some(dir.path())).unwrap();
         assert_eq!(pairings.len(), 3);
         assert_eq!(pairings[2], ("trusted_clients.json", b"[]".to_vec()));
+    }
+
+    #[test]
+    fn a_new_installation_gets_an_identity_and_no_trusted_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("Iris");
+        create_missing_pairings(&data).unwrap();
+        let created = read_pairings(Some(&data)).unwrap();
+        assert_eq!(created[2].1, b"[]");
+        assert!(trust::TrustStore::load(&data)
+            .unwrap()
+            .list_trusted()
+            .is_empty());
+
+        // What is there already stays.
+        let trusted = trust::TrustStore::load(&data).unwrap();
+        trusted.add_trusted(&[7; 32], "laptop").unwrap();
+        let before = read_pairings(Some(&data)).unwrap();
+        create_missing_pairings(&data).unwrap();
+        assert_eq!(read_pairings(Some(&data)).unwrap(), before);
+        assert_eq!(before[..2], created[..2]);
+    }
+
+    #[test]
+    fn agent_state_comes_from_launchctl() {
+        let job = |pid| {
+            format!(
+                "{{\n\t\"LimitLoadToSessionType\" = \"Aqua\";\n\t\"Label\" = \"{SESSION_AGENT}\";\n\t\
+                 \"LastExitStatus\" = 256;\n{pid}\t\"Program\" = \"/usr/local/bin/iris-host\";\n}};\n"
+            )
+        };
+        let running = job("\t\"PID\" = 4242;\n");
+        assert_eq!(agent_state(Some(&running), true), ServiceState::Running);
+        // Between two attempts to start.
+        assert_eq!(agent_state(Some(&job("")), true), ServiceState::Stopped);
+        assert_eq!(agent_state(None, true), ServiceState::Stopped);
+        assert_eq!(agent_state(None, false), ServiceState::NotInstalled);
+    }
+
+    #[test]
+    fn the_session_runs_the_app_from_where_it_stays() {
+        let app = "/Applications/R&D <1>/Iris.app/Contents/MacOS/iris-app";
+        let arguments = app_arguments(Path::new(app)).unwrap();
+        for (_, plist) in AGENTS {
+            assert_eq!(plist.matches(HOST_ARGUMENT).count(), 1);
+        }
+        let plist = AGENTS[1].1.replace(HOST_ARGUMENT, &arguments);
+        let options = roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let xml = roxmltree::Document::parse_with_options(&plist, options).unwrap();
+        let array = xml.descendants().find(|n| n.has_tag_name("array")).unwrap();
+        let program: Vec<_> = array
+            .children()
+            .filter(|n| n.is_element())
+            .map(|n| n.text().unwrap())
+            .collect();
+        assert_eq!(
+            program,
+            [
+                app,
+                "--host",
+                "--data-dir",
+                "/Library/Application Support/Iris"
+            ]
+        );
+
+        for temporary in [
+            "/Volumes/Iris/Iris.app/Contents/MacOS/iris-app",
+            "/private/var/folders/ab/T/AppTranslocation/1F/d/Iris.app/Contents/MacOS/iris-app",
+        ] {
+            assert!(app_arguments(Path::new(temporary)).is_err(), "{temporary}");
+        }
     }
 
     #[test]

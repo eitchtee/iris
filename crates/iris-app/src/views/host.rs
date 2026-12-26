@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, rgb, Context, Div, Entity, EventEmitter, FontWeight, Stateful, Task,
+    div, prelude::*, px, rgb, App, Context, Div, Entity, EventEmitter, FontWeight, Stateful, Task,
     Window,
 };
 use iris_host::{cli, FileAccess};
@@ -12,13 +12,21 @@ use iris_proto::auth::DeviceId;
 use tokio::sync::mpsc;
 
 use crate::integration::HostBackendBridge;
-use crate::state::{AppConfig, HostEvent, HostPanelState, HostStatus, PeerInfo, Store};
+use crate::state::{
+    AppConfig, HostEvent, HostPanelState, HostStatus, PeerInfo, ServiceState, Store,
+};
 use crate::text_input::TextInput;
 use crate::ui::{self, button, card, dot, notice, row, theme, title_and_detail, ButtonKind};
 use crate::views::devices::Rename;
 
 const PERMISSION_CHECK: Duration = Duration::from_secs(5);
-const SERVICE_ACTIVE: &str = "Active in background — Lock Screen & UAC enabled";
+/// Whether this system has a service that can share instead of the app.
+const HAS_SERVICE: bool = cfg!(any(windows, target_os = "macos"));
+const SERVICE_ACTIVE: &str = if cfg!(target_os = "macos") {
+    "Active in background — Lock Screen enabled"
+} else {
+    "Active in background — Lock Screen & UAC enabled"
+};
 
 /// A device asks for approval.
 pub struct PairingRequested;
@@ -31,7 +39,7 @@ pub struct HostView {
     backend: Option<Rc<dyn HostBackendBridge>>,
     state: HostPanelState,
     config: AppConfig,
-    /// Sharing starts once Windows has told that its service does not share already.
+    /// Sharing starts once the system has told that the service does not share already.
     start_unless_service: bool,
     /// Sharing was on when remote unlock was enabled, and goes on if that fails.
     resume_sharing: bool,
@@ -65,7 +73,7 @@ impl HostView {
             backend.subscribe(sender);
             if config.auto_share {
                 state.starting();
-                if !cfg!(windows) {
+                if !HAS_SERVICE {
                     backend.start(config.host_port);
                 }
             }
@@ -91,7 +99,7 @@ impl HostView {
                     }
                 }
             }),
-            start_unless_service: cfg!(windows) && backend.is_some() && config.auto_share,
+            start_unless_service: HAS_SERVICE && backend.is_some() && config.auto_share,
             store,
             backend,
             state,
@@ -156,7 +164,7 @@ impl HostView {
     }
 
     fn host_event(&mut self, event: HostEvent, cx: &mut Context<Self>) {
-        let service_told = matches!(event, HostEvent::WindowsService(_));
+        let service_told = matches!(event, HostEvent::Service(_));
         let update = event == HostEvent::ServiceOutdated && !self.state.changing_unlock;
         let mut hide_error = false;
         match &event {
@@ -187,7 +195,7 @@ impl HostView {
         cx.notify();
     }
 
-    /// Either the Windows service shares this device or the app does, as they use the same port.
+    /// Either the service shares this device or the app does, as they use the same port.
     fn make_way_or_start(&mut self) {
         let start = std::mem::take(&mut self.start_unless_service);
         let Some(backend) = &self.backend else {
@@ -414,6 +422,16 @@ impl HostView {
                 .child(title_and_detail(check.name, check.detail))
                 .child(ui::muted(status))
                 .children(
+                    check
+                        .grant
+                        .filter(|_| check.ready == Some(false))
+                        .map(|grant| {
+                            button("grant-access", "Grant Access", ButtonKind::Primary, true)
+                                .aria_description(check.name)
+                                .on_click(move |_, _, cx| grant(cx))
+                        }),
+                )
+                .children(
                     (check.installed == Some(true)
                         && self.state.service_outdated
                         && !self.state.changing_unlock)
@@ -463,39 +481,50 @@ struct Check {
     ready: Option<bool>,
     /// For remote unlock, if known.
     installed: Option<bool>,
+    /// Asks the user for what is missing.
+    grant: Option<fn(&mut App)>,
+}
+
+fn remote_unlock_check(state: &HostPanelState) -> Check {
+    let detail = match state.service {
+        Some(ServiceState::Running) => SERVICE_ACTIVE,
+        Some(ServiceState::Stopped) => "The service is installed but not running",
+        Some(ServiceState::NotInstalled) if cfg!(target_os = "macos") => {
+            "Lets approved devices use the login window, and the lock screen without this app"
+        }
+        Some(ServiceState::NotInstalled) => {
+            "Lets approved devices see and use the lock screen and UAC prompts"
+        }
+        None => "Could not find out about the service",
+    };
+    Check {
+        name: "Remote unlock",
+        detail,
+        ready: state.service.map(|s| s == ServiceState::Running),
+        installed: state.service.map(|s| s != ServiceState::NotInstalled),
+        grant: None,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn platform_checks(state: &HostPanelState) -> Vec<Check> {
-    use crate::state::ServiceState;
-
-    let detail = match state.windows_service {
-        Some(ServiceState::Running) => SERVICE_ACTIVE,
-        Some(ServiceState::Stopped) => "IrisHostService is installed but not running",
-        Some(ServiceState::NotInstalled) => {
-            "Lets approved devices see and use the lock screen and UAC prompts"
-        }
-        None => "Could not ask Windows about IrisHostService",
-    };
-    vec![Check {
-        name: "Remote unlock",
-        detail,
-        ready: state.windows_service.map(|s| s == ServiceState::Running),
-        installed: state
-            .windows_service
-            .map(|s| s != ServiceState::NotInstalled),
-    }]
+    vec![remote_unlock_check(state)]
 }
 
 #[cfg(target_os = "macos")]
-fn platform_checks(_: &HostPanelState) -> Vec<Check> {
+fn platform_checks(state: &HostPanelState) -> Vec<Check> {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
     }
-    // From `iris_host::self_install`.
-    let plist = "/Library/LaunchAgents/com.iris.host.daemon.plist";
-    let installed = std::path::Path::new(plist).exists();
+    fn grant_screen_recording(cx: &mut App) {
+        // Also adds Iris to the list in the settings. SAFETY: no preconditions.
+        unsafe { CGRequestScreenCaptureAccess() };
+        cx.open_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        );
+    }
     vec![
         Check {
             name: "Screen Recording",
@@ -503,24 +532,16 @@ fn platform_checks(_: &HostPanelState) -> Vec<Check> {
             // SAFETY: no preconditions.
             ready: Some(unsafe { CGPreflightScreenCaptureAccess() }),
             installed: None,
+            grant: Some(grant_screen_recording),
         },
         Check {
             name: "Accessibility",
             detail: "Lets viewers use the keyboard and pointer",
             ready: Some(iris_input_capture::accessibility_permission_granted()),
             installed: None,
+            grant: None,
         },
-        Check {
-            name: "Remote unlock",
-            // The permissions above are this app's; nothing can tell those of another program.
-            detail: if installed {
-                "Installed — allow iris-host under Screen Recording and Accessibility too"
-            } else {
-                "Lets approved devices use the login window, and the lock screen without this app"
-            },
-            ready: Some(installed),
-            installed: Some(installed),
-        },
+        remote_unlock_check(state),
     ]
 }
 
@@ -633,12 +654,10 @@ mod tests {
         assert!(view.read_with(cx, |view, _| view.rename.is_none()));
     }
 
-    /// The button needs a service state, which only Windows reports.
-    #[cfg(windows)]
+    /// The button needs a service state, which only these systems report.
+    #[cfg(any(windows, target_os = "macos"))]
     #[gpui::test]
     fn remote_unlock_is_enabled_and_disabled_in_the_app(cx: &mut TestAppContext) {
-        use crate::state::ServiceState;
-
         let folder = tempfile::tempdir().unwrap();
         let store = Store::at(folder.path().into());
         let config = |auto_share| AppConfig {
@@ -666,7 +685,7 @@ mod tests {
         assert!(cx.debug_bounds("remote-unlock").is_none());
 
         tell(cx, HostEvent::Listening { port: 9000 });
-        let service = |state| HostEvent::WindowsService(Some(state));
+        let service = |state| HostEvent::Service(Some(state));
         assert!(calls.0.borrow().is_empty());
         tell(cx, service(ServiceState::NotInstalled));
         click(cx);
@@ -698,13 +717,11 @@ mod tests {
         assert_eq!(calls.0.borrow().len(), 2);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[gpui::test]
     fn an_outdated_service_is_updated_once_unasked_and_shares_instead_of_the_app(
         cx: &mut TestAppContext,
     ) {
-        use crate::state::ServiceState;
-
         let folder = tempfile::tempdir().unwrap();
         let store = Store::at(folder.path().into());
         let config = AppConfig {
@@ -724,7 +741,7 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("toggle-sharing").is_some());
 
-        tell(cx, HostEvent::WindowsService(Some(ServiceState::Running)));
+        tell(cx, HostEvent::Service(Some(ServiceState::Running)));
         tell(cx, HostEvent::Stopped);
         assert_eq!(*calls.0.borrow(), [None]);
         assert!(cx.debug_bounds("toggle-sharing").is_none());
@@ -777,10 +794,10 @@ mod tests {
         assert_eq!(store.load_config().unwrap(), config(true));
 
         let (view, calls) = open(cx);
-        // Also if Windows would not say whether the service runs.
+        // Also if the system would not say whether the service runs.
         view.update(cx, |view, cx| {
-            view.host_event(HostEvent::WindowsService(None), cx);
-            view.host_event(HostEvent::WindowsService(None), cx);
+            view.host_event(HostEvent::Service(None), cx);
+            view.host_event(HostEvent::Service(None), cx);
         });
         assert_eq!(*calls.borrow(), [Some(9000)]);
         view.update(cx, |view, cx| {
