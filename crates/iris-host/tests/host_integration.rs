@@ -310,7 +310,9 @@ impl ServerCertVerifier for Pinned {
 }
 
 async fn connect(host: &HostHandle) -> TlsStream<TcpStream> {
-    connect_to(host, host.status().bind_addr).await
+    // Windows refuses to connect to an unspecified address, which some hosts here listen on.
+    let port = host.status().bind_addr.port();
+    connect_to(host, (Ipv4Addr::LOCALHOST, port).into()).await
 }
 
 /// Trusts only the certificate of `host`.
@@ -1216,6 +1218,7 @@ async fn check_port_is_exclusive_until_shutdown(ip: Ipv4Addr) {
     if ip.is_unspecified() && std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
         connect_to(&host, (Ipv6Addr::LOCALHOST, port).into()).await;
     }
+    let (before, _) = Client::paired_with(&host).await;
 
     let taken = start_at(dir.path(), ip, port).await.err();
     let taken = taken.expect("the port is taken");
@@ -1223,8 +1226,9 @@ async fn check_port_is_exclusive_until_shutdown(ip: Ipv4Addr) {
     // Sharing can resume at once, even if a client has not hung up yet.
     host.shutdown().await;
     let again = start_at(dir.path(), ip, port).await.unwrap();
-    let (client_again, _) = Client::paired_with(&again).await;
-    assert!(client_again.1.contains(Capabilities::QUIC_MEDIA));
+    let (after, _) = Client::paired_with(&again).await;
+    // Includes QUIC, unless Windows reserves this port for UDP.
+    assert_eq!(after.1, before.1);
     again.shutdown().await;
     drop(client);
 }
