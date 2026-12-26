@@ -4,7 +4,7 @@
 use std::{
     future::pending,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc::{channel, Receiver, Sender, TryRecvError},
         Arc,
     },
@@ -41,7 +41,8 @@ use tokio::{
 use crate::{
     clean_name,
     server::{Host, Live},
-    CapturedFrame, HostBackend, PairingPrompt,
+    ActiveSessionInfo, CapturedFrame, HostBackend, HostSessionEvent, PairingPrompt,
+    SessionPermissions,
 };
 
 /// For each step of the handshake that a program answers.
@@ -169,6 +170,10 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
         send(socket, &rejected).await?;
         return Err(e.to_string());
     }
+    if host.refuses(&client.public_key) {
+        send(socket, &rejected).await?;
+        return Err("the user has just disconnected it".into());
+    }
     if host.trust.is_trusted(&client.public_key) {
         return Ok(client);
     }
@@ -232,10 +237,19 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
         .contains(Capabilities::AUDIO)
         .then(|| host.backend.audio())
         .flatten();
-    let writer = tokio::spawn(write(sink, out_rx, audio, video_rx, generation.clone()));
+    let (permissions, mut allowed) = watch::channel(SessionPermissions::default());
+    let sending = write(
+        sink,
+        out_rx,
+        audio,
+        video_rx,
+        generation.clone(),
+        allowed.clone(),
+    );
+    let writer = tokio::spawn(sending);
 
     let mut clipboard = host.backend.clipboard();
-    let mut session = Session::new(host.clone(), client, out, video, generation);
+    let mut session = Session::new(host.clone(), client, out, video, generation, permissions);
     let why: Result<(), Ended> = async {
         session.start()?;
         let mut tick = interval(TICK);
@@ -258,6 +272,10 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
         loop {
             tokio::select! {
                 _ = host.cancel.cancelled() => return Err("the host is stopping".into()),
+                changed = allowed.changed() => {
+                    changed.map_err(|_| "disconnected by the user")?;
+                    session.permissions_changed();
+                }
                 _ = tick.tick() => {
                     if heard.elapsed() > SILENCE_TIMEOUT {
                         return Err("the connection was lost".into());
@@ -313,6 +331,7 @@ async fn write(
     mut audio: Option<mpsc::Receiver<BinaryFrame>>,
     mut video: mpsc::Receiver<BinaryFrame>,
     generation: Arc<AtomicU32>,
+    allowed: watch::Receiver<SessionPermissions>,
 ) {
     let mut ping = interval(PING_INTERVAL);
     let mut buffer = BytesMut::new();
@@ -325,6 +344,10 @@ async fn write(
             },
             _ = ping.tick() => Message::Ping(Default::default()),
             Some(frame) = async { audio.as_mut()?.recv().await } => {
+                // Still taken, so that none of it is left over for later.
+                if !allowed.borrow().audio {
+                    continue;
+                }
                 frame.encode(&mut buffer);
                 Message::Binary(buffer.split().freeze())
             }
@@ -362,8 +385,10 @@ struct Stream {
 }
 
 struct Session {
+    id: u64,
     host: Arc<Host>,
     client: ClientHello,
+    allowed: watch::Receiver<SessionPermissions>,
     token: String,
     out: mpsc::Sender<String>,
     video: mpsc::Sender<BinaryFrame>,
@@ -391,13 +416,13 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.release_all();
-        let hash = content_sha256(self.token.as_bytes());
         // Still locked while unmuting, so that this can't undo what a new session asks for.
         let mut live = self.host.live.lock();
-        live.retain(|l| l.token_hash != hash);
+        live.retain(|l| l.session_id != self.id);
         if live.is_empty() {
             self.host.backend.set_audio_muted(false);
         }
+        self.host.tell(HostSessionEvent::Disconnected(self.id));
     }
 }
 
@@ -408,15 +433,36 @@ impl Session {
         out: mpsc::Sender<String>,
         video: mpsc::Sender<BinaryFrame>,
         generation: Arc<AtomicU32>,
+        permissions: watch::Sender<SessionPermissions>,
     ) -> Self {
+        // Not by host, so that a late request can't hit a session of the next one.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let allowed = permissions.subscribe();
+        let trusted = host.trust.list_trusted();
+        let trusted = trusted
+            .into_iter()
+            .find(|c| c.public_key() == Some(client.public_key));
+        let info = ActiveSessionInfo {
+            session_id: id,
+            device_id: DeviceId::from_public_key(&client.public_key).to_string(),
+            device_name: trusted.map_or_else(|| clean_name(&client.device_name), |c| c.label),
+            permissions: *allowed.borrow(),
+        };
         let token = BASE64_URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         host.live.lock().push(Live {
+            session_id: id,
+            public_key: client.public_key,
+            permissions,
             token_hash: content_sha256(token.as_bytes()),
             display_id: None,
         });
+        host.tell(HostSessionEvent::Connected(info));
         Self {
+            id,
             host,
             client,
+            allowed,
             token,
             out,
             video,
@@ -560,9 +606,8 @@ impl Session {
         self.active = display.clone();
         self.follow
             .set_current(display.as_ref().map(|d| d.id.clone()));
-        let hash = content_sha256(self.token.as_bytes());
         for live in self.host.live.lock().iter_mut() {
-            if live.token_hash == hash {
+            if live.session_id == self.id {
                 live.display_id = display.as_ref().map(|d| d.id.clone());
             }
         }
@@ -606,9 +651,22 @@ impl Session {
         Ok(())
     }
 
+    fn permissions_changed(&mut self) {
+        let allowed = *self.allowed.borrow();
+        if !allowed.input {
+            self.release_all();
+        }
+        if !allowed.clipboard {
+            // Either side may copy something else before it is allowed again.
+            self.clipboard_hash = None;
+        }
+    }
+
     /// Sends the client what was copied on the host, unless it is what the client just sent.
     fn share_clipboard(&mut self, content: ClipboardContent) -> Result<(), Ended> {
-        if !self.client.capabilities.contains(Capabilities::CLIPBOARD) {
+        if !self.client.capabilities.contains(Capabilities::CLIPBOARD)
+            || !self.allowed.borrow().clipboard
+        {
             return Ok(());
         }
         let content_hash = hash(&content);
@@ -677,14 +735,20 @@ impl Session {
                 if actual != content_hash {
                     return Err("a clipboard update does not match its hash".into());
                 }
-                if self.clipboard_sequence.is_none_or(|last| sequence > last) {
+                if self.allowed.borrow().clipboard
+                    && self.clipboard_sequence.is_none_or(|last| sequence > last)
+                {
                     self.clipboard_sequence = Some(sequence);
                     if self.clipboard_hash.replace(actual) != Some(actual) {
                         self.host.backend.set_clipboard(content);
                     }
                 }
             }
-            ControlMessage::SendSas => self.host.backend.send_sas(),
+            ControlMessage::SendSas => {
+                if self.allowed.borrow().input {
+                    self.host.backend.send_sas();
+                }
+            }
             ControlMessage::WakeDisplay => self.host.backend.wake_display(),
             ControlMessage::SetHostAudioMute { muted } => self.host.backend.set_audio_muted(muted),
             ControlMessage::SetShowHostCursor { show } => {
@@ -704,8 +768,11 @@ impl Session {
         Ok(())
     }
 
-    /// Passes on the input that the current mode allows.
+    /// Passes on the input that the host's user and the current mode allow.
     fn input(&self, mut event: InputEvent) {
+        if !self.allowed.borrow().input {
+            return;
+        }
         let allowed = match &mut event {
             InputEvent::MouseMoveAbs { x, y, display_gen } => {
                 (*x, *y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
@@ -728,7 +795,10 @@ impl Session {
     }
 
     fn release_all(&self) {
-        self.input(InputEvent::ReleaseAllKeys);
+        // Also once input is no longer allowed.
+        self.host
+            .backend
+            .input(InputEvent::ReleaseAllKeys, self.active.as_ref());
     }
 }
 

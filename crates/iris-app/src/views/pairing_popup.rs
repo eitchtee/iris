@@ -1,0 +1,72 @@
+//! The window that asks whether an unknown device may connect.
+
+use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Window};
+
+use crate::host_windows::ProtectedWindow;
+use crate::state::PeerInfo;
+use crate::ui::{self, button, card, navigate_focus, row, title_and_detail, ButtonKind};
+use crate::views::host::HostView;
+
+pub struct PairingPopup {
+    host: Entity<HostView>,
+    peer: PeerInfo,
+    _protected: ProtectedWindow,
+}
+
+impl PairingPopup {
+    pub fn new(host: Entity<HostView>, peer: PeerInfo, window: &Window) -> Self {
+        Self {
+            host,
+            peer,
+            _protected: ProtectedWindow::new(window),
+        }
+    }
+
+    /// Answering closes the window.
+    fn decide(&mut self, accepted: bool, cx: &mut Context<Self>) {
+        let key = self.peer.public_key;
+        self.host
+            .update(cx, |host, cx| host.decide(key, accepted, cx));
+    }
+}
+
+impl Render for PairingPopup {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = self.peer.device_id().to_string();
+        // Nothing has the focus at first, so that a key typed just now can't answer.
+        ui::window_frame()
+            .on_key_down(navigate_focus)
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Allow this device to connect?"),
+            )
+            .child(card().child(row(true).child(title_and_detail(self.peer.name.clone(), id))))
+            .child(ui::muted(
+                "Allow it only if the ID matches the one shown on that device. It can then connect \
+                 again without asking.",
+            ))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("decline", "Decline", ButtonKind::Danger, true)
+                            .debug_selector(|| "decline".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.decide(false, cx))),
+                    )
+                    .child(
+                        button("allow", "Allow", ButtonKind::Primary, true)
+                            .debug_selector(|| "allow".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.decide(true, cx))),
+                    ),
+            )
+    }
+}

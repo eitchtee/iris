@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use iris_host::trust::TrustStore;
 use iris_host::{
-    self_install, FileAccess, HostConfig, HostError, HostHandle, HostServer, PairingPrompt,
+    self_install, FileAccess, HostConfig, HostError, HostHandle, HostServer, HostSessionEvent,
+    PairingPrompt, SessionPermissions,
 };
 use iris_proto::auth::DeviceId;
 use tokio::runtime::Handle;
@@ -37,6 +38,8 @@ enum Command {
     Decide([u8; 32], bool),
     Revoke([u8; 32]),
     Rename([u8; 32], String),
+    SetPermissions(u64, SessionPermissions),
+    Disconnect(u64),
     SetRemoteUnlock(bool),
 }
 
@@ -86,6 +89,14 @@ impl HostBackendBridge for HostBridge {
 
     fn rename(&self, public_key: [u8; 32], label: String) {
         self.send(Command::Rename(public_key, label));
+    }
+
+    fn set_session_permissions(&self, session_id: u64, permissions: SessionPermissions) {
+        self.send(Command::SetPermissions(session_id, permissions));
+    }
+
+    fn disconnect_session(&self, session_id: u64) {
+        self.send(Command::Disconnect(session_id));
     }
 
     fn set_remote_unlock(&self, enabled: bool) {
@@ -204,6 +215,7 @@ mod service {
 struct Sharing {
     settings: HostSettings,
     pairing: mpsc::Sender<PairingPrompt>,
+    sessions: UnboundedSender<HostSessionEvent>,
     events: Option<UnboundedSender<HostEvent>>,
     /// Tells the watch of the service to look now.
     service_changed: Arc<Notify>,
@@ -217,9 +229,11 @@ struct Sharing {
 
 async fn run(settings: HostSettings, mut commands: UnboundedReceiver<Command>) {
     let (pairing, mut prompts) = mpsc::channel(8);
+    let (sessions, mut session_events) = mpsc::unbounded_channel();
     let mut sharing = Sharing {
         settings,
         pairing,
+        sessions,
         events: None,
         service_changed: Arc::default(),
         host: None,
@@ -235,6 +249,10 @@ async fn run(settings: HostSettings, mut commands: UnboundedReceiver<Command>) {
                 None => return,
             },
             Some(prompt) = prompts.recv() => sharing.ask(prompt),
+            Some(event) = session_events.recv() => sharing.emit(match event {
+                HostSessionEvent::Connected(session) => HostEvent::SessionStarted(session),
+                HostSessionEvent::Disconnected(id) => HostEvent::SessionEnded(id),
+            }),
             _ = tick.tick(), if sharing.host.is_some() => sharing.refresh(),
         }
     }
@@ -287,6 +305,16 @@ impl Sharing {
                 }
                 self.report_trusted();
             }
+            Command::SetPermissions(id, permissions) => {
+                if let Some(host) = &self.host {
+                    host.set_session_permissions(id, permissions);
+                }
+            }
+            Command::Disconnect(id) => {
+                if let Some(host) = &self.host {
+                    host.disconnect_session(id);
+                }
+            }
             Command::SetRemoteUnlock(enabled) => {
                 if enabled {
                     self.stop().await;
@@ -301,6 +329,7 @@ impl Sharing {
         let settings = &self.settings;
         let mut config = HostConfig::new(settings.data_dir.clone(), self.pairing.clone());
         config.files = settings.files.clone();
+        config.sessions = Some(self.sessions.clone());
         config.bind_addr = (settings.ip, port).into();
         match HostServer::start(config).await {
             Ok(host) => {

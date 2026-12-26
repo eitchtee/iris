@@ -1,6 +1,7 @@
 //! The HTTPS server that sessions and file transfers run on.
 
 use std::{
+    collections::HashMap,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
@@ -27,7 +28,7 @@ use parking_lot::Mutex;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -47,6 +48,10 @@ const MAX_MESSAGE: usize = 32 << 20;
 /// How long a client gets for the TLS handshake, and then for its HTTP request headers.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a client that this host's user disconnected is refused. Clients take the end of a
+/// connection for a lost link and come back within seconds, but give up once they are refused.
+const REFUSE_AFTER_DISCONNECT: Duration = Duration::from_secs(10);
+
 pub struct HostConfig {
     /// Holds the host's identity, certificate and pairings.
     pub data_dir: PathBuf,
@@ -60,6 +65,8 @@ pub struct HostConfig {
     pub advertise: bool,
     /// Where unknown clients that ask to pair are sent.
     pub pairing: mpsc::Sender<PairingPrompt>,
+    /// Hears of every session that starts or ends.
+    pub sessions: Option<mpsc::UnboundedSender<HostSessionEvent>>,
     pub backend: Arc<dyn HostBackend>,
 }
 
@@ -73,6 +80,7 @@ impl HostConfig {
             extra_hosts: Vec::new(),
             advertise: true,
             pairing,
+            sessions: None,
             backend: Arc::new(LiveHostBackend::new()),
         }
     }
@@ -89,8 +97,50 @@ pub struct HostStatus {
     pub active_display_id: Option<String>,
 }
 
-/// An authenticated session.
+/// What a session may do, besides showing the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPermissions {
+    /// Keyboard, mouse and Ctrl+Alt+Del.
+    pub input: bool,
+    /// Both ways.
+    pub clipboard: bool,
+    pub audio: bool,
+    pub files: bool,
+}
+
+impl Default for SessionPermissions {
+    fn default() -> Self {
+        Self {
+            input: true,
+            clipboard: true,
+            audio: true,
+            files: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSessionInfo {
+    /// Never used again while this program runs.
+    pub session_id: u64,
+    pub device_id: String,
+    /// The label it was given when it was paired or renamed.
+    pub device_name: String,
+    pub permissions: SessionPermissions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostSessionEvent {
+    Connected(ActiveSessionInfo),
+    /// The session with this ID has ended, for whatever reason.
+    Disconnected(u64),
+}
+
+/// An authenticated session. It ends when this is removed.
 pub(crate) struct Live {
+    pub session_id: u64,
+    pub public_key: [u8; 32],
+    pub permissions: watch::Sender<SessionPermissions>,
     /// Hashed, so that comparing it takes the same time however much of a guess is right.
     pub token_hash: [u8; 32],
     pub display_id: Option<String>,
@@ -105,16 +155,36 @@ pub(crate) struct Host {
     pub files: FileAccess,
     pub backend: Arc<dyn HostBackend>,
     pub pairing: mpsc::Sender<PairingPrompt>,
+    pub sessions: Option<mpsc::UnboundedSender<HostSessionEvent>>,
     pub live: Mutex<Vec<Live>>,
+    /// Clients that the user disconnected, and when.
+    refused: Mutex<HashMap<[u8; 32], Instant>>,
     pub started: Instant,
     pub cancel: CancellationToken,
     tasks: TaskTracker,
 }
 
 impl Host {
-    pub fn is_session_token(&self, token: &str) -> bool {
+    /// What the session with this token may do, now and later. `None` if there is no such session.
+    pub fn permissions(&self, token: &str) -> Option<watch::Receiver<SessionPermissions>> {
         let hash = content_sha256(token.as_bytes());
-        self.live.lock().iter().any(|l| l.token_hash == hash)
+        let live = self.live.lock();
+        let session = live.iter().find(|l| l.token_hash == hash)?;
+        Some(session.permissions.subscribe())
+    }
+
+    /// The user has just disconnected this client.
+    pub fn refuses(&self, public_key: &[u8; 32]) -> bool {
+        let refused = self.refused.lock();
+        refused
+            .get(public_key)
+            .is_some_and(|since| since.elapsed() < REFUSE_AFTER_DISCONNECT)
+    }
+
+    pub fn tell(&self, event: HostSessionEvent) {
+        if let Some(sessions) = &self.sessions {
+            let _ = sessions.send(event);
+        }
     }
 }
 
@@ -159,7 +229,9 @@ impl HostServer {
             files,
             backend: config.backend,
             pairing: config.pairing,
+            sessions: config.sessions,
             live: Mutex::default(),
+            refused: Mutex::default(),
             started: Instant::now(),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -207,6 +279,35 @@ impl HostHandle {
 
     pub fn trust(&self) -> &Arc<TrustStore> {
         &self.host.trust
+    }
+
+    /// Takes effect at once, also for file transfers that are running. Does nothing if the session
+    /// has ended.
+    pub fn set_session_permissions(&self, session_id: u64, permissions: SessionPermissions) {
+        let live = self.host.live.lock();
+        if let Some(session) = live.iter().find(|l| l.session_id == session_id) {
+            session.permissions.send_replace(permissions);
+        }
+    }
+
+    /// Ends one session, its file transfers too, and refuses its client for a moment so that it
+    /// doesn't reconnect by itself.
+    pub fn disconnect_session(&self, session_id: u64) {
+        let mut live = self.host.live.lock();
+        let Some(index) = live.iter().position(|l| l.session_id == session_id) else {
+            return;
+        };
+        let session = live.remove(index);
+        let mut refused = self.host.refused.lock();
+        refused.retain(|_, since| since.elapsed() < REFUSE_AFTER_DISCONNECT);
+        refused.insert(session.public_key, Instant::now());
+        // Stops what is under way before the session's own task gets to run.
+        session.permissions.send_replace(SessionPermissions {
+            input: false,
+            clipboard: false,
+            audio: false,
+            files: false,
+        });
     }
 
     /// Ends every session and waits until the port is free.

@@ -5,6 +5,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 pub use iris_host::self_install::ServiceState;
+use iris_host::ActiveSessionInfo;
 use iris_input_capture::CaptureMode;
 use iris_proto::auth::{DeviceId, DeviceIdentity};
 use iris_proto::protocol::{
@@ -537,6 +538,8 @@ pub enum HostEvent {
     Error(String),
     Viewers(usize),
     PairingRequested(PeerInfo),
+    SessionStarted(ActiveSessionInfo),
+    SessionEnded(u64),
     /// The client gave up before anyone answered.
     PairingCancelled {
         public_key: [u8; 32],
@@ -555,6 +558,7 @@ pub struct HostPanelState {
     pub status: HostStatus,
     pub viewers: usize,
     pub pending: Vec<PeerInfo>,
+    pub sessions: Vec<ActiveSessionInfo>,
     pub trusted: Vec<PeerInfo>,
     /// `None` until the system has told.
     pub service: Option<ServiceState>,
@@ -585,6 +589,8 @@ impl HostPanelState {
                 self.take_pending(&peer.public_key);
                 self.pending.push(peer);
             }
+            HostEvent::SessionStarted(session) => self.sessions.push(session),
+            HostEvent::SessionEnded(id) => self.sessions.retain(|s| s.session_id != id),
             HostEvent::PairingCancelled { public_key } => {
                 self.take_pending(&public_key);
             }
