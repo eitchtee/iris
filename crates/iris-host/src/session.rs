@@ -335,6 +335,8 @@ async fn write(
 struct Show {
     display: DisplayInfo,
     generation: u32,
+    /// The host's own cursor.
+    cursor: bool,
 }
 
 /// The threads that capture and encode. They end when this is dropped.
@@ -357,6 +359,7 @@ struct Session {
     displays: Vec<DisplayInfo>,
     active: Option<DisplayInfo>,
     stream: Option<Stream>,
+    show_cursor: bool,
     follow: FollowController,
     mouse_grab: MouseGrabDetector,
     mode: InputMode,
@@ -406,6 +409,7 @@ impl Session {
             displays: Vec::new(),
             active: None,
             stream: None,
+            show_cursor: false,
             follow: FollowController::default(),
             mouse_grab: MouseGrabDetector::default(),
             mode: InputMode::Desktop,
@@ -547,6 +551,7 @@ impl Session {
         let mut show = Show {
             display,
             generation,
+            cursor: self.show_cursor,
         };
         if let Some(stream) = &mut self.stream {
             match stream.show.send(show) {
@@ -657,6 +662,17 @@ impl Session {
             ControlMessage::SendSas => self.host.backend.send_sas(),
             ControlMessage::WakeDisplay => self.host.backend.wake_display(),
             ControlMessage::SetHostAudioMute { muted } => self.host.backend.set_audio_muted(muted),
+            ControlMessage::SetShowHostCursor { show } => {
+                self.show_cursor = show;
+                if let (Some(stream), Some(display)) = (&self.stream, &self.active) {
+                    // A stream that has failed is started again with this by `tick`.
+                    let _ = stream.show.send(Show {
+                        display: display.clone(),
+                        generation: self.generation.load(Ordering::Relaxed),
+                        cursor: show,
+                    });
+                }
+            }
             // Handshake messages that come too late, and those only a host sends.
             _ => log::debug!("ignored an unexpected message"),
         }
@@ -811,6 +827,7 @@ fn capture(
 ) -> Result<(), String> {
     let _close = Close(mailbox);
     let mut source = backend.open_display(&show.display)?;
+    source.set_show_cursor(show.cursor);
     let mut last: Option<CapturedFrame> = None;
     let mut due = Instant::now();
     while !mailbox.slot.lock().closed {
@@ -826,6 +843,9 @@ fn capture(
             if next.display != show.display {
                 last = None;
                 source.switch_display(&next.display)?;
+            }
+            if next.cursor != show.cursor {
+                source.set_show_cursor(next.cursor);
             }
             show = next;
             // Its keyframe can't wait for a picture that may never change again.
@@ -1044,6 +1064,7 @@ mod live_tests {
                 let show = Show {
                     display: display.clone(),
                     generation: 1,
+                    cursor: false,
                 };
                 let (backend, out) = (&backend, out.downgrade());
                 let runtime = runtime.handle();

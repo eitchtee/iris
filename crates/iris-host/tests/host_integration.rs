@@ -60,6 +60,8 @@ struct TestBackend {
     clipboard: watch::Sender<Option<ClipboardContent>>,
     /// To every session that takes sound.
     audio: Mutex<Vec<mpsc::Sender<BinaryFrame>>>,
+    /// What capturing was told about the cursor, and the display it was on.
+    cursor: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
 fn display(id: &str, width: u32) -> DisplayInfo {
@@ -87,7 +89,11 @@ impl HostBackend for TestBackend {
     }
 
     fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
-        Ok(Box::new(StillSource(Some(display.clone()))))
+        Ok(Box::new(StillSource {
+            unseen: Some(display.clone()),
+            display: display.clone(),
+            cursor: self.cursor.clone(),
+        }))
     }
 
     fn focus(&self, _: &[DisplayInfo]) -> FocusSample {
@@ -140,12 +146,17 @@ impl HostBackend for TestBackend {
 }
 
 /// A display on which nothing changes, so it has only one frame each time it is opened.
-struct StillSource(Option<DisplayInfo>);
+/// Showing the cursor or not makes another.
+struct StillSource {
+    unseen: Option<DisplayInfo>,
+    display: DisplayInfo,
+    cursor: Arc<Mutex<Vec<(String, bool)>>>,
+}
 
 impl FrameSource for StillSource {
     fn next_frame(&mut self) -> Result<Option<CapturedFrame>, String> {
         thread::sleep(Duration::from_millis(5));
-        let Some(display) = self.0.take() else {
+        let Some(display) = self.unseen.take() else {
             return Ok(None);
         };
         let (w, h) = (display.width as usize, display.height as usize);
@@ -163,8 +174,14 @@ impl FrameSource for StillSource {
     }
 
     fn switch_display(&mut self, display: &DisplayInfo) -> Result<(), String> {
-        self.0 = Some(display.clone());
+        self.unseen = Some(display.clone());
+        self.display = display.clone();
         Ok(())
+    }
+
+    fn set_show_cursor(&mut self, show: bool) {
+        self.unseen = Some(self.display.clone());
+        self.cursor.lock().push((self.display.id.clone(), show));
     }
 }
 
@@ -820,6 +837,40 @@ async fn stream_moves_between_displays() {
 }
 
 #[tokio::test]
+async fn the_host_cursor_is_toggled_without_a_new_stream() {
+    let f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    let (_, first) = client.video().await;
+    let told = async |count| {
+        let wait = async {
+            while f.backend.cursor.lock().len() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), wait).await.unwrap();
+        f.backend.cursor.lock().last().cloned().unwrap()
+    };
+    assert_eq!(told(1).await, ("one".into(), false));
+    client
+        .send(ControlMessage::SetShowHostCursor { show: true })
+        .await;
+    assert_eq!(told(2).await, ("one".into(), true));
+    // Later pictures continue the stream.
+    assert_eq!(client.video().await, (false, first));
+
+    // The same capture goes on to the next display, so it isn't told again.
+    let display_id = "two".into();
+    client
+        .send(ControlMessage::SelectDisplay { display_id })
+        .await;
+    while client.video().await != (true, first + 1) {}
+    client
+        .send(ControlMessage::SetShowHostCursor { show: false })
+        .await;
+    assert_eq!(told(3).await, ("two".into(), false));
+}
+
+#[tokio::test]
 async fn follow_modes_choose_what_to_follow() {
     let f = start().await;
     let (mut client, _) = Client::paired(&f).await;
@@ -1006,7 +1057,8 @@ async fn live_backend_streams_every_display() {
         | Capabilities::GAME_MODE
         | Capabilities::FULL_HOTKEY_CAPTURE
         | Capabilities::AUDIO
-        | Capabilities::HOST_AUDIO_MUTE;
+        | Capabilities::HOST_AUDIO_MUTE
+        | Capabilities::HOST_CURSOR;
     assert!(client.1.contains(live));
 
     let mut decoder = iris_decode::video::create_default_decoder();

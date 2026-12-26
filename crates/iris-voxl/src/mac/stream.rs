@@ -65,6 +65,7 @@ unsafe impl<T> Send for SendBox<T> {}
 /// A running capture; stops when dropped.
 pub struct Stream {
     stream: SendBox<Retained<SCStream>>,
+    config: SendBox<Retained<SCStreamConfiguration>>,
     _output: SendBox<Retained<Output>>,
     _queue: SendBox<dispatch2::DispatchRetained<DispatchQueue>>,
     /// Set when ScreenCaptureKit ends the stream (display gone, permission revoked).
@@ -114,7 +115,7 @@ pub fn start(
     let stopped = Arc::new(AtomicBool::new(false));
     let output = Output::new(Box::new(handler), stopped.clone());
     let queue = DispatchQueue::new(&format!("voxl.{name}"), None);
-    let stream = unsafe {
+    let (stream, config) = unsafe {
         let filter = SCContentFilter::initWithDisplay_excludingWindows(
             SCContentFilter::alloc(),
             &d,
@@ -137,7 +138,7 @@ pub fn start(
                 )
                 .map_err(|e| format!("adding a stream output: {}", e.localizedDescription()))?;
         }
-        stream
+        (stream, cfg)
     };
     let (tx, rx) = mpsc::channel::<Option<String>>();
     let done = block2::RcBlock::new(move |err: *mut NSError| {
@@ -151,10 +152,28 @@ pub fn start(
     }
     Ok(Stream {
         stream: SendBox(stream),
+        config: SendBox(config),
         _output: SendBox(output),
         _queue: SendBox(queue),
         stopped,
     })
+}
+
+impl Stream {
+    /// Changes the configuration while the capture goes on.
+    pub fn reconfigure(&self, change: impl FnOnce(&SCStreamConfiguration)) {
+        change(&self.config.0);
+        let done = block2::RcBlock::new(|err: *mut NSError| {
+            if let Some(e) = unsafe { err.as_ref() } {
+                log::warn!("changing a screen capture: {}", e.localizedDescription());
+            }
+        });
+        unsafe {
+            self.stream
+                .0
+                .updateConfiguration_completionHandler(&self.config.0, Some(&done))
+        };
+    }
 }
 
 impl Drop for Stream {
