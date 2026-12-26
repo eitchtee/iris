@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement,
-    Bounds, Context, Div, DragMoveEvent, ElementInputHandler, Empty, Entity, EntityInputHandler,
-    EventEmitter, ExternalPaths, FocusHandle, FontWeight, HitboxBehavior, HoverListenerMode,
-    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    NavigationDirection, Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString, Stateful,
-    Subscription, Task, Toggled, UTF16Selection, Window,
+    Bounds, Context, CursorStyle, Div, DragMoveEvent, ElementInputHandler, Empty, Entity,
+    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, FontWeight, HitboxBehavior,
+    HoverListenerMode, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, Role, ScrollDelta,
+    ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled, UTF16Selection, Window,
 };
 use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
@@ -166,6 +166,8 @@ pub struct SessionView {
     /// Set while the pointer is on the picture and the host shows its own or hides it.
     hidden_cursor: Option<HiddenCursor>,
     remote_cursor: RemoteCursor,
+    /// Over the picture. Stays as it is in game mode, see [`Self::sync_cursor`].
+    cursor_style: CursorStyle,
     picture: Option<VideoPicture>,
     files: Option<Entity<FilesDrawer>>,
     file_session: Option<FileSession>,
@@ -263,6 +265,7 @@ impl SessionView {
             over_picture: false,
             hidden_cursor: None,
             remote_cursor: RemoteCursor::default(),
+            cursor_style: CursorStyle::default(),
             picture: None,
             files: None,
             file_session: None,
@@ -580,6 +583,8 @@ impl SessionView {
         if let Err(failure) = self.capture.set_mode(mode, native_window(window)) {
             self.capture_failed(failure);
         }
+        // Not left to `render`, which does not run for a minimized window.
+        self.sync_cursor(window);
         cx.notify();
     }
 
@@ -807,6 +812,7 @@ impl SessionView {
     }
 
     /// Makes this device's cursor what it has to be over the picture, or anywhere else its own.
+    /// In game mode the capture hides it, and on macOS every change would show it again.
     fn sync_cursor(&mut self, window: &Window) {
         let in_video =
             self.hud.show_host_cursor && self.hud.capabilities.contains(Capabilities::HOST_CURSOR);
@@ -819,8 +825,11 @@ impl SessionView {
         }
         if follow {
             self.remote_cursor.apply(native_window(window));
-        } else {
+        } else if !self.hud.game_mode {
             self.remote_cursor.clear();
+        }
+        if !self.hud.game_mode {
+            self.cursor_style = self.remote_cursor.style();
         }
     }
 
@@ -828,7 +837,9 @@ impl SessionView {
     fn leave_picture(&mut self) {
         self.over_picture = false;
         self.hidden_cursor = None;
-        self.remote_cursor.clear();
+        if !self.hud.game_mode {
+            self.remote_cursor.clear();
+        }
     }
 
     fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -1094,8 +1105,11 @@ impl SessionView {
             },
             move |bounds, on_picture, window, cx| {
                 let (focus, rect, cursor) = view.update(cx, |this, _| {
-                    let cursor = this.remote_cursor.style();
-                    (this.screen_focus.clone(), this.picture_rect(), cursor)
+                    (
+                        this.screen_focus.clone(),
+                        this.picture_rect(),
+                        this.cursor_style,
+                    )
                 });
                 if let Some(on_picture) = on_picture {
                     window.set_cursor_style(cursor, &on_picture);
@@ -3816,8 +3830,9 @@ mod tests {
             cx.update(|window, _| window.activate_window());
             assert_eq!(at(401., 300., cx), expected);
 
+            // The capture hides it there, so a native one stays below.
             view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
-            assert_eq!(at(400., 300., cx), own);
+            assert_eq!(at(400., 300., cx), (false, expected.1));
             view.update_in(cx, |view, window, cx| view.leave_game_mode(window, cx));
             assert_eq!(at(400., 300., cx), expected);
 
@@ -3836,6 +3851,50 @@ mod tests {
         client_event(&view, connected_again(), cx);
         // A new connection starts over.
         assert_eq!(at(400., 300., cx), own);
+    }
+
+    /// On macOS every change of the cursor shows it, although the capture has hidden it.
+    #[gpui::test]
+    fn game_mode_leaves_the_local_cursor_alone_until_it_ends(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, _commands, cx) = capturing_view(false, false, &capture, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.show_picture(picture(1), window, cx);
+        });
+        let custom = CursorShape::Custom {
+            hash: 1,
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![255; 4],
+        };
+        client_event(&view, ClientEvent::CursorShape(custom), cx);
+        cx.simulate_mouse_move(point(px(400.), px(300.)), None, Modifiers::none());
+        let now = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                (view.remote_cursor.is_applied(), view.cursor_style)
+            })
+        };
+        let native = (true, CursorStyle::Arrow);
+        assert_eq!(now(cx), native);
+
+        client_event(&view, ClientEvent::MouseGrabChanged(true), cx);
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+        assert_eq!(now(cx), native);
+        let cursor = StandardCursor::IBeam;
+        client_event(
+            &view,
+            ClientEvent::CursorShape(CursorShape::Standard { cursor }),
+            cx,
+        );
+        view.update_in(cx, |view, _, _| view.leave_picture());
+        assert_eq!(now(cx), native);
+
+        cx.deactivate_window();
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+        assert_eq!(now(cx), (false, CursorStyle::IBeam));
     }
 
     #[gpui::test]
