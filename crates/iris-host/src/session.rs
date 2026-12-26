@@ -489,6 +489,10 @@ impl Session {
     }
 
     fn start(&mut self) -> Result<(), Ended> {
+        // It may have been revoked between the handshake and becoming live.
+        if !self.host.trust.is_trusted(&self.client.public_key) {
+            return Err("unpaired".into());
+        }
         self.send(&ControlMessage::AuthResult {
             status: AuthStatus::Accepted,
             session_token: Some(self.token.clone()),

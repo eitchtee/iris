@@ -20,7 +20,7 @@ use tokio::sync::{oneshot, watch, Notify};
 use tokio::time::{interval, sleep, timeout};
 
 use crate::integration::HostBackendBridge;
-use crate::state::{HostEvent, PeerInfo};
+use crate::state::{HostEvent, PeerInfo, ServiceState};
 
 /// How often viewers, pairings and withdrawn requests are checked.
 const TICK: Duration = Duration::from_millis(500);
@@ -28,6 +28,13 @@ const TICK: Duration = Duration::from_millis(500);
 const RECONNECT: Duration = Duration::from_secs(2);
 /// Another program may have the port of a service that crashed, and say nothing.
 const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
+
+const NOT_REVOKED_BY_SERVICE: &str = "This device was revoked in the app, but the Remote Unlock \
+    Service did not confirm it and may still let the device connect. To revoke it there too, \
+    disable Remote Unlock and enable it again.";
+
+/// `None` when the system would not say.
+type ServiceQuery = fn() -> Option<ServiceState>;
 
 pub struct HostSettings {
     /// The app's own directory, so that the host has the identity the UI shows.
@@ -59,9 +66,17 @@ pub struct HostBridge {
 
 impl HostBridge {
     pub fn new(runtime: &Handle, settings: HostSettings) -> Self {
+        Self::with_service_query(runtime, settings, service::query)
+    }
+
+    fn with_service_query(
+        runtime: &Handle,
+        settings: HostSettings,
+        query_service: ServiceQuery,
+    ) -> Self {
         let (commands, receiver) = mpsc::unbounded_channel();
         let files = settings.files.clone();
-        runtime.spawn(run(settings, receiver));
+        runtime.spawn(run(settings, receiver, query_service));
         Self { commands, files }
     }
 
@@ -109,6 +124,15 @@ impl HostBackendBridge for HostBridge {
 
     fn set_remote_unlock(&self, enabled: bool) {
         self.send(Command::SetRemoteUnlock(enabled));
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod service {
+    use crate::state::ServiceState;
+
+    pub fn query() -> Option<ServiceState> {
+        Some(ServiceState::NotInstalled)
     }
 }
 
@@ -160,12 +184,12 @@ mod service {
     }
 
     #[cfg(target_os = "macos")]
-    fn query() -> Option<ServiceState> {
+    pub fn query() -> Option<ServiceState> {
         self_install::status().ok()
     }
 
     #[cfg(windows)]
-    fn query() -> Option<ServiceState> {
+    pub fn query() -> Option<ServiceState> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -287,6 +311,10 @@ struct Sharing {
     /// Where [`follow_service`] sends what it hears.
     heard: UnboundedSender<Option<ServiceMessage>>,
     service: UnboundedSender<AppMessage>,
+    query_service: ServiceQuery,
+    service_connected: bool,
+    /// IDs of devices that the service was told to revoke and has not answered for.
+    revoking: Vec<String>,
     service_sessions: Vec<u64>,
     /// As `waiting`, but asked by the service.
     service_waiting: HashMap<[u8; 32], PendingPairing>,
@@ -295,7 +323,11 @@ struct Sharing {
     trusted: Option<Vec<PeerInfo>>,
 }
 
-async fn run(settings: HostSettings, mut commands: UnboundedReceiver<Command>) {
+async fn run(
+    settings: HostSettings,
+    mut commands: UnboundedReceiver<Command>,
+    query_service: ServiceQuery,
+) {
     let (pairing, mut prompts) = mpsc::channel(8);
     let (sessions, mut session_events) = mpsc::unbounded_channel();
     let (heard, mut from_service) = mpsc::unbounded_channel();
@@ -304,6 +336,9 @@ async fn run(settings: HostSettings, mut commands: UnboundedReceiver<Command>) {
     let mut sharing = Sharing {
         heard,
         service,
+        query_service,
+        service_connected: false,
+        revoking: Vec::new(),
         service_sessions: Vec::new(),
         service_waiting: HashMap::new(),
         settings,
@@ -379,13 +414,17 @@ impl Sharing {
             }
             Command::Revoke(key) => {
                 let id = DeviceId::from_public_key(&key).to_string();
-                // A running host ends the sessions of a client that is no longer trusted.
-                if let Err(error) = self.with_trust(|trust| trust.remove_trusted(&id)) {
+                let revoked = match &self.host {
+                    Some(host) => host.revoke(&id),
+                    None => self.with_trust(|trust| trust.remove_trusted(&id)),
+                };
+                if let Err(error) = revoked {
                     self.emit(HostEvent::Error(format!(
                         "Could not revoke this device: {error}"
                     )));
                 }
                 self.report_trusted();
+                self.revoke_in_service(id);
             }
             Command::Rename(key, label) => {
                 if let Err(error) = self.with_trust(|trust| trust.rename_trusted(&key, &label)) {
@@ -394,6 +433,10 @@ impl Sharing {
                     )));
                 }
                 self.report_trusted();
+                let _ = self.service.send(AppMessage::RenameClient {
+                    device_id: DeviceId::from_public_key(&key).to_string(),
+                    name: label,
+                });
             }
             Command::SetPermissions(session_id, permissions)
                 if self.service_sessions.contains(&session_id) =>
@@ -441,6 +484,26 @@ impl Sharing {
                 self.emit(HostEvent::Listening { port });
             }
             Err(error) => self.emit(HostEvent::Failed(format!("Could not share: {error}"))),
+        }
+    }
+
+    /// Warns if the service may go on trusting the device, also once it starts again.
+    fn revoke_in_service(&mut self, device_id: String) {
+        if self.service_connected {
+            self.revoking.push(device_id.clone());
+            let _ = self.service.send(AppMessage::RevokeClient { device_id });
+        } else if let Some(events) = self
+            .events
+            .clone()
+            .filter(|_| self.settings.service_dir.is_some())
+        {
+            let query = self.query_service;
+            // Asking the system takes a moment.
+            tokio::task::spawn_blocking(move || {
+                if query() != Some(ServiceState::NotInstalled) {
+                    let _ = events.send(HostEvent::Error(NOT_REVOKED_BY_SERVICE.into()));
+                }
+            });
         }
     }
 
@@ -493,6 +556,7 @@ impl Sharing {
                 sessions,
                 pending_pairings,
             }) => {
+                self.service_connected = true;
                 for session in sessions {
                     self.hear(Some(ServiceMessage::SessionConnected(session)));
                 }
@@ -525,7 +589,23 @@ impl Sharing {
                     self.emit(HostEvent::PairingCancelled { public_key });
                 }
             }
+            Some(ServiceMessage::ClientRevoked { device_id, error }) => {
+                // Another app may have asked.
+                let Some(index) = self.revoking.iter().position(|id| *id == device_id) else {
+                    return;
+                };
+                self.revoking.swap_remove(index);
+                if let Some(error) = error {
+                    self.emit(HostEvent::Error(format!(
+                        "{NOT_REVOKED_BY_SERVICE} ({error})"
+                    )));
+                }
+            }
             None => {
+                self.service_connected = false;
+                if !std::mem::take(&mut self.revoking).is_empty() {
+                    self.emit(HostEvent::Error(NOT_REVOKED_BY_SERVICE.into()));
+                }
                 for id in std::mem::take(&mut self.service_sessions) {
                     self.emit(HostEvent::SessionEnded(id));
                 }
@@ -607,7 +687,103 @@ impl Sharing {
 mod tests {
     use std::net::Ipv4Addr;
 
+    use iris_host::StubBackend;
+
     use super::*;
+
+    /// Skips to the next error.
+    async fn error(events: &mut UnboundedReceiver<HostEvent>) -> String {
+        let wait = async {
+            loop {
+                if let HostEvent::Error(error) = events.recv().await.unwrap() {
+                    return error;
+                }
+            }
+        };
+        timeout(Duration::from_secs(10), wait).await.unwrap()
+    }
+
+    fn follow(
+        dir: &std::path::Path,
+        query: ServiceQuery,
+    ) -> (HostBridge, UnboundedReceiver<HostEvent>) {
+        let settings = HostSettings {
+            data_dir: dir.join("app"),
+            service_dir: Some(dir.join("service")),
+            files: FileAccess::Jailed(dir.into()),
+            ip: Ipv4Addr::LOCALHOST.into(),
+        };
+        let bridge = HostBridge::with_service_query(&Handle::current(), settings, query);
+        let (sender, events) = mpsc::unbounded_channel();
+        bridge.subscribe(sender);
+        (bridge, events)
+    }
+
+    #[tokio::test]
+    async fn revoking_warns_if_a_service_cannot_be_told() {
+        let dir = tempfile::tempdir().unwrap();
+        for query in [
+            (|| Some(ServiceState::Running)) as ServiceQuery,
+            // It would trust the device once it starts.
+            || Some(ServiceState::Stopped),
+            || None,
+        ] {
+            let trust = TrustStore::load(&dir.path().join("app")).unwrap();
+            trust.add_trusted(&[7; 32], "laptop").unwrap();
+            let (bridge, mut events) = follow(dir.path(), query);
+            bridge.revoke([7; 32]);
+            assert_eq!(error(&mut events).await, NOT_REVOKED_BY_SERVICE);
+            let trust = TrustStore::load(&dir.path().join("app")).unwrap();
+            assert!(trust.list_trusted().is_empty());
+        }
+
+        let (bridge, mut events) = follow(dir.path(), || Some(ServiceState::NotInstalled));
+        bridge.revoke([7; 32]);
+        drop(bridge);
+        while let Ok(Some(event)) = timeout(Duration::from_millis(500), events.recv()).await {
+            assert!(!matches!(event, HostEvent::Error(_)), "{event:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn revoking_warns_if_the_service_fails_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let service_dir = dir.path().join("service");
+        let (pairing, prompts) = mpsc::channel(1);
+        let (_sessions, sessions) = mpsc::unbounded_channel();
+        let mut config = HostConfig::new(service_dir.clone(), pairing);
+        config.bind_addr = (Ipv4Addr::LOCALHOST, 0).into();
+        config.files = FileAccess::Jailed(dir.path().join("files"));
+        config.backend = Arc::new(StubBackend);
+        let host = HostServer::start(config).await.unwrap();
+        host.trust().add_trusted(&[7; 32], "laptop").unwrap();
+        // Files cannot replace folders.
+        let list = service_dir.join("trusted_clients.json");
+        std::fs::remove_file(&list).unwrap();
+        std::fs::create_dir(&list).unwrap();
+        tokio::spawn(async move {
+            iris_host::control_ipc::serve(&host, &service_dir, prompts, sessions, false).await;
+        });
+        let descriptor = dir.path().join("service/control_ipc.json");
+        while !descriptor.exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+
+        // Without a service, there are no errors until the app has connected to it.
+        let (bridge, mut events) = follow(dir.path(), || Some(ServiceState::NotInstalled));
+        let revoking = async {
+            loop {
+                bridge.revoke([7; 32]);
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let error = tokio::select! {
+            error = error(&mut events) => error,
+            () = revoking => unreachable!(),
+        };
+        assert!(error.starts_with(NOT_REVOKED_BY_SERVICE), "{error}");
+        assert!(error.contains("trusted_clients.json"), "{error}");
+    }
 
     #[tokio::test]
     async fn renaming_a_client_reports_and_keeps_the_new_name() {

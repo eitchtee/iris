@@ -1276,6 +1276,32 @@ async fn unpairing_ends_the_session_and_its_token() {
     );
 }
 
+#[tokio::test]
+async fn a_revoked_client_is_cut_off_and_has_to_pair_again() {
+    let mut f = start().await;
+    let identity = DeviceIdentity::generate();
+    let (key, id) = (identity.public_key(), identity.device_id().to_string());
+    f.host.trust().add_trusted(&key, "laptop").unwrap();
+    let (mut client, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
+    let token = verdict["session_token"].as_str().unwrap();
+    let (mut other, _) = Client::paired(&f).await;
+
+    assert!(f.host.revoke(&id).unwrap());
+    let list = "GET /files/list";
+    assert_eq!(http(&f.host, list, Some(token), "").await.0, 401);
+    while client.next().await.is_some() {}
+    let saved = TrustStore::load(f.dir.path()).unwrap();
+    assert!(!saved.is_trusted(&key));
+    other.sync().await;
+
+    let (mut client, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
+    assert_eq!(verdict["status"], "pairing_required");
+    client.send(ControlMessage::PairRequest).await;
+    let prompt = timeout(Duration::from_secs(10), f.prompts.recv()).await;
+    assert_eq!(prompt.unwrap().unwrap().device_id, id);
+    assert!(!f.host.revoke(&id).unwrap());
+}
+
 /// A host that apps can control, as the service is.
 struct Service {
     host: Arc<HostHandle>,
@@ -1499,6 +1525,43 @@ async fn an_app_answers_pairing_requests() {
     drop(app);
     assert_eq!(client.control().await, declined);
     assert!(!service.host.trust().is_trusted(&stranger.public_key()));
+}
+
+#[tokio::test]
+async fn an_app_renames_and_revokes_clients() {
+    let service = Service::start().await;
+    let identity = DeviceIdentity::generate();
+    let (key, device_id) = (identity.public_key(), identity.device_id().to_string());
+    service.host.trust().add_trusted(&key, "laptop").unwrap();
+    let (mut app, ..) = service.app().await;
+    let rename = AppMessage::RenameClient {
+        device_id: device_id.clone(),
+        name: "work laptop".into(),
+    };
+    app.send(&rename).await.unwrap();
+    eventually(|| service.host.trust().list_trusted()[0].label == "work laptop").await;
+
+    let (mut client, _) = Client::authenticate(&service.host, &identity, CLIPBOARD).await;
+    let ServiceMessage::SessionConnected(info) = heard(&mut app).await else {
+        panic!("no session");
+    };
+    let revoke = AppMessage::RevokeClient {
+        device_id: device_id.clone(),
+    };
+    app.send(&revoke).await.unwrap();
+    let error = None;
+    let revoked = ServiceMessage::ClientRevoked { device_id, error };
+    assert_eq!(heard(&mut app).await, revoked);
+    assert!(!service.host.trust().is_trusted(&key));
+    let saved = TrustStore::load(service.dir.path()).unwrap();
+    assert!(!saved.is_trusted(&key));
+    while client.next().await.is_some() {}
+    let session_id = info.session_id;
+    let gone = ServiceMessage::SessionDisconnected { session_id };
+    assert_eq!(heard(&mut app).await, gone);
+
+    let _client = service.stranger(&identity).await;
+    assert_eq!(asked(&mut app).await.public_key, key);
 }
 
 #[tokio::test]

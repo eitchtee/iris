@@ -19,9 +19,10 @@ which is inside the app, as a service.
 The installer copies the app's identity, certificate and pairings, and clients see the same host as
 before. The service has no window of its own, so the app, open or in the menu bar, asks about new
 devices for it, and shows who is connected and what they may do. While the app is not running, the
-service refuses new devices. To revoke devices, click **Disable Remote Unlock**, revoke them in the
-app, and enable it again.
-Do the same after updating Iris: until then, the service keeps the old list and the old `iris-host`.
+service refuses new devices. **Revoke** in the app also revokes a device in the service and ends its
+sessions. If the service is stopped or can't be reached, the app warns that the device may still
+connect to it. Then click **Disable Remote Unlock** and enable it again.
+Do the same after updating Iris: until then, the service keeps the old `iris-host`.
 
 **Disable Remote Unlock** removes the service. Click it before you delete Iris.
 

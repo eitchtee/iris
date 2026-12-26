@@ -67,6 +67,11 @@ pub enum ServiceMessage {
     PairingCancelled {
         request_id: u64,
     },
+    /// Answers [`AppMessage::RevokeClient`]. With an error, the device is still trusted.
+    ClientRevoked {
+        device_id: String,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +90,14 @@ pub enum AppMessage {
     RespondPairing {
         request_id: u64,
         accepted: bool,
+    },
+    /// Also ends the device's sessions.
+    RevokeClient {
+        device_id: String,
+    },
+    RenameClient {
+        device_id: String,
+        name: String,
     },
     /// Takes a [`window_id`](iris_voxl::protected_windows::window_id). Holds until the connection
     /// ends.
@@ -413,6 +426,20 @@ impl Desk<'_> {
                     let (_, responder) = self.waiting.swap_remove(index);
                     let _ = responder.send(accepted);
                     self.tell(ServiceMessage::PairingCancelled { request_id });
+                }
+            }
+            AppMessage::RevokeClient { device_id } => {
+                let error = self.host.revoke(&device_id).err().map(|e| e.to_string());
+                if let Some(error) = &error {
+                    log::error!("cannot revoke {device_id}: {error}");
+                }
+                self.tell(ServiceMessage::ClientRevoked { device_id, error });
+            }
+            AppMessage::RenameClient { device_id, name } => {
+                let trust = self.host.trust();
+                let key = trust.get_public_key(&device_id);
+                if let Some(Err(e)) = key.map(|key| trust.rename_trusted(&key, &name)) {
+                    log::error!("cannot rename {device_id}: {e}");
                 }
             }
             // The connection has handled the others.

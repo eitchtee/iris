@@ -21,7 +21,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use iris_proto::{
-    auth::{content_sha256, DeviceIdentity},
+    auth::{content_sha256, DeviceId, DeviceIdentity},
     protocol::PROTOCOL_VERSION,
 };
 use parking_lot::Mutex;
@@ -145,6 +145,18 @@ pub(crate) struct Live {
     /// Hashed, so that comparing it takes the same time however much of a guess is right.
     pub token_hash: [u8; 32],
     pub display_id: Option<String>,
+}
+
+impl Live {
+    /// Also stops what is under way before the session's own task gets to run.
+    fn end(self) {
+        self.permissions.send_replace(SessionPermissions {
+            input: false,
+            clipboard: false,
+            audio: false,
+            files: false,
+        });
+    }
 }
 
 /// What connections share.
@@ -302,13 +314,20 @@ impl HostHandle {
         let mut refused = self.host.refused.lock();
         refused.retain(|_, since| since.elapsed() < REFUSE_AFTER_DISCONNECT);
         refused.insert(session.public_key, Instant::now());
-        // Stops what is under way before the session's own task gets to run.
-        session.permissions.send_replace(SessionPermissions {
-            input: false,
-            clipboard: false,
-            audio: false,
-            files: false,
+        session.end();
+    }
+
+    /// Unpairs a client and ends its sessions at once. It may ask to pair again right away, which
+    /// clients don't do by themselves. False if it wasn't paired.
+    pub fn revoke(&self, device_id: &str) -> Result<bool, HostError> {
+        // First, because sessions that start look at it after they are listed as live.
+        let was_paired = self.host.trust.remove_trusted(device_id)?;
+        let mut live = self.host.live.lock();
+        let revoked = live.extract_if(.., |l| {
+            DeviceId::from_public_key(&l.public_key).to_string() == device_id
         });
+        revoked.for_each(Live::end);
+        Ok(was_paired)
     }
 
     /// Ends every session and waits until the port is free.
