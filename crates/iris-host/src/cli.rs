@@ -208,6 +208,9 @@ async fn serve(options: Options) -> Result<(), Box<dyn Error>> {
     let mut config = HostConfig::new(data_dir.clone(), pairing);
     config.sessions = Some(session_events);
     config.bind_addr.set_port(options.port);
+    // On macOS, only the folder tells the service's jobs from an `iris-host` that a user started.
+    config.require_app_connected = options.mode == Mode::Worker
+        || self_install::service_data_dir().is_some_and(|dir| dir == data_dir);
     if let Some(name) = options.name {
         config.device_name = name;
     }

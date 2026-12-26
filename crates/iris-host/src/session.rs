@@ -75,6 +75,9 @@ const MIN_KBPS: u32 = 500;
 const NOBODY_TO_ASK: &str =
     "Host is not accepting pairing requests right now — open Iris on the host to approve";
 
+/// What a client is told while sharing is off.
+const PAUSED: &str = "Sharing is paused on this host";
+
 /// Why a session ended, for the log.
 type Ended = String;
 
@@ -189,6 +192,15 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
         send(socket, &rejected).await?;
         return Err("the user has just disconnected it".into());
     }
+    if !host.is_sharing() {
+        let paused = ControlMessage::AuthResult {
+            status: AuthStatus::Rejected,
+            session_token: None,
+            reason: Some(PAUSED.into()),
+        };
+        send(socket, &paused).await?;
+        return Err(PAUSED.into());
+    }
     if host.trust.is_trusted(&client.public_key) {
         return Ok(client);
     }
@@ -210,7 +222,9 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
         let rejected = ControlMessage::AuthResult {
             status: AuthStatus::Rejected,
             session_token: None,
-            reason: (why == NOBODY_TO_ASK).then(|| why.clone()),
+            reason: [NOBODY_TO_ASK, PAUSED]
+                .contains(&why.as_str())
+                .then(|| why.clone()),
         };
         send(socket, &rejected).await?;
     }
@@ -219,6 +233,9 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
 
 /// Asks the host's user about a client and remembers a yes.
 async fn pair(host: &Host, socket: &mut WebSocket, client: &ClientHello) -> Result<(), Ended> {
+    if !host.is_sharing() {
+        return Err(PAUSED.into());
+    }
     let (responder, answer) = oneshot::channel();
     let name = clean_name(&client.device_name);
     let prompt = PairingPrompt {
@@ -229,6 +246,9 @@ async fn pair(host: &Host, socket: &mut WebSocket, client: &ClientHello) -> Resu
     };
     host.pairing.try_send(prompt).map_err(|_| NOBODY_TO_ASK)?;
     let accepted = tokio::select! {
+        // The answer may be gone for the same reason.
+        biased;
+        () = host.paused() => return Err(PAUSED.into()),
         answer = answer => answer.map_err(|_| NOBODY_TO_ASK)?,
         // Takes no message, so it returns only when the time is up or the client leaves.
         gone = expect(socket, PERSON_TIMEOUT, |_| None::<()>) => return gone,
@@ -583,6 +603,10 @@ impl Session {
         // It may have been revoked between the handshake and becoming live.
         if !self.host.trust.is_trusted(&self.client.public_key) {
             return Err("unpaired".into());
+        }
+        // As may sharing have been turned off.
+        if !self.host.is_sharing() {
+            return Err(PAUSED.into());
         }
         self.send(&ControlMessage::AuthResult {
             status: AuthStatus::Accepted,

@@ -24,9 +24,9 @@ const PERMISSION_CHECK: Duration = Duration::from_secs(5);
 /// Whether this system has a service that can share instead of the app.
 const HAS_SERVICE: bool = cfg!(any(windows, target_os = "macos"));
 const SERVICE_ACTIVE: &str = if cfg!(target_os = "macos") {
-    "Active in background — Lock Screen enabled"
+    "While Iris is open — Lock Screen enabled"
 } else {
-    "Active in background — Lock Screen & UAC enabled"
+    "While Iris is open — Lock Screen & UAC enabled"
 };
 
 impl EventEmitter<WindowRequested> for HostView {}
@@ -35,7 +35,11 @@ pub struct HostView {
     store: Store,
     /// `None` when this build cannot host.
     backend: Option<Rc<dyn HostBackendBridge>>,
+    /// Its `service` only counts as running while that shares, so that the tray and the sidebar
+    /// don't say so while it is paused.
     state: HostPanelState,
+    /// What the system says about the service.
+    service: Option<ServiceState>,
     blocked: Vec<BlockedClient>,
     config: AppConfig,
     /// Sharing starts once the system has told that the service does not share already.
@@ -116,6 +120,7 @@ impl HostView {
             store,
             backend,
             state,
+            service: None,
             blocked: Vec::new(),
             config,
             resume_sharing: false,
@@ -135,6 +140,17 @@ impl HostView {
             return;
         };
         self.start_unless_service = false;
+        if self.service_runs() {
+            // Until Iris is opened again, so there is nothing to save.
+            if self.state.status == HostStatus::Stopped {
+                self.state.starting();
+                backend.start(self.config.host_port);
+            } else {
+                backend.stop();
+            }
+            cx.notify();
+            return;
+        }
         if self.state.status == HostStatus::Stopped {
             let port = self.port.read(cx).text().trim().parse().ok();
             let Some(host_port) = port.filter(|port| *port != 0) else {
@@ -152,6 +168,10 @@ impl HostView {
         }
         self.save_config();
         cx.notify();
+    }
+
+    fn service_runs(&self) -> bool {
+        self.service == Some(ServiceState::Running)
     }
 
     /// Ends sharing until the app is opened again. `state` tells when it is over.
@@ -191,32 +211,32 @@ impl HostView {
                 self.save_config();
             }
         }
+        self.state.service = self.service;
         self.state.apply(event);
+        self.service = self.state.service;
         if hide_error {
             self.state.error = None;
         }
         if service_told {
-            self.make_way_or_start();
+            self.start_unless_service_runs();
         }
         if update {
             self.set_remote_unlock(true, cx);
             self.auto_updating = true;
         }
+        let shares = matches!(self.state.status, HostStatus::Listening { .. });
+        if self.service_runs() && !shares {
+            self.state.service = Some(ServiceState::Stopped);
+        }
         cx.notify();
     }
 
     /// Either the service shares this device or the app does, as they use the same port.
-    fn make_way_or_start(&mut self) {
-        let start = std::mem::take(&mut self.start_unless_service);
-        let Some(backend) = &self.backend else {
-            return;
-        };
-        if !self.state.shared_by_service() {
-            if start {
-                backend.start(self.config.host_port);
-            }
-        } else if self.state.status != HostStatus::Stopped {
-            backend.stop();
+    /// The backend connects to a running service without being told to.
+    fn start_unless_service_runs(&mut self) {
+        let start = std::mem::take(&mut self.start_unless_service) && !self.service_runs();
+        if let Some(backend) = self.backend.as_ref().filter(|_| start) {
+            backend.start(self.config.host_port);
         }
     }
 
@@ -227,7 +247,7 @@ impl HostView {
         self.state.changing_unlock = true;
         self.state.error = None;
         if enabled {
-            self.resume_sharing = self.state.status != HostStatus::Stopped;
+            self.resume_sharing = !self.service_runs() && self.state.status != HostStatus::Stopped;
             // The service has the port from now on.
             self.config.auto_share = false;
             self.save_config();
@@ -294,7 +314,8 @@ impl HostView {
 
     fn sharing_card(&self, cx: &mut Context<Self>) -> Div {
         let stopped = self.state.status == HostStatus::Stopped;
-        let by_service = self.state.shared_by_service();
+        let by_service = self.service_runs();
+        let shared_by_service = self.state.shared_by_service();
         let available = self.backend.is_some();
         let enabled = available && !self.state.changing_unlock;
         let (label, kind) = if stopped {
@@ -302,8 +323,10 @@ impl HostView {
         } else {
             ("Stop sharing", ButtonKind::Danger)
         };
-        let status = if by_service {
+        let status = if shared_by_service {
             "Sharing via Remote Unlock Service".into()
+        } else if by_service && stopped {
+            "Paused (Remote Unlock Service)".into()
         } else if available {
             self.state.status_label()
         } else {
@@ -329,9 +352,11 @@ impl HostView {
                             .text_size(px(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .child(status)
-                            .when(by_service, |status| status.child(ui::muted(SERVICE_ACTIVE))),
+                            .when(shared_by_service, |status| {
+                                status.child(ui::muted(SERVICE_ACTIVE))
+                            }),
                     )
-                    .children((!by_service).then(|| {
+                    .child(
                         button("toggle-sharing", label, kind, enabled)
                             .debug_selector(|| "toggle-sharing".into())
                             .h(px(44.))
@@ -341,8 +366,8 @@ impl HostView {
                                 button.on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_sharing(cx);
                                 }))
-                            })
-                    })),
+                            }),
+                    ),
             )
             .child(detail("Device ID", self.device_id.to_string()))
             .child(detail("Name", self.device_name.clone()))
@@ -485,7 +510,7 @@ impl HostView {
     }
 
     fn readiness(&self, cx: &mut Context<Self>) -> Div {
-        let checks = platform_checks(&self.state);
+        let checks = platform_checks(self.service);
         card().children(checks.into_iter().enumerate().map(|(index, check)| {
             let (color, status) = match check.ready {
                 Some(true) => (theme::ONLINE, "Ready"),
@@ -560,12 +585,12 @@ struct Check {
     grant: Option<fn(&mut App)>,
 }
 
-fn remote_unlock_check(state: &HostPanelState) -> Check {
-    let detail = match state.service {
+fn remote_unlock_check(service: Option<ServiceState>) -> Check {
+    let detail = match service {
         Some(ServiceState::Running) => SERVICE_ACTIVE,
         Some(ServiceState::Stopped) => "The service is installed but not running",
         Some(ServiceState::NotInstalled) if cfg!(target_os = "macos") => {
-            "Lets approved devices use the login window, and the lock screen without this app"
+            "Lets a service share the desktop and the lock screen while Iris is open"
         }
         Some(ServiceState::NotInstalled) => {
             "Lets approved devices see and use the lock screen and UAC prompts"
@@ -575,19 +600,19 @@ fn remote_unlock_check(state: &HostPanelState) -> Check {
     Check {
         name: "Remote unlock",
         detail,
-        ready: state.service.map(|s| s == ServiceState::Running),
-        installed: state.service.map(|s| s != ServiceState::NotInstalled),
+        ready: service.map(|s| s == ServiceState::Running),
+        installed: service.map(|s| s != ServiceState::NotInstalled),
         grant: None,
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn platform_checks(state: &HostPanelState) -> Vec<Check> {
-    vec![remote_unlock_check(state)]
+fn platform_checks(service: Option<ServiceState>) -> Vec<Check> {
+    vec![remote_unlock_check(service)]
 }
 
 #[cfg(target_os = "macos")]
-fn platform_checks(state: &HostPanelState) -> Vec<Check> {
+fn platform_checks(service: Option<ServiceState>) -> Vec<Check> {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
@@ -616,7 +641,7 @@ fn platform_checks(state: &HostPanelState) -> Vec<Check> {
             installed: None,
             grant: None,
         },
-        remote_unlock_check(state),
+        remote_unlock_check(service),
     ]
 }
 
@@ -860,6 +885,7 @@ mod tests {
             ..Default::default()
         };
         store.save_config(&config).unwrap();
+        let views = store.clone();
         let calls = Calls::default();
         let backend = Box::new(calls.clone());
         let id = DeviceIdentity::generate().device_id();
@@ -873,9 +899,14 @@ mod tests {
         assert!(cx.debug_bounds("toggle-sharing").is_some());
 
         tell(cx, HostEvent::Service(Some(ServiceState::Running)));
-        tell(cx, HostEvent::Stopped);
-        assert_eq!(*calls.0.borrow(), [None]);
-        assert!(cx.debug_bounds("toggle-sharing").is_none());
+        let shared = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.state.shared_by_service())
+        };
+        assert!(!shared(cx));
+        tell(cx, HostEvent::Listening { port: 7890 });
+        assert!(shared(cx));
+        // The backend has connected to it unasked.
+        assert!(calls.0.borrow().is_empty());
         assert!(cx.debug_bounds("update-service").is_none());
 
         tell(cx, HostEvent::ServiceOutdated);
@@ -895,8 +926,28 @@ mod tests {
         assert!(view.read_with(cx, |view, _| view.state.error.is_some()));
         tell(cx, HostEvent::RemoteUnlockChanged(Ok(())));
         assert!(cx.debug_bounds("update-service").is_none());
-        // The app never shared.
+        assert!(calls.0.borrow().is_empty());
+
+        let toggle = |cx: &mut gpui::VisualTestContext| {
+            let bounds = cx.debug_bounds("toggle-sharing").unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        toggle(cx);
         assert_eq!(*calls.0.borrow(), [None]);
+        tell(cx, HostEvent::Stopped);
+        // As the sidebar and the tray see it.
+        assert!(!shared(cx));
+        let label = view.read_with(cx, |view, _| view.state.status_label());
+        assert_eq!(label, "Stopped");
+        // Still the service's to share, whatever else is heard.
+        tell(cx, HostEvent::Viewers(0));
+        toggle(cx);
+        assert_eq!(calls.0.borrow().len(), 2);
+        tell(cx, HostEvent::Listening { port: 7890 });
+        assert!(shared(cx));
+        // The app must not start to share by itself once the service is removed.
+        assert!(!views.load_config().unwrap().auto_share);
     }
 
     #[gpui::test]
