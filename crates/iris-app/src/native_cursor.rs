@@ -34,8 +34,7 @@ pub(crate) struct RemoteCursor {
 }
 
 impl RemoteCursor {
-    /// `scale` is that of the host's display.
-    pub fn receive(&mut self, shape: CursorShape, scale: f32) {
+    pub fn receive(&mut self, shape: CursorShape) {
         match shape {
             CursorShape::Hidden => self.look = Look::Hidden,
             CursorShape::Standard { cursor } => match platform::Cursor::system(cursor) {
@@ -58,7 +57,7 @@ impl RemoteCursor {
                     let hotspot_x = hotspot_x.clamp(0, width as i32 - 1) as u32;
                     let hotspot_y = hotspot_y.clamp(0, height as i32 - 1) as u32;
                     let hotspot = (hotspot_x, hotspot_y);
-                    platform::Cursor::new((width, height), hotspot, rgba, scale)
+                    platform::Cursor::new((width, height), hotspot, rgba)
                 });
                 self.use_custom(hash, cursor.flatten().map(Rc::new));
             }
@@ -187,7 +186,6 @@ mod platform {
             (width, height): (u32, u32),
             (x, y): (u32, u32),
             mut pixels: Vec<u8>,
-            _scale: f32,
         ) -> Option<Self> {
             for pixel in pixels.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
@@ -319,12 +317,13 @@ mod platform {
             None
         }
 
-        /// The pixels are straight RGBA, `scale` of them to a point.
+        /// The pixels are straight RGBA, one to a point, which is how Mac hosts send them.
+        // shortcut: those of a Windows host with a scaled display look larger, divide them by its
+        // scale once hosts tell their system.
         pub fn new(
             (width, height): (u32, u32),
             (x, y): (u32, u32),
             pixels: Vec<u8>,
-            scale: f32,
         ) -> Option<Self> {
             let mut png = std::io::Cursor::new(Vec::new());
             RgbaImage::from_raw(width, height, pixels)?
@@ -332,10 +331,9 @@ mod platform {
                 .ok()?;
             let data = NSData::with_bytes(png.get_ref());
             let image = NSImage::initWithData(NSImage::alloc(), &data)?;
-            // Also right for a scale that makes no sense.
-            let points = |pixels: u32| f64::from(pixels) / f64::from(scale.clamp(1.0, 4.0));
-            image.setSize(NSSize::new(points(width), points(height)));
-            let hotspot = NSPoint::new(points(x), points(y));
+            // Not left to the image, whose size depends on its resolution.
+            image.setSize(NSSize::new(width.into(), height.into()));
+            let hotspot = NSPoint::new(x.into(), y.into());
             // SAFETY: returns a cursor or nil, for which the method of `NSCursor` panics.
             let cursor: Option<Retained<NSCursor>> =
                 unsafe { msg_send![NSCursor::alloc(), initWithImage: &*image, hotSpot: hotspot] };
@@ -395,7 +393,7 @@ mod platform {
             None
         }
 
-        pub fn new(_: (u32, u32), _: (u32, u32), _: Vec<u8>, _: f32) -> Option<Self> {
+        pub fn new(_: (u32, u32), _: (u32, u32), _: Vec<u8>) -> Option<Self> {
             None
         }
     }
@@ -452,7 +450,7 @@ mod tests {
             ),
             (StandardCursor::Arrow, CursorStyle::Arrow),
         ] {
-            cursor.receive(CursorShape::Standard { cursor: standard }, 1.0);
+            cursor.receive(CursorShape::Standard { cursor: standard });
             assert_eq!(cursor.style(), style);
             assert!(matches!(cursor.look, Look::Style));
         }
@@ -462,18 +460,18 @@ mod tests {
     #[test]
     fn custom_cursors_come_back_by_hash_until_forgotten() {
         let mut cursor = RemoteCursor::default();
-        cursor.receive(custom(0), 1.0);
+        cursor.receive(custom(0));
         let first = native(&cursor).unwrap();
         for hash in 1..CursorShape::REMEMBERED as u64 {
-            cursor.receive(custom(hash), 1.0);
+            cursor.receive(custom(hash));
         }
-        cursor.receive(CursorShape::Cached { hash: 0 }, 1.0);
+        cursor.receive(CursorShape::Cached { hash: 0 });
         assert!(Rc::ptr_eq(&native(&cursor).unwrap(), &first));
         // The host forgets 1 here, and not 0, which was used after it.
-        cursor.receive(custom(1000), 1.0);
-        cursor.receive(CursorShape::Cached { hash: 1 }, 1.0);
+        cursor.receive(custom(1000));
+        cursor.receive(CursorShape::Cached { hash: 1 });
         assert!(native(&cursor).is_none());
-        cursor.receive(CursorShape::Cached { hash: 0 }, 1.0);
+        cursor.receive(CursorShape::Cached { hash: 0 });
         assert!(native(&cursor).is_some());
         assert_eq!(cursor.known.len(), CursorShape::REMEMBERED);
     }
@@ -487,7 +485,7 @@ mod tests {
             (129, 1, 129 * 4),
             (u32::MAX, u32::MAX, 4),
         ] {
-            cursor.receive(CursorShape::Hidden, 1.0);
+            cursor.receive(CursorShape::Hidden);
             assert!(cursor.is_hidden());
             let shape = CursorShape::Custom {
                 hash: 1,
@@ -497,7 +495,7 @@ mod tests {
                 hotspot_y: 0,
                 rgba: vec![0; length],
             };
-            cursor.receive(shape, 1.0);
+            cursor.receive(shape);
             assert!(matches!(cursor.look, Look::Style));
             assert_eq!(cursor.style(), CursorStyle::Arrow);
         }
@@ -542,13 +540,13 @@ mod tests {
         let handle = WindowHandle::WindowsHwnd(window.0 as isize);
 
         let mut cursor = RemoteCursor::default();
-        cursor.receive(custom(1), 1.0);
+        cursor.receive(custom(1));
         cursor.apply(handle);
         let first = unsafe { GetCursor() };
         assert_ne!(first, arrow);
         assert_eq!(moved_over(HTCLIENT), first);
         assert_ne!(moved_over(HTTOP), first);
-        cursor.receive(custom(2), 1.0);
+        cursor.receive(custom(2));
         cursor.apply(handle);
         let second = moved_over(HTCLIENT);
         assert!(second != first && second != arrow);
@@ -556,7 +554,7 @@ mod tests {
         let cursor_shape = CursorShape::Standard {
             cursor: StandardCursor::IBeam,
         };
-        cursor.receive(cursor_shape, 1.0);
+        cursor.receive(cursor_shape);
         cursor.apply(handle);
         assert_eq!(unsafe { GetCursor() }, arrow);
         assert_ne!(moved_over(HTCLIENT), second);

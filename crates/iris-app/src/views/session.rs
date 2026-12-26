@@ -149,6 +149,9 @@ pub struct SessionView {
     /// Says what the escape chord released, until its timer ends.
     release_toast: Option<(String, Task<()>)>,
     keys: KeyForwarder,
+    /// Whether the window gets no key that the capture has sent, as on macOS. On Windows, one that
+    /// the capture was too slow for can come twice.
+    capture_hides_keys: bool,
     /// Text an IME or dead key is still composing.
     composing: String,
     pressed: Vec<MouseButton>,
@@ -249,6 +252,7 @@ impl SessionView {
             capture_failure: None,
             release_toast: None,
             keys: KeyForwarder::default(),
+            capture_hides_keys: cfg!(target_os = "macos"),
             composing: String::new(),
             pressed: Vec::new(),
             focus,
@@ -330,11 +334,7 @@ impl SessionView {
                     }
                     ClientEvent::DisplayList(_) => self.restore_display(),
                     ClientEvent::MouseGrabChanged(_) => self.follow_mouse_grab(window, cx),
-                    ClientEvent::CursorShape(shape) => {
-                        let display = self.hud.streamed_display();
-                        let scale = display.map_or(1.0, |display| display.scale_factor);
-                        self.remote_cursor.receive(shape, scale);
-                    }
+                    ClientEvent::CursorShape(shape) => self.remote_cursor.receive(shape),
                     ClientEvent::ClipboardUpdate(update) => {
                         if let Some(clipboard) = &self.clipboard {
                             clipboard.apply(update);
@@ -704,6 +704,17 @@ impl SessionView {
         }
     }
 
+    /// Whether keys that reach the window go to the host. With hotkeys captured, they do if the
+    /// capture missed them: macOS can withhold keys from it, for example while a program has
+    /// secure keyboard entry on. In game mode, the host takes only physical keys.
+    fn sends_window_keys(&self) -> bool {
+        match self.hud.capture_mode() {
+            CaptureMode::Disabled => true,
+            CaptureMode::HotkeysOnly => self.capture_hides_keys,
+            CaptureMode::GameMode => false,
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Tab and Enter belong to the host here, not to focus navigation.
         let modifiers = event.keystroke.modifiers;
@@ -711,7 +722,7 @@ impl SessionView {
             self.release_input(window, cx);
             return cx.stop_propagation();
         }
-        if self.hud.capture_mode() != CaptureMode::Disabled {
+        if !self.sends_window_keys() {
             // The capture sends physical keys. Any that also arrive here are duplicates.
             return cx.stop_propagation();
         }
@@ -740,7 +751,7 @@ impl SessionView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        if self.input_active && self.hud.capture_mode() == CaptureMode::Disabled {
+        if self.input_active && self.sends_window_keys() {
             for input in self.keys.modifiers_changed(event.modifiers) {
                 self.send_input(input);
             }
@@ -1980,7 +1991,7 @@ impl EntityInputHandler for SessionView {
     ) {
         self.composing.clear();
         // Captured keys were already sent as physical keys.
-        if !text.is_empty() && self.hud.capture_mode() == CaptureMode::Disabled {
+        if !text.is_empty() && self.sends_window_keys() {
             self.send_input(InputEvent::TextInput { text: text.into() });
         }
     }
@@ -2811,6 +2822,32 @@ mod tests {
         capture.take();
         commands(&mut receiver);
         (view, receiver, cx)
+    }
+
+    #[gpui::test]
+    fn keys_the_capture_missed_reach_the_host(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(true, false, &capture, cx);
+        let mut sent = |hides_keys, cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| view.capture_hides_keys = hides_keys);
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input("é");
+            commands(&mut receiver)
+        };
+        assert_eq!(sent(false, cx), []);
+        let text = InputEvent::TextInput { text: "é".into() };
+        assert_eq!(
+            sent(true, cx),
+            [
+                ClientCommand::SendInput(sym(0xFF0D, true)),
+                ClientCommand::SendInput(text),
+            ]
+        );
+        // The host would refuse them.
+        view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
+        commands(&mut receiver);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(commands(&mut receiver), []);
     }
 
     #[gpui::test]
