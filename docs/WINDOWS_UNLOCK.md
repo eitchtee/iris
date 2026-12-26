@@ -18,8 +18,9 @@ The service gets a copy of the app's identity, certificate and paired clients. I
 its own, so the app, open or in the tray, asks about new devices for it, and shows who is connected
 and what they may do. While the app is not running, the service **refuses new pairings**.
 
-To revoke clients, click **Disable Remote Unlock**, revoke them in the app, and enable it again.
-Revoking in the app alone does not affect the service.
+**Revoke** in the app also revokes a client in the service and ends its sessions. If the service is
+stopped or can't be reached, the app warns that the client may still connect to it. Then click
+**Disable Remote Unlock** and enable it again, which gives the service the app's list.
 
 While the service runs, the app does not share by itself and shows **Sharing via Remote Unlock
 Service**. When you start a version of Iris other than the one the service runs, it asks once with a

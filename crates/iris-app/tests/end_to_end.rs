@@ -266,7 +266,8 @@ async fn the_app_decides_for_the_service() {
         async move { control_ipc::serve(&service, &dir, prompts, sessions, false).await }
     });
 
-    let (_tablet, _events) = connect(port, &tablet);
+    let (_revoked, mut tablet_events) = connect(port, &tablet);
+    let revoked = tokio::spawn(async move { while tablet_events.recv().await.is_some() {} });
     let session = until!(host, HostEvent::SessionStarted(session) => session);
     assert_eq!(session.device_name, "tablet");
 
@@ -298,6 +299,21 @@ async fn the_app_decides_for_the_service() {
         .await
         .expect("still connected")
         .unwrap();
+
+    bridge.rename(peer.public_key, "work laptop".into());
+    bridge.revoke(tablet.public_key());
+    until!(host, HostEvent::SessionEnded(_) => ());
+    timeout(Duration::from_secs(20), revoked)
+        .await
+        .expect("the revoked client keeps coming back")
+        .unwrap();
+    let trust = TrustStore::load(&service_dir).unwrap();
+    let names: Vec<_> = trust.list_trusted().into_iter().map(|c| c.label).collect();
+    assert_eq!(names, ["work laptop"]);
+    let (_tablet, _events) = connect(port, &tablet);
+    until!(host, HostEvent::PairingRequested(asked) if asked.public_key == tablet.public_key() => ());
+    bridge.decide_pairing(tablet.public_key(), true);
+    until!(host, HostEvent::SessionStarted(_) => ());
 
     // The tablet's session goes with the service.
     service.abort();
