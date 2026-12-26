@@ -720,8 +720,10 @@ impl SessionView {
         if event.prefer_character_input || !self.composing.is_empty() {
             return;
         }
-        if let Some(input) = self.keys.key_down(&event.keystroke) {
-            self.send_input(input);
+        if let Some(inputs) = self.keys.key_down(&event.keystroke) {
+            for input in inputs {
+                self.send_input(input);
+            }
             cx.stop_propagation();
         }
     }

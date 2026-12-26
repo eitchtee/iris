@@ -55,6 +55,11 @@ pub fn run(store: Store, runtime: Handle, integrations: Integrations) {
         app.clone().update(cx, |app, cx| app.open_main(cx));
     });
     application.run(move |cx| {
+        // macOS may end an app that has no window on the screen.
+        #[cfg(target_os = "macos")]
+        objc2_foundation::NSProcessInfo::processInfo().disableAutomaticTermination(
+            &objc2_foundation::NSString::from_str("Iris stays in the menu bar"),
+        );
         text_input::bind_keys(cx);
         bind_actions(cx);
         match IrisApp::load(store, integrations, runtime, cx) {
@@ -216,8 +221,9 @@ struct SessionHandle {
 struct IrisApp {
     env: Rc<SessionEnv>,
     main: MainState,
-    /// Whether closing the main window to the tray only hides it.
-    hides_main: bool,
+    /// Whether the system has a Dock, which brings the app back even without the tray's icon.
+    /// There, closing the main window only hides it.
+    has_dock: bool,
     /// `None` where there is none, and while quitting.
     tray: Option<Tray>,
     /// What the tray shows.
@@ -292,7 +298,7 @@ impl IrisApp {
             ],
             env: Rc::new(env),
             main: MainState::Closed,
-            hides_main: cfg!(target_os = "macos"),
+            has_dock: cfg!(target_os = "macos"),
             tray: None,
             tray_menu: Vec::new(),
             quitting: false,
@@ -402,7 +408,7 @@ impl IrisApp {
     fn hide_main(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let main = window.window_handle();
         let is_main = matches!(self.main, MainState::Open(open) if open == main);
-        if !self.hides_main || !is_main || self.quitting || !self.stays_in_tray(cx) {
+        if !self.has_dock || !is_main || self.quitting || !self.stays_in_tray(cx) {
             return false;
         }
         self.main = MainState::Hidden(main);
@@ -411,10 +417,10 @@ impl IrisApp {
     }
 
     fn stays_in_tray(&self, cx: &App) -> bool {
-        self.tray.is_some() && self.settings.read(cx).close_to_tray()
+        (self.tray.is_some() || self.has_dock) && self.settings.read(cx).close_to_tray()
     }
 
-    /// Without a window or the tray nothing could bring the app back.
+    /// Without a window, the tray or a Dock nothing could bring the app back.
     fn quit_if_unreachable(&mut self, cx: &mut Context<Self>) {
         if cx.windows().is_empty() && !self.stays_in_tray(cx) {
             self.quit(cx);
@@ -840,7 +846,7 @@ mod tests {
                 });
                 app.show_tray(tray, received, cx);
                 // The same on every system, except where a test wants it.
-                app.hides_main = false;
+                app.has_dock = false;
             });
             Self {
                 app,
@@ -907,7 +913,7 @@ mod tests {
     #[gpui::test]
     fn a_hidden_main_window_comes_back(cx: &mut TestAppContext) {
         let tray = InTray::open(true, cx);
-        tray.app.update(cx, |app, _| app.hides_main = true);
+        tray.app.update(cx, |app, _| app.has_dock = true);
         let hidden = |cx: &TestAppContext| {
             tray.app
                 .read_with(cx, |app, _| matches!(app.main, MainState::Hidden(_)))
@@ -932,12 +938,24 @@ mod tests {
         assert_eq!(main_window(&tray.app, cx), Some(tray.main));
         assert!(!tray.quitting(cx));
 
-        // Closes for good without the tray.
+        // The Dock's icon is enough to come back.
         tray.app.update(cx, |app, _| app.tray = None);
-        assert!(VisualTestContext::from_window(tray.main, cx).simulate_close());
+        assert!(!VisualTestContext::from_window(tray.main, cx).simulate_close());
+        assert!(hidden(cx));
+        assert!(!tray.quitting(cx));
+        assert_eq!(*tray.host.calls.borrow(), ["start"]);
 
         dispatch(Quit, tray.main, cx);
         assert!(cx.windows().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_dock_does_not_keep_the_app_with_close_to_tray_off(cx: &mut TestAppContext) {
+        let tray = InTray::open(false, cx);
+        tray.app.update(cx, |app, _| app.has_dock = true);
+        assert!(VisualTestContext::from_window(tray.main, cx).simulate_close());
+        dispatch(CloseWindow, tray.main, cx);
+        assert!(tray.quitting(cx));
     }
 
     #[gpui::test]

@@ -21,7 +21,8 @@ pub struct KeyForwarder {
 
 impl KeyForwarder {
     /// `None` leaves the key to the text input system, which handles layouts, dead keys and IMEs.
-    pub fn key_down(&mut self, keystroke: &Keystroke) -> Option<InputEvent> {
+    /// Modifiers held since before the screen had the focus come first.
+    pub fn key_down(&mut self, keystroke: &Keystroke) -> Option<Vec<InputEvent>> {
         let modifiers = &keystroke.modifiers;
         let shortcut = modifiers.control || modifiers.alt || modifiers.platform;
         let keysym = match named_keysym(&keystroke.key) {
@@ -29,8 +30,15 @@ impl KeyForwarder {
             None if shortcut => char_keysym(single_char(&keystroke.key)?),
             None => return None,
         };
+        // GPUI leaves Shift out where it is part of the symbol.
+        let shift = modifiers.shift || self.modifiers.shift;
+        let mut events = self.modifiers_changed(Modifiers {
+            shift,
+            ..*modifiers
+        });
         self.held.insert(keystroke.key.clone(), keysym);
-        Some(InputEvent::KeySym { keysym, down: true })
+        events.push(InputEvent::KeySym { keysym, down: true });
+        Some(events)
     }
 
     pub fn key_up(&mut self, keystroke: &Keystroke) -> Option<InputEvent> {
@@ -43,7 +51,21 @@ impl KeyForwarder {
 
     pub fn modifiers_changed(&mut self, now: Modifiers) -> Vec<InputEvent> {
         let before = std::mem::replace(&mut self.modifiers, now);
-        [
+        let mut events = Vec::new();
+        if before.shift != now.shift {
+            // GPUI names the release of such a key after its new symbol, `1` after `!`.
+            self.held.retain(|key, keysym| {
+                let symbol = single_char(key).is_some();
+                if symbol {
+                    events.push(InputEvent::KeySym {
+                        keysym: *keysym,
+                        down: false,
+                    });
+                }
+                !symbol
+            });
+        }
+        let changed = [
             (before.control, now.control, CONTROL_L),
             (before.alt, now.alt, ALT_L),
             (before.shift, now.shift, SHIFT_L),
@@ -51,8 +73,9 @@ impl KeyForwarder {
         ]
         .into_iter()
         .filter(|(before, now, _)| before != now)
-        .map(|(_, down, keysym)| InputEvent::KeySym { keysym, down })
-        .collect()
+        .map(|(_, down, keysym)| InputEvent::KeySym { keysym, down });
+        events.extend(changed);
+        events
     }
 
     /// Forgets everything held; the caller sends `ReleaseAllKeys`.
@@ -110,17 +133,60 @@ mod tests {
         Some(InputEvent::KeySym { keysym, down })
     }
 
+    /// A press while GPUI has told of its modifiers, as it does when they change.
+    fn press(keys: &mut KeyForwarder, source: &'static str) -> Option<InputEvent> {
+        let stroke = stroke(source);
+        keys.modifiers_changed(stroke.modifiers);
+        let mut events = keys.key_down(&stroke)?;
+        assert_eq!(events.len(), 1);
+        events.pop()
+    }
+
     #[test]
     fn typing_is_text_and_the_rest_is_keysyms() {
         let mut keys = KeyForwarder::default();
         assert_eq!(keys.key_down(&stroke("a")), None);
         assert_eq!(keys.key_down(&stroke("f")), None);
         assert_eq!(keys.key_up(&stroke("a")), None);
-        assert_eq!(keys.key_down(&stroke("ctrl-c")), sym(0x63, true));
-        assert_eq!(keys.key_down(&stroke("enter")), sym(0xFF0D, true));
-        assert_eq!(keys.key_down(&stroke("f1")), sym(0xFFBE, true));
-        assert_eq!(keys.key_down(&stroke("f12")), sym(0xFFC9, true));
-        assert_eq!(keys.key_down(&stroke("alt-я")), sym(0x0100_044F, true));
+        assert_eq!(press(&mut keys, "ctrl-c"), sym(0x63, true));
+        assert_eq!(press(&mut keys, "enter"), sym(0xFF0D, true));
+        assert_eq!(press(&mut keys, "f1"), sym(0xFFBE, true));
+        assert_eq!(press(&mut keys, "f12"), sym(0xFFC9, true));
+        assert_eq!(press(&mut keys, "alt-я"), sym(0x0100_044F, true));
+        assert_eq!(press(&mut keys, "cmd-c"), sym(0x63, true));
+    }
+
+    #[test]
+    fn a_shortcut_brings_modifiers_the_host_has_not_seen() {
+        let mut keys = KeyForwarder::default();
+        assert_eq!(
+            keys.key_down(&stroke("ctrl-c")).unwrap(),
+            [sym(CONTROL_L, true).unwrap(), sym(0x63, true).unwrap()]
+        );
+        assert_eq!(
+            keys.modifiers_changed(Modifiers::none()),
+            [sym(CONTROL_L, false).unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_symbol_does_not_stay_held_when_shift_goes_first() {
+        let mut keys = KeyForwarder::default();
+        let control = Modifiers::control();
+        keys.modifiers_changed(Modifiers {
+            shift: true,
+            ..control
+        });
+        // As GPUI reports Ctrl+Shift+1 on Windows.
+        assert_eq!(
+            keys.key_down(&stroke("ctrl-!")).unwrap(),
+            [sym(0x21, true).unwrap()]
+        );
+        assert_eq!(
+            keys.modifiers_changed(control),
+            [sym(0x21, false).unwrap(), sym(SHIFT_L, false).unwrap()]
+        );
+        assert_eq!(keys.key_up(&stroke("ctrl-1")), None);
     }
 
     #[test]
