@@ -196,7 +196,11 @@ impl IrisApp {
         });
         let app = cx.weak_entity();
         let env = self.env.clone();
-        let options = window_options(session_title(&target.name), cx);
+        let mut options = window_options(session_title(&target.name), cx);
+        if env.store.load_host_prefs(&address).fullscreen {
+            let windowed = options.window_bounds.unwrap_or_default().get_bounds();
+            options.window_bounds = Some(WindowBounds::Fullscreen(windowed));
+        }
         let opening = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| SessionView::new(env, target, window, cx));
             let handle = window.window_handle();
@@ -439,6 +443,7 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
+    use crate::state::{HostSessionPrefs, SavedDevice};
     use crate::toolbar_prefs::ToolbarEdge;
 
     #[gpui::test]
@@ -523,5 +528,64 @@ mod tests {
         }
         cx.run_until_parked();
         assert!(cx.windows().is_empty());
+    }
+
+    #[gpui::test]
+    fn sessions_open_fullscreen_where_they_were_left_so(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let device = |name: &str, fullscreen| SavedDevice {
+            name: name.into(),
+            os: None,
+            address: format!("{name}:7890"),
+            cert_sha256: [0; 32],
+            prefs: HostSessionPrefs {
+                fullscreen,
+                ..Default::default()
+            },
+            custom_name: false,
+        };
+        store
+            .save_devices(&[device("desk", true), device("attic", false)])
+            .unwrap();
+        let main = cx
+            .add_window(|window, cx| Root::new(store, Integrations::default(), handle, window, cx));
+        for (name, expected) in [("desk", true), ("attic", false), ("unsaved", false)] {
+            main.update(cx, |root, _, cx| {
+                let Root::Ready(app) = root else {
+                    panic!("no identity")
+                };
+                let target = SessionTarget {
+                    name: name.into(),
+                    address: format!("{name}:7890"),
+                    pinned_cert: None,
+                };
+                app.update(cx, |app, cx| app.open_session(target, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let window = main
+                .read_with(cx, |root, cx| match root {
+                    Root::Ready(app) => {
+                        let open = app.read(cx).sessions.last().unwrap();
+                        open.window.as_ref().unwrap().window
+                    }
+                    Root::Failed(error) => panic!("{error}"),
+                })
+                .unwrap();
+            let fullscreen = window.update(cx, |_, window, _| window.is_fullscreen());
+            assert_eq!(fullscreen.unwrap(), expected, "{name}");
+        }
+        // The runtime must outlive the sessions.
+        for window in cx.windows() {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        cx.run_until_parked();
     }
 }

@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement,
     Bounds, Context, Div, DragMoveEvent, ElementInputHandler, Empty, Entity, EntityInputHandler,
-    EventEmitter, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
-    ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Task,
-    Toggled, UTF16Selection, Window,
+    EventEmitter, ExternalPaths, FocusHandle, FontWeight, HoverListenerMode, KeyDownEvent,
+    KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, Pixels, Point, Role, ScrollDelta, ScrollEvent, SharedString, Stateful,
+    Subscription, Task, Toggled, UTF16Selection, Window,
 };
 use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
@@ -32,7 +32,7 @@ use crate::integration::{
 };
 use crate::keys::KeyForwarder;
 use crate::state::{
-    display_label, follow_mode_label, HostSessionPrefs, Rect, SessionHudState, Store,
+    display_label, follow_mode_label, HostSessionPrefs, Rect, SessionHudState, Store, ToolbarMenu,
 };
 use crate::toolbar_prefs::{
     fraction, snap_to_border, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore,
@@ -160,6 +160,8 @@ pub struct SessionView {
     /// As of the last frame.
     fullscreen: bool,
     screen_area: Rect,
+    /// Set while the pointer is on the picture and the host shows its own.
+    hidden_cursor: Option<HiddenCursor>,
     picture: Option<VideoPicture>,
     files: Option<Entity<FilesDrawer>>,
     file_session: Option<FileSession>,
@@ -211,6 +213,11 @@ impl SessionView {
             cx.on_focus(&screen_focus, window, Self::sync_focus),
             cx.on_blur(&screen_focus, window, Self::sync_focus),
             cx.observe_window_activation(window, Self::sync_focus),
+            // The OS can take some time to change it, or do it on its own.
+            cx.observe_window_bounds(window, |this, window, _| {
+                this.fullscreen = window.is_fullscreen();
+                this.save_fullscreen();
+            }),
             cx.observe(&env.toolbar, |_, _, cx| cx.notify()),
             // Not left to the release of the view, which waits for the OS to let go of the window.
             cx.on_window_closed({
@@ -249,6 +256,7 @@ impl SessionView {
                 width: 0.0,
                 height: 0.0,
             },
+            hidden_cursor: None,
             picture: None,
             files: None,
             file_session: None,
@@ -358,7 +366,7 @@ impl SessionView {
         // The token of the connection before this one is void.
         self.files = None;
         if std::mem::take(&mut self.hud.files_open) {
-            self.toggle_files(cx);
+            self.toggle_files(window, cx);
         }
         self.back_to_screen(window, cx);
         if first && self.hud.capture_hotkeys {
@@ -379,6 +387,7 @@ impl SessionView {
         }
         self.hud.capture_hotkeys = prefs.capture_hotkeys && has(Capabilities::FULL_HOTKEY_CAPTURE);
         self.hud.auto_game_mode = prefs.auto_game_mode;
+        self.hud.show_host_cursor = prefs.show_host_cursor;
         // Only to mute: other clients share the host's speakers and may have muted them.
         if prefs.host_audio_muted && has(Capabilities::HOST_AUDIO_MUTE) {
             self.hud.host_audio_muted = true;
@@ -417,6 +426,17 @@ impl SessionView {
         }
     }
 
+    fn save_fullscreen(&mut self) {
+        let fullscreen = self.fullscreen;
+        if self
+            .prefs
+            .as_ref()
+            .is_some_and(|prefs| prefs.fullscreen != fullscreen)
+        {
+            self.change_prefs(|prefs| prefs.fullscreen = fullscreen);
+        }
+    }
+
     /// Gives the pointer and keyboard back until the client has reconnected.
     fn link_lost(
         &mut self,
@@ -427,6 +447,7 @@ impl SessionView {
     ) {
         self.phase = Phase::Reconnecting { attempt, reason };
         self.clipboard = None;
+        self.hidden_cursor = None;
         self.sync_focus(window, cx);
         // Only the first time, so that Tab can reach the button.
         if attempt == 1 {
@@ -440,6 +461,7 @@ impl SessionView {
         self.stop_capture();
         self.files = None;
         self.clipboard = None;
+        self.hidden_cursor = None;
         self.input_active = false;
         self.forget_held();
         self.drop_picture(cx);
@@ -447,6 +469,8 @@ impl SessionView {
     }
 
     fn closed(&mut self, cx: &mut Context<Self>) {
+        // For a change from before the preferences were loaded.
+        self.save_fullscreen();
         self.ended("Closed".into(), cx);
         self.client.send(ClientCommand::Disconnect);
     }
@@ -617,6 +641,7 @@ impl SessionView {
     }
 
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.open_menu = None;
         window.toggle_fullscreen();
         self.back_to_screen(window, cx);
         cx.notify();
@@ -698,9 +723,6 @@ impl SessionView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.hud.monitor_menu_open) {
-            cx.notify();
-        }
         self.back_to_screen(window, cx);
         // Game mode reports clicks through the capture; the window sees them as well.
         if self.hud.game_mode || !self.send_pointer(event.position) {
@@ -729,6 +751,15 @@ impl SessionView {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+        let (x, y) = (event.position.x.into(), event.position.y.into());
+        let on_picture = self
+            .picture_rect()
+            .and_then(|rect| rect.normalize(x, y, false));
+        if !self.hud.show_host_cursor || on_picture.is_none() {
+            self.hidden_cursor = None;
+        } else if self.hidden_cursor.is_none() {
+            self.hidden_cursor = Some(HiddenCursor::new());
+        }
         if !self.hud.game_mode {
             self.send_pointer(event.position);
         }
@@ -766,10 +797,29 @@ impl SessionView {
         cx.notify();
     }
 
-    fn cycle_follow_mode(&mut self, cx: &mut Context<Self>) {
-        let mode = self.hud.cycle_follow_mode();
+    fn set_follow_mode(&mut self, mode: FollowMode, cx: &mut Context<Self>) {
+        self.hud.follow_mode = mode;
         self.client.send(ClientCommand::SetFollowMode(mode));
         self.change_prefs(|prefs| prefs.follow_mode = mode);
+        cx.notify();
+    }
+
+    fn toggle_host_cursor(&mut self, cx: &mut Context<Self>) {
+        let on = !self.hud.show_host_cursor;
+        self.hud.show_host_cursor = on;
+        self.change_prefs(|prefs| prefs.show_host_cursor = on);
+        cx.notify();
+    }
+
+    fn send_sas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.client.send(ClientCommand::SendSas);
+        self.hud.open_menu = None;
+        self.back_to_screen(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_menu(&mut self, menu: ToolbarMenu, cx: &mut Context<Self>) {
+        self.hud.open_menu = (self.hud.open_menu != Some(menu)).then_some(menu);
         cx.notify();
     }
 
@@ -786,6 +836,7 @@ impl SessionView {
 
     fn start_toolbar_drag(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
         let (edge, position) = self.dock(cx);
+        self.hud.open_menu = None;
         let grab = pointer - self.toolbar_bounds.origin;
         self.toolbar_drag = Some(ToolbarDrag {
             edge,
@@ -985,7 +1036,14 @@ impl SessionView {
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_scroll(cx.listener(Self::scroll));
+            .on_scroll(cx.listener(Self::scroll))
+            // Onto the toolbar or the drawer, which need the cursor. Typing is no reason to show it.
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                if !hovered {
+                    this.hidden_cursor = None;
+                }
+            }));
         for (button, _) in BUTTONS {
             screen = screen
                 .on_mouse_down(button, cx.listener(Self::mouse_down))
@@ -1256,8 +1314,7 @@ impl SessionView {
     fn full_bar(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> impl IntoElement {
         let vertical = edge.is_vertical();
         let groups = [
-            self.monitor_group(vertical, cx),
-            self.capture_group(cx),
+            self.monitor_buttons(vertical, false, cx),
             self.tools_group(vertical, cx),
             self.window_group(edge, cx),
         ];
@@ -1327,7 +1384,7 @@ impl SessionView {
                 .position(|display| streamed.is_some_and(|streamed| streamed.id == display.id))
                 .map(|index| (index + 1).to_string());
             let name = streamed.map_or("Choose a display".into(), display_label);
-            let kind = on_or_quiet(self.hud.monitor_menu_open);
+            let kind = on_or_quiet(self.hud.open_menu == Some(ToolbarMenu::Displays));
             let menu = icon_button("displays", icons::MONITOR, name, kind)
                 .when(compact, |button| button.h(px(20.)).px(px(2.)))
                 .children(number)
@@ -1335,8 +1392,7 @@ impl SessionView {
                     button.child(icon(icons::CHEVRON_DOWN, 12., theme::MUTED))
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.hud.monitor_menu_open = !this.hud.monitor_menu_open;
-                    cx.notify();
+                    this.toggle_menu(ToolbarMenu::Displays, cx);
                 }));
             return vec![menu.into_any_element()];
         }
@@ -1373,120 +1429,59 @@ impl SessionView {
         buttons.collect()
     }
 
-    fn monitor_group(&self, vertical: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut group = self.monitor_buttons(vertical, false, cx);
-        if self.hud.capabilities.contains(Capabilities::AUTO_FOLLOW) {
-            let mode = self.hud.follow_mode;
-            let label = follow_mode_label(mode);
-            group.push(
-                icon_button(
-                    "follow",
-                    icons::CROSSHAIR,
-                    format!("Auto-follow: {label}"),
-                    on_or_quiet(mode != FollowMode::Off),
-                )
-                // As wide as the longest label, so the button stays under the pointer.
-                .when(!vertical, |button| {
-                    button.child(div().w(px(46.)).child(label))
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.cycle_follow_mode(cx)))
-                .into_any_element(),
-            );
-        }
-        group
-    }
-
-    fn capture_group(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let has = |capability| self.hud.capabilities.contains(capability);
-        let hotkeys = has(Capabilities::FULL_HOTKEY_CAPTURE).then(|| {
-            let on = self.hud.capture_hotkeys;
-            let name = if on {
-                format!("Capturing all OS hotkeys ({ESCAPE_CHORD} to release)")
-            } else {
-                "Capture all OS hotkeys".into()
-            };
-            icon_toggle("hotkeys", icons::KEYBOARD, name, on)
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_hotkeys(window, cx)))
-                .into_any_element()
-        });
-        let game_mode = has(Capabilities::GAME_MODE).then(|| {
-            let name = format!("Game Mode — Pointer Lock & raw input ({ESCAPE_CHORD} to exit)");
-            icon_toggle("game-mode", icons::GAMEPAD, name, self.hud.game_mode)
-                .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx)))
-                .into_any_element()
-        });
-        let auto = has(Capabilities::AUTO_GAME_MODE).then(|| {
-            let on = self.hud.auto_game_mode;
-            let name = if on {
-                "Auto Game Mode: On — starts and ends with games on the host"
-            } else {
-                "Auto Game Mode: Off"
-            };
-            icon_toggle("auto-game-mode", icons::ZAP, name, on)
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_auto_game_mode(window, cx)))
-                .into_any_element()
-        });
-        hotkeys.into_iter().chain(game_mode).chain(auto).collect()
+    fn menu_button(
+        &self,
+        id: &'static str,
+        path: &'static str,
+        name: &'static str,
+        menu: ToolbarMenu,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.hud.open_menu == Some(menu);
+        icon_button(id, path, name, on_or_quiet(open))
+            .aria_expanded(open)
+            .gap_0p5()
+            .child(icon(icons::CHEVRON_DOWN, 10., theme::MUTED))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(menu, cx)))
+            .into_any_element()
     }
 
     fn tools_group(&self, vertical: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let has = |capability| self.hud.capabilities.contains(capability);
-        let mut group = Vec::new();
-        if has(Capabilities::CLIPBOARD) {
-            let on = self.clipboard_enabled();
-            let name = if on {
-                "Clipboard sync: On"
-            } else {
-                "Clipboard sync: Off"
-            };
-            group.push(
-                icon_toggle("clipboard", icons::CLIPBOARD, name, on)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard(cx)))
-                    .into_any_element(),
-            );
-        }
-        let (path, name) = if self.muted.load(Relaxed) {
-            (icons::VOLUME_MUTED, "Unmute audio")
+        let volume = if self.muted.load(Relaxed) {
+            icons::VOLUME_MUTED
         } else {
-            (icons::VOLUME, "Mute audio")
+            icons::VOLUME
         };
-        group.push(
-            icon_button("mute", path, name, ButtonKind::Secondary)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
-                .into_any_element(),
-        );
-        if has(Capabilities::HOST_AUDIO_MUTE) {
-            let name = "Mute host speakers (stream audio to client only)";
-            group.push(
-                icon_toggle("host-mute", icons::SPEAKER, name, self.hud.host_audio_muted)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_host_mute(cx)))
-                    .into_any_element(),
-            );
-        }
-        group.push(
+        let mut group = vec![
+            self.menu_button(
+                "input-menu",
+                icons::SLIDERS,
+                "Input & Display Options",
+                ToolbarMenu::Input,
+                cx,
+            ),
+            self.menu_button("audio-menu", volume, "Audio", ToolbarMenu::Audio, cx),
             icon_toggle("files", icons::FOLDER, "Files", self.hud.files_open)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_files(window, cx)))
                 .into_any_element(),
-        );
-        if has(Capabilities::REMOTE_UNLOCK_SAS) {
-            let secure = self.hud.secure_desktop();
-            let (name, kind) = match secure {
-                Some(state) => (format!("{state}: send Ctrl+Alt+Del"), ButtonKind::Warning),
-                None => ("Send Ctrl+Alt+Del".into(), ButtonKind::Secondary),
-            };
-            group.push(
-                icon_button("sas", icons::SHIELD_ALERT, name, kind)
-                    .when(secure.is_some() && !vertical, |button| {
-                        button.child("Ctrl+Alt+Del")
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.client.send(ClientCommand::SendSas);
-                        this.back_to_screen(window, cx);
-                    }))
-                    .into_any_element(),
-            );
-        } else {
-            group.extend(self.desktop_badge(vertical));
+        ];
+        let unlocks = self
+            .hud
+            .capabilities
+            .contains(Capabilities::REMOTE_UNLOCK_SAS);
+        match self.hud.secure_desktop() {
+            Some(state) if unlocks => group.push(
+                icon_button(
+                    "sas",
+                    icons::SHIELD_ALERT,
+                    format!("{state}: send Ctrl+Alt+Del"),
+                    ButtonKind::Warning,
+                )
+                .when(!vertical, |button| button.child("Ctrl+Alt+Del"))
+                .on_click(cx.listener(|this, _, window, cx| this.send_sas(window, cx)))
+                .into_any_element(),
+            ),
+            _ => group.extend(self.desktop_badge(vertical)),
         }
         group
     }
@@ -1511,7 +1506,7 @@ impl SessionView {
             .track_focus(&self.hud_focus)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.hud.collapsed = true;
-                this.hud.monitor_menu_open = false;
+                this.hud.open_menu = None;
                 this.back_to_screen(window, cx);
                 cx.notify();
             }))
@@ -1523,58 +1518,200 @@ impl SessionView {
     fn select_display(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.change_prefs(|prefs| prefs.display_id = Some(id.clone()));
         self.client.send(ClientCommand::SelectDisplay(id));
-        self.hud.monitor_menu_open = false;
+        self.hud.open_menu = None;
         self.back_to_screen(window, cx);
         cx.notify();
     }
 
-    fn toggle_files(&mut self, cx: &mut Context<Self>) {
+    fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hud.files_open = !self.hud.files_open;
+        self.hud.open_menu = None;
+        if !self.hud.files_open {
+            // The drawer may have had the focus.
+            self.back_to_screen(window, cx);
+        }
         // Kept while hidden, so transfers go on.
         if self.files.is_none() {
             let env = self.env.clone();
             let bridge = env.files.as_deref().zip(self.file_session.clone());
-            let files = cx.new(|cx| FilesDrawer::new(bridge, cx));
+            let files = cx.new(|cx| FilesDrawer::new(bridge, window, cx));
             // Its toasts are part of this view.
             cx.observe(&files, |_, _, cx| cx.notify()).detach();
+            cx.subscribe_in(
+                &files,
+                window,
+                |this, _, _: &files_drawer::Closed, window, cx| {
+                    this.toggle_files(window, cx);
+                },
+            )
+            .detach();
             self.files = Some(files);
         }
         cx.notify();
     }
 
-    fn monitor_menu(&self, cx: &mut Context<Self>) -> Div {
-        let streamed = self.hud.streamed_display().map(|display| &display.id);
-        div()
-            .occlude()
-            .flex()
+    fn menu(&self, menu: ToolbarMenu, cx: &mut Context<Self>) -> Stateful<Div> {
+        let items = match menu {
+            ToolbarMenu::Displays => self.display_items(cx),
+            ToolbarMenu::Input => self.input_items(cx),
+            ToolbarMenu::Audio => self.audio_items(cx),
+        };
+        glass()
+            .id("menu")
+            .debug_selector(|| "menu".into())
             .flex_col()
-            .gap_1()
+            .items_stretch()
+            .gap_0p5()
+            .min_h_0()
+            .overflow_y_scroll()
             .p_1p5()
             .rounded_lg()
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::SURFACE))
-            .shadow_lg()
-            .children(
-                self.hud
-                    .displays
-                    .iter()
-                    .enumerate()
-                    .map(|(index, display)| {
-                        let id = display.id.clone();
-                        let label = format!("{}  {}", index + 1, display_label(display));
-                        let kind = if streamed == Some(&display.id) {
-                            ButtonKind::On
-                        } else {
-                            ButtonKind::Secondary
-                        };
-                        button(("display", index), label, kind, true)
-                            .justify_start()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_display(id.clone(), window, cx);
-                            }))
-                    }),
+            .text_size(px(13.))
+            .children(items)
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // The toolbar's buttons close it themselves, or the one that opened it would
+                // open it again.
+                if !this.toolbar_bounds.contains(&event.position) {
+                    this.hud.open_menu = None;
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn display_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let streamed = self.hud.streamed_display().map(|display| &display.id);
+        let displays = self.hud.displays.iter().enumerate();
+        let items = displays.map(|(index, display)| {
+            let id = display.id.clone();
+            let label = format!("{}  {}", index + 1, display_label(display));
+            let kind = if streamed == Some(&display.id) {
+                ButtonKind::On
+            } else {
+                ButtonKind::Secondary
+            };
+            button(("display", index), label, kind, true)
+                .justify_start()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_display(id.clone(), window, cx);
+                }))
+                .into_any_element()
+        });
+        items.collect()
+    }
+
+    fn input_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let hud = &self.hud;
+        let has = |capability| hud.capabilities.contains(capability);
+        let mut items = Vec::new();
+        if has(Capabilities::AUTO_FOLLOW) {
+            items.push(self.follow_row(cx).into_any_element());
+        }
+        if has(Capabilities::FULL_HOTKEY_CAPTURE) {
+            items.push(
+                check_row("hotkeys", "Capture all hotkeys", hud.capture_hotkeys)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_hotkeys(window, cx)))
+                    .into_any_element(),
+            );
+        }
+        if has(Capabilities::AUTO_GAME_MODE) {
+            items.push(
+                check_row("auto-game-mode", "Auto Game Mode", hud.auto_game_mode)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_auto_game_mode(window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if has(Capabilities::GAME_MODE) {
+            let row = check_row("game-mode", "Game Mode (Pointer Lock)", hud.game_mode)
+                .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx)));
+            // The menu is gone by the time the user needs to know this.
+            let row = with_tooltip(row, format!("{ESCAPE_CHORD} to exit"));
+            items.push(row.into_any_element());
+        }
+        if has(Capabilities::CLIPBOARD) {
+            items.push(
+                check_row("clipboard", "Clipboard sync", self.clipboard_enabled())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard(cx)))
+                    .into_any_element(),
+            );
+        }
+        items.push(
+            check_row(
+                "host-cursor",
+                "Show original host cursor",
+                hud.show_host_cursor,
             )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_host_cursor(cx)))
+            .into_any_element(),
+        );
+        if has(Capabilities::REMOTE_UNLOCK_SAS) {
+            let divider = div().flex_none().h(px(1.)).my_1();
+            items.push(divider.bg(rgba(theme::GLASS_BORDER)).into_any_element());
+            items.push(
+                menu_row("menu-sas", "Send Ctrl+Alt+Del")
+                    .role(Role::Button)
+                    .child(icon(icons::SHIELD_ALERT, 16., theme::MUTED))
+                    .child("Send Ctrl+Alt+Del")
+                    .on_click(cx.listener(|this, _, window, cx| this.send_sas(window, cx)))
+                    .into_any_element(),
+            );
+        }
+        items
+    }
+
+    fn follow_row(&self, cx: &mut Context<Self>) -> Div {
+        let modes = [
+            FollowMode::Off,
+            FollowMode::Cursor,
+            FollowMode::ActiveWindow,
+            FollowMode::Both,
+        ];
+        let pills = modes.map(|mode| {
+            let label = follow_mode_label(mode);
+            let on = self.hud.follow_mode == mode;
+            let kind = if on {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            };
+            button(label, label, kind, true)
+                .debug_selector(|| format!("follow-{label}"))
+                .aria_label(format!("Auto-follow: {label}"))
+                .aria_selected(on)
+                .h(px(22.))
+                .px_2()
+                .text_size(px(11.))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_follow_mode(mode, cx)))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_2()
+            .py_1()
+            .child("Auto-follow")
+            .child(div().flex().gap_0p5().children(pills))
+    }
+
+    fn audio_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mute = check_row("mute", "Mute client audio", self.muted.load(Relaxed))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
+        let mut items = vec![mute.into_any_element()];
+        if self
+            .hud
+            .capabilities
+            .contains(Capabilities::HOST_AUDIO_MUTE)
+        {
+            items.push(
+                check_row("host-mute", "Mute host speakers", self.hud.host_audio_muted)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_host_mute(cx)))
+                    .into_any_element(),
+            );
+        }
+        items
     }
 
     fn overlay(&self, cx: &mut Context<Self>) -> Div {
@@ -1598,10 +1735,8 @@ impl SessionView {
                 view.update(cx, |this, _| this.toolbar_bounds = children[1]);
             },
         );
-        let menu = self
-            .hud
-            .monitor_menu_open
-            .then(|| lane(edge, position, self.monitor_menu(cx).into_any_element()));
+        let menu = self.hud.open_menu;
+        let menu = menu.map(|menu| lane(edge, position, self.menu(menu, cx).into_any_element()));
         div()
             .absolute()
             .top(inset(ToolbarEdge::Top))
@@ -1676,6 +1811,10 @@ impl Render for SessionView {
         let live = self.is_live();
         let reconnecting = self.reconnecting(cx);
         self.fullscreen = window.is_fullscreen();
+        // Windows does not say that the pointer left for the title bar.
+        if !window.is_window_hovered() {
+            self.hidden_cursor = None;
+        }
         div()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::shortcut))
@@ -1982,6 +2121,103 @@ fn disconnect_button() -> Stateful<Div> {
         .on_click(|_, window, _| window.remove_window())
 }
 
+/// Keeps this device's cursor invisible until dropped. GPUI has no cursor style for that.
+struct HiddenCursor(());
+
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn ShowCursor(show: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayHideCursor(display: u32) -> i32;
+    fn CGDisplayShowCursor(display: u32) -> i32;
+}
+
+impl HiddenCursor {
+    fn new() -> Self {
+        // SAFETY: no preconditions. The OS counts these calls; `drop` makes the matching one.
+        #[cfg(windows)]
+        unsafe {
+            ShowCursor(0)
+        };
+        #[cfg(target_os = "macos")]
+        unsafe {
+            CGDisplayHideCursor(CGMainDisplayID())
+        };
+        Self(())
+    }
+}
+
+impl Drop for HiddenCursor {
+    fn drop(&mut self) {
+        // SAFETY: no preconditions.
+        #[cfg(windows)]
+        unsafe {
+            ShowCursor(1)
+        };
+        #[cfg(target_os = "macos")]
+        unsafe {
+            CGDisplayShowCursor(CGMainDisplayID())
+        };
+    }
+}
+
+fn menu_row(id: &'static str, name: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .aria_label(name)
+        .tab_index(0)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .h(px(30.))
+        .px_2()
+        .rounded_md()
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgba(theme::GLASS_BORDER)))
+        .focus_visible(|style| style.bg(rgba(theme::GLASS_BORDER)))
+}
+
+fn check_row(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
+    let (fill, border) = if on {
+        (theme::ACCENT, theme::ACCENT)
+    } else {
+        (theme::BACKGROUND, theme::FAINT)
+    };
+    let mark = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(border))
+        .bg(rgb(fill))
+        .when(on, |mark| mark.child(icon(icons::CHECK, 12., 0xFFFFFF)));
+    menu_row(id, name)
+        .role(Role::CheckBox)
+        .aria_toggled(toggled(on))
+        .child(mark)
+        .child(name)
+}
+
+fn toggled(on: bool) -> Toggled {
+    if on {
+        Toggled::True
+    } else {
+        Toggled::False
+    }
+}
+
 fn on_or_quiet(on: bool) -> ButtonKind {
     if on {
         ButtonKind::On
@@ -1996,11 +2232,7 @@ fn icon_toggle(
     name: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
-    icon_button(id, path, name, on_or_quiet(on)).aria_toggled(if on {
-        Toggled::True
-    } else {
-        Toggled::False
-    })
+    icon_button(id, path, name, on_or_quiet(on)).aria_toggled(toggled(on))
 }
 
 fn to_rect(bounds: Bounds<Pixels>) -> Rect {
@@ -2308,9 +2540,20 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        commands(&mut receiver);
-        click("sas", cx);
         // Focus moves on the way, which releases held keys.
+        commands(&mut receiver);
+        assert!(cx.debug_bounds("sas").is_none());
+        click("input-menu", cx);
+        click("menu-sas", cx);
+        assert!(commands(&mut receiver).contains(&ClientCommand::SendSas));
+        assert!(cx.debug_bounds("menu").is_none());
+
+        client_event(
+            &view,
+            ClientEvent::DesktopStateChanged(DesktopState::LockScreen),
+            cx,
+        );
+        click("sas", cx);
         assert!(commands(&mut receiver).contains(&ClientCommand::SendSas));
     }
 
@@ -2348,7 +2591,7 @@ mod tests {
         drop_at(cx, 100.);
         assert!(requests.try_recv().is_err());
 
-        view.update(cx, |view, cx| view.toggle_files(cx));
+        view.update_in(cx, |view, window, cx| view.toggle_files(window, cx));
         // The slide-in animation follows the real clock, so the drawer may not be at x = 700 yet.
         // Whichever is there takes the files.
         for x in [100., 700.] {
@@ -2643,14 +2886,17 @@ mod tests {
         );
         view.update_in(&mut window, |view, window, cx| {
             view.select_display("id2".into(), window, cx);
-            view.cycle_follow_mode(cx);
+            view.set_follow_mode(FollowMode::Cursor, cx);
+            view.toggle_host_cursor(cx);
             view.toggle_clipboard(cx);
             view.toggle_hotkeys(window, cx);
             view.toggle_auto_game_mode(window, cx);
             view.toggle_mute(cx);
             view.hud.collapsed = false;
         });
+        click("audio-menu", &mut window);
         click("host-mute", &mut window);
+        click("fullscreen", &mut window);
         let mute = ClientCommand::SetHostAudioMute(true);
         assert!(commands(&mut receiver).contains(&mute));
         let chosen = HostSessionPrefs {
@@ -2661,6 +2907,8 @@ mod tests {
             auto_game_mode: false,
             audio_muted: true,
             host_audio_muted: true,
+            fullscreen: true,
+            show_host_cursor: true,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
         // The escape chord is not a choice for the next session.
@@ -2682,6 +2930,7 @@ mod tests {
             assert_eq!(view.hud.follow_mode, FollowMode::Cursor);
             assert_eq!(view.hud.capture_mode(), CaptureMode::HotkeysOnly);
             assert!(!view.hud.auto_game_mode && view.hud.host_audio_muted);
+            assert!(view.hud.show_host_cursor);
             assert!(!view.clipboard_enabled() && view.muted.load(Relaxed));
         });
 
@@ -2708,6 +2957,8 @@ mod tests {
         // What it cannot do stays chosen.
         view.update(&mut window, |view, cx| view.toggle_mute(cx));
         gone.audio_muted = false;
+        // This window never was fullscreen.
+        gone.fullscreen = false;
         assert_eq!(store.load_host_prefs("desk:7890"), gone);
     }
 
@@ -2728,7 +2979,7 @@ mod tests {
         let (sender, mut requests) = mpsc::unbounded_channel();
         let (view, _commands, cx) = live_view(Some(Box::new(FakeFiles(sender))), cx);
         client_event(&view, connected_again(), cx);
-        view.update(cx, |view, cx| view.toggle_files(cx));
+        view.update_in(cx, |view, window, cx| view.toggle_files(window, cx));
         let old = view.read_with(cx, |view, _| view.files.clone());
         while requests.try_recv().is_ok() {}
 
@@ -3114,7 +3365,157 @@ mod tests {
         });
         click("displays", cx);
         assert!(cx.debug_bounds("monitor-1").is_none());
-        assert!(view.read_with(cx, |view, _| view.hud.monitor_menu_open));
+        assert!(cx.debug_bounds("menu").is_some());
+        click("displays", cx);
+        assert!(cx.debug_bounds("menu").is_none());
+    }
+
+    #[gpui::test]
+    fn menus_open_beside_the_toolbar_and_close_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, _commands, cx) = live_view(None, cx);
+        view.update(cx, |view, _| {
+            view.hud.collapsed = false;
+            view.hud.capabilities = Capabilities(u32::MAX);
+        });
+        let open = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| view.hud.open_menu)
+        };
+        for edge in [
+            ToolbarEdge::Bottom,
+            ToolbarEdge::Left,
+            ToolbarEdge::Right,
+            ToolbarEdge::Top,
+        ] {
+            let prefs = ToolbarPrefs {
+                edge,
+                ..Default::default()
+            };
+            set_prefs(&view, dir.path(), prefs, cx);
+            for button in ["input-menu", "audio-menu"] {
+                click(button, cx);
+                let (bar, menu) = (bounds("toolbar", cx), bounds("menu", cx));
+                let gap = match edge {
+                    ToolbarEdge::Top => menu.top() - bar.bottom(),
+                    ToolbarEdge::Bottom => bar.top() - menu.bottom(),
+                    ToolbarEdge::Left => menu.left() - bar.right(),
+                    ToolbarEdge::Right => bar.left() - menu.right(),
+                };
+                assert_eq!(gap, px(8.), "{edge:?}");
+                assert!(menu.left() >= px(0.) && menu.right() <= px(800.));
+                assert!(menu.top() >= px(0.) && menu.bottom() <= px(600.));
+            }
+            // The same button closes it.
+            click("audio-menu", cx);
+            assert_eq!(open(cx), None);
+        }
+        for elsewhere in ["viewport", "files", "collapse"] {
+            click("input-menu", cx);
+            assert_eq!(open(cx), Some(ToolbarMenu::Input));
+            if elsewhere == "viewport" {
+                cx.simulate_click(point(px(20.), px(580.)), Modifiers::none());
+            } else {
+                click(elsewhere, cx);
+            }
+            assert_eq!(open(cx), None, "{elsewhere}");
+        }
+    }
+
+    #[gpui::test]
+    fn menu_items_toggle_while_the_menu_stays_open(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        view.update(cx, |view, _| {
+            view.hud.collapsed = false;
+            view.hud.capabilities = Capabilities(u32::MAX);
+        });
+        let state = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                [
+                    view.hud.capture_hotkeys,
+                    view.hud.auto_game_mode,
+                    view.clipboard_enabled(),
+                    view.hud.show_host_cursor,
+                    view.muted.load(Relaxed),
+                    view.hud.host_audio_muted,
+                ]
+            })
+        };
+        assert_eq!(state(cx), [false, true, true, false, false, false]);
+        click("input-menu", cx);
+        for item in ["hotkeys", "auto-game-mode", "clipboard", "host-cursor"] {
+            click(item, cx);
+        }
+        assert_eq!(state(cx), [true, false, false, true, false, false]);
+        commands(&mut receiver);
+        click("follow-Window", cx);
+        let follow = ClientCommand::SetFollowMode(FollowMode::ActiveWindow);
+        assert_eq!(commands(&mut receiver), [follow]);
+        click("audio-menu", cx);
+        for item in ["mute", "host-mute"] {
+            click(item, cx);
+        }
+        assert_eq!(state(cx), [true, false, false, true, true, true]);
+        assert!(cx.debug_bounds("menu").is_some());
+
+        // The locked pointer could not close it.
+        click("input-menu", cx);
+        click("game-mode", cx);
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+        assert!(cx.debug_bounds("menu").is_none());
+
+        // Features that the host lacks have no item.
+        view.update(cx, |view, cx| {
+            view.hud.game_mode = false;
+            view.hud.capabilities = Capabilities::default();
+            cx.notify();
+        });
+        click("input-menu", cx);
+        for item in ["follow-Off", "hotkeys", "game-mode", "menu-sas"] {
+            assert!(cx.debug_bounds(item).is_none(), "{item}");
+        }
+        assert!(cx.debug_bounds("host-cursor").is_some());
+    }
+
+    #[gpui::test]
+    fn the_local_cursor_hides_on_the_picture_when_the_host_shows_its_own(cx: &mut TestAppContext) {
+        let (view, _commands, cx) = live_view(None, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.show_picture(picture(1), window, cx);
+        });
+        cx.run_until_parked();
+        let hidden_at = |x, y, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+            view.read_with(cx, |view, _| view.hidden_cursor.is_some())
+        };
+        assert!(!hidden_at(400., 300., cx));
+        view.update(cx, |view, cx| view.toggle_host_cursor(cx));
+        cx.run_until_parked();
+        assert!(hidden_at(401., 300., cx));
+        // The bar below the picture, and the toolbar.
+        assert!(!hidden_at(400., 590., cx));
+        assert!(hidden_at(400., 300., cx));
+        let toolbar = bounds("collapsed", cx).center();
+        assert!(!hidden_at(toolbar.x.into(), toolbar.y.into(), cx));
+        assert!(hidden_at(400., 300., cx));
+        view.update(cx, |view, cx| view.ended("gone".into(), cx));
+        assert!(view.read_with(cx, |view, _| view.hidden_cursor.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_file_drawer_has_a_close_button(cx: &mut TestAppContext) {
+        let (view, _commands, cx) = live_view(None, cx);
+        view.update_in(cx, |view, window, cx| view.toggle_files(window, cx));
+        cx.run_until_parked();
+        // It slides in.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, _| window.refresh());
+        click("close-files", cx);
+        assert!(cx.debug_bounds("close-files").is_none());
+        view.read_with(cx, |view, _| {
+            // Transfers go on, and so does typing on the host.
+            assert!(!view.hud.files_open && view.files.is_some() && view.input_active);
+        });
     }
 
     #[gpui::test]
