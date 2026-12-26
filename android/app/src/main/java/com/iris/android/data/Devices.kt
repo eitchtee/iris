@@ -1,0 +1,113 @@
+package com.iris.android.data
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class HostOs(val label: String) {
+    @SerialName("macos") MACOS("macOS"),
+    @SerialName("windows") WINDOWS("Windows"),
+}
+
+@Serializable
+enum class VideoCodecPref(val label: String) {
+    @SerialName("auto") AUTO("Auto"),
+    @SerialName("h264") H264("H.264"),
+    @SerialName("hevc") HEVC("HEVC"),
+}
+
+@Serializable
+enum class StreamQuality(val label: String) {
+    @SerialName("balanced") BALANCED("Balanced"),
+    @SerialName("sharp") SHARP("Sharp"),
+    @SerialName("native") NATIVE("Native"),
+}
+
+@Serializable
+enum class MediaTransportPref(val label: String) {
+    @SerialName("auto") AUTO("Auto"),
+    @SerialName("quic") QUIC("QUIC"),
+    @SerialName("tcp") TCP("TCP"),
+}
+
+@Serializable
+enum class FollowMode(val label: String) {
+    @SerialName("off") OFF("Off"),
+    @SerialName("cursor") CURSOR("Cursor"),
+    @SerialName("active_window") ACTIVE_WINDOW("Window"),
+    @SerialName("both") BOTH("Both"),
+}
+
+@Serializable
+enum class TouchMode(val label: String) {
+    @SerialName("trackpad") TRACKPAD("Trackpad"),
+    @SerialName("direct") DIRECT("Direct Touch"),
+}
+
+/** What the user last chose in sessions with one host. */
+@Serializable
+data class HostSessionPrefs(
+    /** `null` for the host's primary display. */
+    val displayId: String? = null,
+    val followMode: FollowMode = FollowMode.OFF,
+    val videoCodec: VideoCodecPref = VideoCodecPref.AUTO,
+    val streamQuality: StreamQuality = StreamQuality.BALANCED,
+    val mediaTransport: MediaTransportPref = MediaTransportPref.AUTO,
+    /** `null` follows the settings of the app. */
+    val touchMode: TouchMode? = null,
+    /** Sends Ctrl as Cmd or Win, and the other way round. */
+    val swapCtrlMeta: Boolean = false,
+    val autoGameMode: Boolean = true,
+    val shareClipboard: Boolean = true,
+    val showHostCursor: Boolean = false,
+    /** Silences the host's sound on this device. */
+    val audioMuted: Boolean = false,
+    /** Silences the host's own speakers. */
+    val hostAudioMuted: Boolean = false,
+    val keepClientAwake: Boolean = true,
+    val keepHostAwake: Boolean = true,
+)
+
+/** A host that has accepted this device. Its certificate identifies it. */
+@Serializable
+data class SavedDevice(
+    val certSha256: String,
+    val deviceId: String,
+    val name: String,
+    /** Whether the user chose [name]. Otherwise it follows the host's own. */
+    val customName: Boolean = false,
+    val os: HostOs? = null,
+    /** Normalized, the one that last worked first. */
+    val addresses: List<String>,
+    val prefs: HostSessionPrefs = HostSessionPrefs(),
+) {
+    val address get() = addresses.first()
+}
+
+/** A host that announces itself on the local network. */
+data class NearbyHost(val deviceId: String, val name: String, val os: HostOs?, val address: String)
+
+/**
+ * Adds [device], or updates the entry of the same host and keeps what the user chose there. A new
+ * host takes its address away from the one that had it.
+ */
+fun List<SavedDevice>.withConnected(device: SavedDevice): List<SavedDevice> {
+    val known = find { it.certSha256 == device.certSha256 }
+        ?: return mapNotNull { other ->
+            val left = other.addresses - device.addresses.toSet()
+            if (left.isEmpty()) null else other.copy(addresses = left)
+        } + device
+    val updated = known.copy(
+        name = if (known.customName) known.name else device.name,
+        os = device.os ?: known.os,
+        addresses = (device.addresses + known.addresses).distinct(),
+    )
+    return map { if (it === known) updated else it }
+}
+
+/** Every address to try, best first: where the host announces itself now, then where it was. */
+fun SavedDevice.candidates(nearby: List<NearbyHost>): List<String> {
+    // Whoever connects checks the certificate, because an announced ID proves nothing.
+    val announced = nearby.filter { it.deviceId == deviceId }.map { it.address }
+    return (announced + addresses).distinct()
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#0B0D12</color>
+
+    <!-- Until Compose draws. The window stays behind the remote screen too. -->
+    <style name="Theme.Iris" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+    </style>
+</resources>

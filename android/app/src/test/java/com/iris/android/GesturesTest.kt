@@ -1,0 +1,191 @@
+package com.iris.android
+
+import com.iris.android.input.DirectGestures
+import com.iris.android.input.Finger
+import com.iris.android.input.RemotePointer
+import com.iris.android.input.TouchFrame
+import com.iris.android.input.TouchGestures
+import com.iris.android.input.TouchPhase
+import com.iris.android.input.TouchPhase.CANCEL
+import com.iris.android.input.TouchPhase.DOWN
+import com.iris.android.input.TouchPhase.MOVE
+import com.iris.android.input.TouchPhase.UP
+import com.iris.android.input.TrackpadGestures
+import com.iris.android.input.Viewport
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private val LEFT_CLICK = listOf("button 1 down", "button 1 up")
+private val RIGHT_CLICK = listOf("button 2 down", "button 2 up")
+
+class GesturesTest {
+    private val out = Recorder()
+    private val pointer = RemotePointer(out)
+    private val trackpad = TrackpadGestures(pointer, out)
+
+    /** A display of 1000x500 in a view of the same shape. */
+    private val viewport = Viewport().apply { resize(1000f, 500f, 2000, 1000) }
+    private var longPress: (() -> Unit)? = null
+    private val direct = DirectGestures(pointer, out, viewport, { _, action ->
+        longPress = action
+        { longPress = null }
+    }, {})
+
+    private fun TouchGestures.touch(phase: TouchPhase, time: Long, vararg fingers: Pair<Int, Int>) =
+        onTouch(TouchFrame(phase, time, fingers.map { (x, y) -> Finger(x.toFloat(), y.toFloat()) }))
+
+    private fun TouchGestures.tap(time: Long, vararg fingers: Pair<Int, Int>) {
+        for (count in 1..fingers.size) touch(DOWN, time + count, *fingers.take(count).toTypedArray())
+        for (count in fingers.size - 1 downTo 0) touch(UP, time + 50, *fingers.take(count).toTypedArray())
+    }
+
+    @Test
+    fun `taps on the trackpad click by the number of fingers`() {
+        trackpad.tap(0, 10 to 10)
+        assertEquals(LEFT_CLICK, out.take())
+        trackpad.tap(1000, 10 to 10, 60 to 10)
+        assertEquals(RIGHT_CLICK, out.take())
+        trackpad.tap(2000, 10 to 10, 60 to 10, 110 to 10)
+        assertEquals(listOf("button 3 down", "button 3 up"), out.take())
+
+        // A finger that rests is no tap.
+        trackpad.touch(DOWN, 3000, 10 to 10)
+        trackpad.touch(UP, 4000)
+        assertEquals(emptyList<String>(), out.take())
+    }
+
+    @Test
+    fun `the trackpad moves the pointer from where it is, and further when fast`() {
+        fun swipe(time: Long, step: Long): Float {
+            pointer.moveTo(0f, 0.5f)
+            trackpad.touch(DOWN, time, 200 to 200)
+            trackpad.touch(MOVE, time + step, 210 to 200)
+            trackpad.touch(MOVE, time + 2 * step, 250 to 200)
+            trackpad.touch(UP, time + 1000)
+            return pointer.x
+        }
+        val slow = swipe(0, 400)
+        val fast = swipe(10_000, 10)
+        assertTrue("$slow $fast", slow > 0 && fast > 2 * slow)
+        assertEquals(0.5f, pointer.y)
+        assertTrue(out.take().none { it.startsWith("button") })
+    }
+
+    @Test
+    fun `a tap and a drag drag, and a cancelled drag lets go`() {
+        trackpad.tap(0, 10 to 10)
+        out.take()
+        trackpad.touch(DOWN, 200, 10 to 10)
+        trackpad.touch(MOVE, 220, 40 to 10)
+        assertEquals(listOf("button 1 down"), out.take())
+        trackpad.touch(MOVE, 240, 80 to 10)
+        assertTrue(out.take().single().startsWith("move"))
+        trackpad.touch(UP, 300)
+        assertEquals(listOf("button 1 up"), out.take())
+
+        trackpad.tap(1000, 10 to 10)
+        trackpad.touch(DOWN, 1200, 10 to 10)
+        trackpad.touch(MOVE, 1220, 40 to 10)
+        out.take()
+        trackpad.touch(CANCEL, 1240)
+        assertEquals(listOf("button 1 up"), out.take())
+    }
+
+    @Test
+    fun `two fingers scroll and the one that stays does nothing`() {
+        trackpad.touch(DOWN, 0, 100 to 100)
+        trackpad.touch(DOWN, 10, 100 to 100, 200 to 100)
+        trackpad.touch(MOVE, 20, 100 to 110, 200 to 110)
+        trackpad.touch(MOVE, 30, 100 to 150, 200 to 150)
+        trackpad.touch(MOVE, 40, 140 to 150, 240 to 150)
+        // The picture follows the fingers: down is wheel up, and right is wheel left.
+        assertEquals(listOf("scroll 0.00 1.00", "scroll -1.00 0.00"), out.take().map { it.replace("-0.00", "0.00") })
+        trackpad.touch(UP, 50, 140 to 150)
+        trackpad.touch(MOVE, 60, 300 to 300)
+        trackpad.touch(UP, 70)
+        assertEquals(emptyList<String>(), out.take())
+    }
+
+    @Test
+    fun `in game mode the trackpad sends movement and loses no fractions`() {
+        pointer.game = true
+        repeat(10) { pointer.moveBy(0.25f, -0.25f) }
+        assertEquals(listOf("relative 1 -1", "relative 1 -1"), out.take())
+    }
+
+    @Test
+    fun `direct touch clicks and drags what is under the finger`() {
+        direct.tap(0, 250 to 250)
+        assertEquals(listOf("move 0.25 0.50") + LEFT_CLICK, out.take())
+        // The second tap missed a little, but a double click has to stay in place.
+        direct.tap(150, 262 to 255)
+        assertEquals(listOf("move 0.25 0.50") + LEFT_CLICK, out.take())
+
+        direct.touch(DOWN, 1000, 100 to 100)
+        direct.touch(MOVE, 1010, 200 to 100)
+        direct.touch(MOVE, 1020, 300 to 100)
+        direct.touch(UP, 1030)
+        assertEquals(
+            listOf("move 0.10 0.20", "button 1 down", "move 0.20 0.20", "move 0.30 0.20", "button 1 up"),
+            out.take(),
+        )
+    }
+
+    @Test
+    fun `a long press is a right click and nothing else`() {
+        direct.touch(DOWN, 0, 500 to 250)
+        longPress!!()
+        assertEquals(listOf("move 0.50 0.50") + RIGHT_CLICK, out.take())
+        direct.touch(MOVE, 600, 700 to 250)
+        direct.touch(UP, 700)
+        assertEquals(emptyList<String>(), out.take())
+
+        direct.touch(DOWN, 1000, 500 to 250)
+        direct.touch(MOVE, 1010, 600 to 250)
+        assertEquals(null, longPress)
+    }
+
+    @Test
+    fun `two fingers scroll or zoom, but never both`() {
+        direct.touch(DOWN, 0, 400 to 250)
+        direct.touch(DOWN, 10, 400 to 250, 600 to 250)
+        direct.touch(MOVE, 20, 400 to 270, 600 to 270)
+        direct.touch(MOVE, 30, 400 to 310, 600 to 310)
+        direct.touch(MOVE, 40, 300 to 310, 700 to 310)
+        direct.touch(UP, 50, 300 to 310)
+        direct.touch(UP, 60)
+        val scrolled = out.take().map { it.replace("-0.00", "0.00") }
+        assertEquals(listOf("move 0.50 0.50", "scroll 0.00 1.00", "scroll 0.00 0.00"), scrolled)
+        assertEquals(1f, viewport.zoom)
+
+        direct.touch(DOWN, 1000, 400 to 250)
+        direct.touch(DOWN, 1010, 400 to 250, 600 to 250)
+        direct.touch(MOVE, 1020, 390 to 250, 610 to 250)
+        direct.touch(MOVE, 1030, 280 to 250, 720 to 250)
+        direct.touch(UP, 1040, 280 to 250)
+        direct.touch(UP, 1050)
+        assertEquals(emptyList<String>(), out.take())
+        assertEquals(2f, viewport.zoom, 0.01f)
+        // Zoomed around the middle, so that stays, and the rest moves away from it.
+        direct.tap(2000, 0 to 250)
+        assertEquals("move 0.25 0.50", out.take().first())
+    }
+
+    @Test
+    fun `the picture fits the view and never leaves it`() {
+        val viewport = Viewport().apply { resize(400f, 800f, 1920, 1080) }
+        assertEquals(400f, viewport.width, 0.01f)
+        assertEquals(225f, viewport.height, 0.01f)
+        assertEquals(287.5f, viewport.top, 0.01f)
+        assertEquals(0.5f, viewport.remoteY(400f), 0.001f)
+
+        viewport.pinch(100f, 200f, 400f, 0f, 0f)
+        assertEquals(5f, viewport.zoom)
+        viewport.pinch(1f, 0f, 0f, 9999f, 9999f)
+        assertEquals(0f, viewport.left)
+        assertEquals(0f, viewport.top)
+        viewport.pinch(0.01f, 0f, 0f, 0f, 0f)
+        assertEquals(287.5f, viewport.top, 0.01f)
+    }
+}

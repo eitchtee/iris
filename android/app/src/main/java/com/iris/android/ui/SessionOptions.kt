@@ -1,0 +1,127 @@
+package com.iris.android.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+import com.iris.android.core.Capabilities
+import com.iris.android.data.FollowMode
+import com.iris.android.data.MediaTransportPref
+import com.iris.android.data.StreamQuality
+import com.iris.android.data.TouchMode
+import com.iris.android.data.VideoCodecPref
+import com.iris.android.session.SessionController
+import com.iris.android.session.SessionState
+
+/** Everything but game mode is kept for the next session with the host. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SessionOptions(
+    session: SessionController,
+    state: SessionState,
+    touchMode: TouchMode,
+    onDismiss: () -> Unit,
+) = ModalBottomSheet(
+    onDismissRequest = onDismiss,
+    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    containerColor = Palette.Surface,
+) {
+    val prefs = state.prefs
+    val meta = if (session.isMac) "Cmd" else "Win"
+    Column(
+        Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        streamDetails(state)?.let { 
+            Text(it, Modifier.padding(bottom = 10.dp), Palette.Muted, style = MaterialTheme.typography.bodyMedium)
+        }
+        Choice("Video codec", VideoCodecPref.entries, prefs.videoCodec, VideoCodecPref::label, {
+            it != VideoCodecPref.HEVC || state.has(Capabilities.HEVC)
+        }) { session.change { old -> old.copy(videoCodec = it) } }
+        Choice("Sharpness", StreamQuality.entries, prefs.streamQuality, StreamQuality::label, {
+            state.has(Capabilities.STREAM_QUALITY)
+        }) { session.change { old -> old.copy(streamQuality = it) } }
+        Choice("Transport", MediaTransportPref.entries, prefs.mediaTransport, MediaTransportPref::label, {
+            state.has(Capabilities.QUIC_MEDIA)
+        }) { session.change { old -> old.copy(mediaTransport = it) } }
+        Choice("Touch", TouchMode.entries, touchMode, TouchMode::label) {
+            session.change { old -> old.copy(touchMode = it) }
+        }
+        if (state.displays.size > 1) {
+            Choice("Follow", FollowMode.entries, prefs.followMode, FollowMode::label, {
+                state.has(Capabilities.AUTO_FOLLOW)
+            }) { session.change { old -> old.copy(followMode = it) } }
+        }
+        Option("Game mode", state.gameMode, state.has(Capabilities.GAME_MODE), session::changeGameMode)
+        Option("Start game mode with games", prefs.autoGameMode, state.has(Capabilities.GAME_MODE)) {
+            session.change { old -> old.copy(autoGameMode = it) }
+        }
+        Option("Swap Ctrl and $meta", prefs.swapCtrlMeta) {
+            session.change { old -> old.copy(swapCtrlMeta = it) }
+        }
+        Option("Show the host's cursor", prefs.showHostCursor, state.has(Capabilities.HOST_CURSOR)) {
+            session.change { old -> old.copy(showHostCursor = it) }
+        }
+        Option("Share the clipboard", prefs.shareClipboard, state.has(Capabilities.CLIPBOARD)) {
+            session.change { old -> old.copy(shareClipboard = it) }
+        }
+        Option("Mute here", prefs.audioMuted) { session.change { old -> old.copy(audioMuted = it) } }
+        Option("Mute the host's speakers", prefs.hostAudioMuted, state.has(Capabilities.HOST_AUDIO_MUTE)) {
+            session.change { old -> old.copy(hostAudioMuted = it) }
+        }
+        Option("Keep this device awake", prefs.keepClientAwake) {
+            session.change { old -> old.copy(keepClientAwake = it) }
+        }
+        Option("Keep the host awake", prefs.keepHostAwake, state.has(Capabilities.KEEP_AWAKE)) {
+            session.change { old -> old.copy(keepHostAwake = it) }
+        }
+        if (state.has(Capabilities.REMOTE_UNLOCK_SAS)) {
+            OutlinedButton(
+                onClick = {
+                    session.sendCtrlAltDel()
+                    onDismiss()
+                },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            ) { Text("Send Ctrl+Alt+Del") }
+        }
+    }
+}
+
+@Composable
+private fun <T> Choice(
+    name: String,
+    choices: List<T>,
+    selected: T,
+    label: (T) -> String,
+    enabled: (T) -> Boolean = { true },
+    onSelect: (T) -> Unit,
+) = Column(Modifier.padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Text(name)
+    Segments(choices, selected, label, enabled, onSelect)
+}
+
+@Composable
+private fun Option(name: String, on: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) = Row(
+    Modifier.fillMaxWidth().toggleable(on, enabled, Role.Switch, onValueChange = onChange).padding(vertical = 4.dp),
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    Text(name, Modifier.weight(1f), color = if (enabled) Palette.Text else Palette.Muted)
+    Switch(on, onCheckedChange = null, enabled = enabled)
+}
