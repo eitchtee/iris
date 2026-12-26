@@ -867,8 +867,8 @@ mod mac {
     use std::ptr::{null, null_mut, NonNull};
 
     use objc2_core_foundation::{
-        kCFBooleanFalse, kCFBooleanTrue, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString,
-        CFType,
+        kCFBooleanFalse, kCFBooleanTrue, CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained,
+        CFString, CFType,
     };
     use objc2_core_media::{
         kCMTimeInvalid, kCMVideoCodecType_H264, CMFormatDescription, CMSampleBuffer, CMTime,
@@ -883,7 +883,8 @@ mod mac {
     };
     use objc2_video_toolbox::{
         kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
-        kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
+        kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_DataRateLimits,
+        kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxFrameDelayCount,
         kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
         kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
         kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
@@ -892,14 +893,17 @@ mod mac {
     };
 
     use super::{avcc_to_annex_b, frame_to_nv12, leading_nal_types, NAL_IDR};
-    use crate::encoder_trait::{EncodedPacket, EncoderConfig, Frame, VideoEncoder};
+    use crate::encoder_trait::{EncodedPacket, EncoderConfig, Frame, FrameFormat, VideoEncoder};
 
     /// H.264 from VideoToolbox, one packet for every frame.
     pub struct VideoToolboxEncoder {
         cfg: EncoderConfig,
         session: Session,
         keyframe: bool,
+        /// Where pictures in main memory are converted.
         nv12: Vec<u8>,
+        /// When the last frame was, in microseconds.
+        last_time: i64,
     }
 
     struct Session(CFRetained<VTCompressionSession>);
@@ -975,6 +979,9 @@ mod mac {
                     kVTCompressionPropertyKey_ProfileLevel,
                     kVTProfileLevel_H264_High_AutoLevel,
                 )?;
+                // Not every encoder has it, and `encode` waits for each packet anyway.
+                let one = CFNumber::new_i32(1);
+                session.try_set(kVTCompressionPropertyKey_MaxFrameDelayCount, &one);
                 let fps = CFNumber::new_i32(cfg.fps as i32);
                 session.set(kVTCompressionPropertyKey_ExpectedFrameRate, &fps)?;
                 // Clients ask for the keyframes they need; others only cost a burst of data.
@@ -1005,7 +1012,24 @@ mod mac {
 
         fn set_bitrate(&self, cfg: &EncoderConfig) -> Result<(), String> {
             let rate = CFNumber::new_i64(cfg.max_kbps as i64 * 1000);
-            self.set(unsafe { kVTCompressionPropertyKey_AverageBitRate }, &rate)
+            self.set(unsafe { kVTCompressionPropertyKey_AverageBitRate }, &rate)?;
+            // Apple's encoders go far beyond the average alone. This is the most bytes in any one
+            // second, with room for a keyframe: right at the average, they would stay below it.
+            let bytes = CFNumber::new_i64(cfg.max_kbps as i64 * 1000 / 8 * 5 / 4);
+            let seconds = CFNumber::new_f64(1.0);
+            let limits = CFArray::from_objects(&[&*bytes, &*seconds]);
+            self.try_set(
+                unsafe { kVTCompressionPropertyKey_DataRateLimits },
+                limits.as_opaque(),
+            );
+            Ok(())
+        }
+
+        /// For what encoding works without.
+        fn try_set(&self, key: &CFString, value: &CFType) {
+            if let Err(e) = self.set(key, value) {
+                log::warn!("{e}");
+            }
         }
     }
 
@@ -1014,7 +1038,7 @@ mod mac {
     }
 
     /// Copies packed NV12 into a new pixel buffer, whose rows may be padded.
-    fn pixel_buffer(
+    pub(super) fn pixel_buffer(
         nv12: &[u8],
         width: usize,
         height: usize,
@@ -1081,6 +1105,7 @@ mod mac {
                 session: Session::open(cfg)?,
                 keyframe: true,
                 nv12: Vec::new(),
+                last_time: -1,
             })
         }
     }
@@ -1089,9 +1114,15 @@ mod mac {
         fn encode(&mut self, frame: &Frame) -> Result<Option<EncodedPacket>, String> {
             frame.validate(&self.cfg)?;
             let (w, h) = (self.cfg.width as usize, self.cfg.height as usize);
-            self.nv12.resize(w * h * 3 / 2, 0);
-            frame_to_nv12(frame, w, h, &mut self.nv12)?;
-            let picture = pixel_buffer(&self.nv12, w, h)?;
+            let picture = if let FrameFormat::PixelBuffer(picture) = &frame.format {
+                picture.0.clone()
+            } else {
+                self.nv12.resize(w * h * 3 / 2, 0);
+                frame_to_nv12(frame, w, h, &mut self.nv12)?;
+                pixel_buffer(&self.nv12, w, h)?
+            };
+            // Times have to increase, also when a picture is encoded again.
+            self.last_time = (frame.timestamp_us as i64).max(self.last_time + 1);
 
             let options = self.keyframe.then(|| {
                 let key = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
@@ -1101,7 +1132,7 @@ mod mac {
             let status = unsafe {
                 let status = self.session.0.encode_frame(
                     &picture,
-                    CMTime::new(frame.timestamp_us as i64, 1_000_000),
+                    CMTime::new(self.last_time, 1_000_000),
                     kCMTimeInvalid,
                     options.as_ref().map(|o| o.as_opaque()),
                     (&raw mut output).cast(),
@@ -1217,6 +1248,56 @@ mod tests {
         assert_eq!(out, [0, 0, 0, 1, 0x06, 9, 0, 0, 0, 1, 0x65]);
         assert_eq!(leading_nal_types(&out), [6, NAL_IDR]);
         assert!(avcc_to_annex_b(&[0, 0, 0, 9, 1], &mut Vec::new()).is_err());
+    }
+
+    /// Pictures as ScreenCaptureKit hands them over, as big as a Retina display.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn captured_pixel_buffers_decode_to_the_same_picture() {
+        use crate::encoder_trait::{EncoderConfig, VideoEncoder};
+        use crate::mac::stream::PixelBuffer;
+        use iris_decode::video::create_default_decoder;
+
+        let (width, height) = (3024, 1964);
+        let mut cfg = EncoderConfig {
+            width,
+            height,
+            fps: 60,
+            max_kbps: 35_000,
+            min_kbps: 500,
+        };
+        let mut encoder = VideoToolboxEncoder::new(&cfg).unwrap();
+        let mut decoder = create_default_decoder();
+        let encode = |encoder: &mut VideoToolboxEncoder, width: u32, level: u8| {
+            let (w, h) = (width as usize, height as usize);
+            let mut nv12 = vec![level; w * h * 3 / 2];
+            nv12[w * h..].fill(128);
+            let picture = PixelBuffer(mac::pixel_buffer(&nv12, w, h).unwrap());
+            encoder.encode(&Frame {
+                format: FrameFormat::PixelBuffer(picture),
+                planes: &[],
+                // The same every time, as when a picture is encoded again.
+                timestamp_us: 7,
+            })
+        };
+        for (i, level) in [60, 120, 180].into_iter().enumerate() {
+            if i == 2 {
+                cfg.max_kbps = 5_000;
+                encoder.reconfigure(&cfg).unwrap();
+            }
+            let packet = encode(&mut encoder, width, level).unwrap().unwrap();
+            assert_eq!((packet.is_keyframe, packet.timestamp_us), (i == 0, 7));
+            let picture = decoder
+                .decode(&packet.data, 7, 0, packet.is_keyframe)
+                .unwrap()
+                .expect("a picture for every packet");
+            assert_eq!((picture.width, picture.height), (width, height));
+            let bgra = picture.buffer.into_packed_bgra(width).unwrap();
+            let got = bgra[bgra.len() / 2];
+            let want = ((level as u32 - 16) * 255 / 219) as u8;
+            assert!(got.abs_diff(want) <= 4, "frame {i}: {got}, want {want}");
+        }
+        assert!(encode(&mut encoder, width - 2, 60).is_err());
     }
 
     /// Encodes real pictures with every installed encoder, down to Microsoft's software one,

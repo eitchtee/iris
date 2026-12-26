@@ -296,6 +296,8 @@ impl FrameSource for ScreenCapturer {
             ),
             #[cfg(windows)]
             Image::Gpu(picture) => (FrameFormat::Gpu(picture), Vec::new()),
+            #[cfg(target_os = "macos")]
+            Image::PixelBuffer(picture) => (FrameFormat::PixelBuffer(picture), Vec::new()),
         };
         Ok(Some(CapturedFrame {
             format,

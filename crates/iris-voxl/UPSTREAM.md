@@ -48,6 +48,8 @@ Changed:
   `clipboard_change_count` were split out of the code that talks to the `Hub`. `cursor_image` and
   `render` are visible to the crate, and `cursor_image` no longer divides by alpha, because Windows
   returns colours that aren't premultiplied.
+- `src/mac/stream.rs`: `PixelBuffer` keeps macOS pictures where they were captured, up to the
+  encoder. A stream that fails to start is stopped.
 - `src/mac/capture.rs`, `src/mac/ffi.rs`: `dict_i64` is visible to the crate; more bindings.
 - `src/win/input.rs`, `src/mac/input.rs`: the key tables and helpers are visible to the crate.
   `key_event` was split out of `Injector`, and `read_layout` out of `layout_map`.

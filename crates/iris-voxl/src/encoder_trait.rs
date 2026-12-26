@@ -41,13 +41,16 @@ impl EncoderConfig {
 pub enum FrameFormat {
     /// One packed plane, as Windows captures.
     Bgra,
-    /// Y, then interleaved UV, as macOS captures.
+    /// Y, then interleaved UV.
     Nv12,
     /// Y, U and V.
     I420,
     /// No planes: the picture is still on the GPU that captured it.
     #[cfg(windows)]
     Gpu(crate::win::gpu::GpuPicture),
+    /// No planes: the NV12 picture is still where macOS captured it.
+    #[cfg(target_os = "macos")]
+    PixelBuffer(crate::mac::stream::PixelBuffer),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +78,12 @@ impl Frame<'_> {
                 return Err(format!("{picture:?} is not {}x{}", cfg.width, cfg.height));
             }
         }
+        #[cfg(target_os = "macos")]
+        if let FrameFormat::PixelBuffer(picture) = &self.format {
+            if picture.size() != (cfg.width, cfg.height) {
+                return Err(format!("{picture:?} is not {}x{}", cfg.width, cfg.height));
+            }
+        }
         let (w, h) = (cfg.width as usize, cfg.height as usize);
         // Bytes per row and rows of each plane.
         let layout: &[(usize, usize)] = match self.format {
@@ -83,6 +92,8 @@ impl Frame<'_> {
             FrameFormat::I420 => &[(w, h), (w / 2, h / 2), (w / 2, h / 2)],
             #[cfg(windows)]
             FrameFormat::Gpu(_) => &[],
+            #[cfg(target_os = "macos")]
+            FrameFormat::PixelBuffer(_) => &[],
         };
         if self.planes.len() != layout.len() {
             return Err(format!(

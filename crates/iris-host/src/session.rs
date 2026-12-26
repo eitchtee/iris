@@ -983,7 +983,9 @@ fn encode(
     let runtime = Handle::current();
     let mut encoder: Option<(Box<dyn VideoEncoder>, EncoderConfig)> = None;
     let mut bitrate: Option<Bitrate> = None;
+    // Until its packet is there. Not longer, because captures have few pictures to draw on.
     let mut current: Option<(u32, CapturedFrame)> = None;
+    let mut last_generation = None;
     // This generation still needs its keyframe.
     let mut starting = true;
     let mut stats = Stats::new();
@@ -1000,20 +1002,19 @@ fn encode(
         if slot.closed {
             return Ok(());
         }
-        match slot.newest {
-            Some(newest) => {
-                if current.as_ref().is_some_and(|old| old.0 != newest.0) {
-                    if let Some((encoder, _)) = &mut encoder {
-                        encoder.request_keyframe();
-                    }
-                    starting = true;
+        if let Some(newest) = slot.newest {
+            if last_generation
+                .replace(newest.0)
+                .is_some_and(|old| old != newest.0)
+            {
+                if let Some((encoder, _)) = &mut encoder {
+                    encoder.request_keyframe();
                 }
-                current = Some(newest);
+                starting = true;
             }
-            // Again, until the encoder returns the keyframe.
-            None if starting => {}
-            None => continue,
+            current = Some(newest);
         }
+        // Without a new one, `current` goes again if the encoder dropped it or owes the keyframe.
         let Some((generation, frame)) = &current else {
             continue;
         };
@@ -1066,6 +1067,7 @@ fn encode(
                 display_gen: *generation,
                 data: packet.data,
             });
+            current = None;
         }
     }
 }

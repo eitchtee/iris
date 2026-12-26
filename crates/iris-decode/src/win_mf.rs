@@ -374,6 +374,7 @@ impl VideoDecoder for MfDecoder {
             return Err(self.fail(DecodeError::InvalidData("no NAL units")));
         }
         self.awaiting_keyframe = false;
+        let annex_b = &*without_reordering(annex_b);
         self.pending
             .push_back((self.next_id, timestamp_us, display_gen));
         let result = self
@@ -386,6 +387,135 @@ impl VideoDecoder for MfDecoder {
     fn flush(&mut self) -> Result<(), DecodeError> {
         self.reset().context("flushing the decoder")
     }
+}
+
+/// Has every SPS in `annex_b` say that pictures come in the order they are shown, as all that Iris
+/// hosts send do.
+///
+/// Where an SPS leaves that open, as those of other systems' encoders may, the decoder holds every
+/// picture back until later ones arrive, in spite of `MF_LOW_LATENCY`.
+fn without_reordering(annex_b: &[u8]) -> Cow<'_, [u8]> {
+    if !nal_units(annex_b).any(|nal| nal.unit_type == NalUnitType::Sps) {
+        return Cow::Borrowed(annex_b);
+    }
+    let mut out = Vec::with_capacity(annex_b.len() + 64);
+    for nal in nal_units(annex_b) {
+        let changed = match nal.unit_type {
+            NalUnitType::Sps => sps_without_reordering(nal.data),
+            _ => None,
+        };
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(changed.as_deref().unwrap_or(nal.data));
+    }
+    Cow::Owned(out)
+}
+
+/// Replaces the optional last part of an SPS, the VUI, with one that has only the limits on
+/// reordering. The rest of it is about colours and timing, which this decoder doesn't go by.
+/// `None` if the SPS rules out reordering anyway, or has parts that Iris hosts don't use.
+fn sps_without_reordering(sps: &[u8]) -> Option<Vec<u8>> {
+    let mut bits = Bits::new(sps);
+    let profile = bits.take(16)? & 0xff;
+    bits.take(16)?; // constraints and level
+    bits.golomb()?; // id
+    if !matches!(profile, 66 | 77 | 88) {
+        // Only 4:2:0 without scaling lists.
+        if bits.golomb()? != 1 {
+            return None;
+        }
+        bits.golomb()?; // luma depth
+        bits.golomb()?; // chroma depth
+        if bits.take(2)? != 0 {
+            return None;
+        }
+    }
+    bits.golomb()?; // frame number length
+                    // The other types of picture order are the decoding order, or as good as never used.
+    if bits.golomb()? != 0 {
+        return None;
+    }
+    bits.golomb()?; // picture order length
+    let references = bits.golomb()?;
+    bits.take(1)?; // gaps
+    bits.golomb()?; // width
+    bits.golomb()?; // height
+    if bits.take(1)? == 0 {
+        bits.take(1)?; // fields
+    }
+    bits.take(1)?; // direct 8x8
+    if bits.take(1)? == 1 {
+        for _ in 0..4 {
+            bits.golomb()?; // cropping
+        }
+    }
+
+    let mut out = bits.0;
+    out.truncate(bits.1);
+    out.push(true); // a VUI follows
+    out.extend([false; 8]); // without all that comes before the limits
+    out.extend([true; 2]); // the limits, and vectors may point outside the picture
+    for value in [0, 0, 16, 16] {
+        push_golomb(&mut out, value); // sizes and vector lengths, as when they are left out
+    }
+    push_golomb(&mut out, 0); // pictures to reorder
+    push_golomb(&mut out, references); // pictures to keep
+    out.push(true);
+    out.resize(out.len().next_multiple_of(8), false);
+
+    let mut sps = Vec::with_capacity(out.len() / 8 + 4);
+    for byte in out.as_chunks::<8>().0 {
+        let byte = byte.iter().fold(0, |byte, &bit| byte << 1 | u8::from(bit));
+        // Or it would look like a start code.
+        if sps.ends_with(&[0, 0]) && byte <= 3 {
+            sps.push(3);
+        }
+        sps.push(byte);
+    }
+    Some(sps)
+}
+
+/// The bits of a NAL unit without its emulation prevention, and how many of them are read.
+struct Bits(Vec<bool>, usize);
+
+impl Bits {
+    fn new(nal: &[u8]) -> Self {
+        let mut zeros = 0;
+        let mut bits = Vec::with_capacity(nal.len() * 8);
+        for &byte in nal {
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            bits.extend((0..8).rev().map(|i| byte >> i & 1 == 1));
+        }
+        Self(bits, 0)
+    }
+
+    /// At most 32.
+    fn take(&mut self, count: usize) -> Option<u32> {
+        let bits = self.0.get(self.1..self.1 + count)?;
+        self.1 += count;
+        Some(bits.iter().fold(0, |n, &bit| n << 1 | u32::from(bit)))
+    }
+
+    /// An Exp-Golomb number, `ue(v)` in the standard.
+    fn golomb(&mut self) -> Option<u32> {
+        let zeros = self.0.get(self.1..)?.iter().position(|&bit| bit)?;
+        if zeros > 31 {
+            return None;
+        }
+        self.1 += zeros;
+        Some(self.take(zeros + 1)? - 1)
+    }
+}
+
+/// Appends what [`Bits::golomb`] reads.
+fn push_golomb(bits: &mut Vec<bool>, value: u32) {
+    let value = u64::from(value) + 1;
+    let len = value.ilog2();
+    bits.extend((0..len).map(|_| false));
+    bits.extend((0..=len).rev().map(|i| value >> i & 1 == 1));
 }
 
 /// Lets the decoder use a GPU's video engine: the discrete one's, which has more memory of its own
@@ -609,6 +739,49 @@ mod tests {
         // The whole clip as one unit: only its newest picture comes back.
         let frame = decoder.decode(unit, 7, 1, true).expect("decodes");
         assert!(frame.is_some_and(|f| (f.width, f.height) == (320, 180)));
+    }
+
+    /// The SPS allows reordering: Microsoft's decoder alone would hold every picture back.
+    #[test]
+    fn pictures_come_at_once_where_the_sps_allows_reordering() {
+        let clip = include_bytes!("../tests/fixtures/reordering-allowed.h264");
+        let mut units: Vec<Vec<u8>> = vec![Vec::new()];
+        for nal in nal_units(clip) {
+            let unit = units.last_mut().expect("never empty");
+            unit.extend([0, 0, 0, 1]);
+            unit.extend(nal.data);
+            if matches!(nal.unit_type, NalUnitType::Slice | NalUnitType::Idr) {
+                units.push(Vec::new());
+            }
+        }
+        units.pop();
+        assert_eq!(units.len(), 6);
+        for hardware in [true, false] {
+            // Not every machine that runs this has a GPU.
+            let Ok(mut decoder) = MfDecoder::open(hardware) else {
+                assert!(hardware, "Windows ships this decoder");
+                continue;
+            };
+            for (i, unit) in units.iter().enumerate() {
+                let frame = decoder.decode(unit, i as u64, 0, i == 0).expect("decodes");
+                assert_eq!(
+                    frame.map(|f| (f.timestamp_us, f.width, f.height)),
+                    Some((i as u64, 320, 180)),
+                    "frame {i}, hardware: {hardware}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sps_that_cannot_be_read_stay_as_they_are() {
+        for sps in [
+            &[0x67][..],
+            &[0x67, 100, 0, 52],
+            &[0x67, 100, 0, 52, 0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(sps_without_reordering(sps), None);
+        }
     }
 
     /// Runs the whole process on one core, where the decoder's threads finish late.

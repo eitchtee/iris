@@ -1,11 +1,13 @@
-//! Captures one display at a time as BGRA frames, and moves between displays without its user
+//! Captures one display at a time, and moves between displays without its user
 //! having to start over.
 
 use std::ops::Deref;
+#[cfg(any(target_os = "windows", test))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+#[cfg(any(target_os = "windows", test))]
 use parking_lot::Mutex;
 
 /// How long [`ScreenCapturer::next_frame`] waits for the picture to change.
@@ -31,9 +33,11 @@ impl From<Pixels> for Bytes {
 }
 
 /// Buffers that no picture uses now.
+#[cfg(any(target_os = "windows", test))]
 #[derive(Default, Clone)]
 struct Pool(Arc<Mutex<Vec<Vec<u8>>>>);
 
+#[cfg(any(target_os = "windows", test))]
 impl Pool {
     /// As many as a stream has in use at once.
     const KEEP: usize = 4;
@@ -50,17 +54,20 @@ impl Pool {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 struct Pooled {
     bytes: Vec<u8>,
     pool: Pool,
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl AsRef<[u8]> for Pooled {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl Drop for Pooled {
     fn drop(&mut self) {
         let mut pool = self.pool.0.lock();
@@ -82,6 +89,9 @@ pub enum Image {
     /// Still on the GPU, for an encoder there.
     #[cfg(windows)]
     Gpu(crate::win::gpu::GpuPicture),
+    /// The same on macOS.
+    #[cfg(target_os = "macos")]
+    PixelBuffer(crate::mac::stream::PixelBuffer),
 }
 
 /// A picture of a display. Both sides are even.
@@ -1425,11 +1435,11 @@ mod platform {
     use objc2_screen_capture_kit::{SCCaptureResolutionType, SCStreamFrameInfoStatus};
     use parking_lot::{Condvar, Mutex};
 
-    use super::{fit, Image, Picture, Pool, WAIT};
+    use super::{fit, Image, Picture, WAIT};
     use crate::mac::capture::dict_i64;
     use crate::mac::ffi::*;
     use crate::mac::native_scale;
-    use crate::mac::stream::{self, OutputType, Stream};
+    use crate::mac::stream::{self, OutputType, PixelBuffer, Stream};
 
     /// The newest picture that nobody has taken, and the signal that there is one.
     type Latest = Arc<(Mutex<Option<Picture>>, Condvar)>;
@@ -1452,7 +1462,6 @@ mod platform {
             );
             let latest = Latest::default();
             let slot = latest.clone();
-            let pool = Pool::default();
             let stream = stream::start(
                 id,
                 "live",
@@ -1466,17 +1475,24 @@ mod platform {
                         flags: CMTimeFlags::Valid,
                         epoch: 0,
                     });
-                    cfg.setPixelFormat(kCVPixelFormatType_32BGRA);
+                    // What the encoder takes, with the colours of `bgra_to_nv12`.
+                    cfg.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+                    cfg.setColorMatrix(
+                        &*(kCGDisplayStreamYCbCrMatrix_ITU_R_601_4 as *const CFString),
+                    );
                     cfg.setColorSpaceName(&*(kCGColorSpaceSRGB as *const CFString));
                     // Clients show their own pointer, unless they ask for this one.
                     cfg.setShowsCursor(false);
                     cfg.setCaptureResolution(SCCaptureResolutionType::Best);
+                    // One to encode, one waiting and one to draw on. While all are in use,
+                    // macOS skips pictures.
+                    cfg.setQueueDepth(3);
                 },
                 move |sample, kind| {
                     if kind != OutputType::Screen {
                         return;
                     }
-                    if let Some(picture) = unsafe { read(sample, &pool) } {
+                    if let Some(picture) = unsafe { read(sample) } {
                         *slot.0.lock() = Some(picture);
                         slot.1.notify_one();
                     }
@@ -1505,8 +1521,8 @@ mod platform {
         }
     }
 
-    /// Copies the picture out of a sample, if it has a new one.
-    unsafe fn read(sample: CMSampleBufferRef, pool: &Pool) -> Option<Picture> {
+    /// The picture in a sample, if it has a new one.
+    unsafe fn read(sample: CMSampleBufferRef) -> Option<Picture> {
         if !CMSampleBufferIsValid(sample) {
             return None;
         }
@@ -1514,37 +1530,19 @@ mod platform {
         if attachments.is_null() || CFArrayGetCount(attachments) == 0 {
             return None;
         }
-        // Only complete frames, whose status is 0, carry new pixels.
+        // Only complete frames, whose status is 0, carry new pixels. Idle, blank and suspended
+        // displays send others.
         let status = SCStreamFrameInfoStatus as *const _ as *const c_void;
         if dict_i64(CFArrayGetValueAtIndex(attachments, 0), status) != Some(0) {
             return None;
         }
-        let buffer = CMSampleBufferGetImageBuffer(sample);
-        if buffer.is_null()
-            || CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != 0
-        {
-            return None;
-        }
-        let (width, height) = (
-            CVPixelBufferGetWidth(buffer),
-            CVPixelBufferGetHeight(buffer),
-        );
-        let stride = CVPixelBufferGetBytesPerRow(buffer);
-        let base = CVPixelBufferGetBaseAddress(buffer);
-        let len = stride * height;
-        let bgra = (!base.is_null()).then(|| {
-            // SAFETY: while locked, there are `height` rows of `stride` bytes.
-            let shot = std::slice::from_raw_parts(base.cast::<u8>(), len);
-            pool.pixels(len, |out| out.copy_from_slice(shot))
-        });
-        CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+        // SAFETY: ScreenCaptureKit doesn't draw on it again while it is retained.
+        let buffer = PixelBuffer::retain(CMSampleBufferGetImageBuffer(sample))?;
+        let (width, height) = buffer.size();
         Some(Picture {
-            width,
-            height,
-            image: Image::Bgra {
-                pixels: bgra?,
-                stride,
-            },
+            width: width as usize,
+            height: height as usize,
+            image: Image::PixelBuffer(buffer),
         })
     }
 }
@@ -1665,6 +1663,10 @@ mod tests {
                 }
                 #[cfg(windows)]
                 Image::Gpu(picture) => assert_eq!(picture.size(), (frame.width, frame.height)),
+                #[cfg(target_os = "macos")]
+                Image::PixelBuffer(picture) => {
+                    assert_eq!(picture.size(), (frame.width, frame.height))
+                }
             }
         }
         assert!(capturer.switch_display("nowhere").is_err());

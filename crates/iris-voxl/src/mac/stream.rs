@@ -1,22 +1,51 @@
 //! ScreenCaptureKit streams: one display, with a Rust callback for every sample buffer
 //! (video frames for capture, system audio for the audio module).
 
-use super::ffi::CMSampleBufferRef;
+use super::ffi::{CMSampleBufferRef, CVPixelBufferRef};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMSampleBuffer;
+use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
     SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
 };
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 pub use objc2_screen_capture_kit::SCStreamOutputType as OutputType;
+
+/// A picture that ScreenCaptureKit made, still in the memory it shares with the encoder. The
+/// stream can't use that again before the last clone is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PixelBuffer(pub(crate) CFRetained<CVPixelBuffer>);
+
+// SAFETY: its reference count is atomic, and nothing changes a picture once it is captured.
+unsafe impl Send for PixelBuffer {}
+unsafe impl Sync for PixelBuffer {}
+
+impl PixelBuffer {
+    /// `None` for a null pointer.
+    ///
+    /// # Safety
+    /// Any other must be a valid pixel buffer that nobody writes to from now on.
+    pub(crate) unsafe fn retain(buffer: CVPixelBufferRef) -> Option<Self> {
+        NonNull::new(buffer.cast()).map(|buffer| Self(CFRetained::retain(buffer)))
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (
+            CVPixelBufferGetWidth(&self.0) as u32,
+            CVPixelBufferGetHeight(&self.0) as u32,
+        )
+    }
+}
 
 type Handler = Box<dyn Fn(CMSampleBufferRef, SCStreamOutputType) + Send + Sync>;
 
@@ -140,23 +169,30 @@ pub fn start(
         }
         (stream, cfg)
     };
-    let (tx, rx) = mpsc::channel::<Option<String>>();
-    let done = block2::RcBlock::new(move |err: *mut NSError| {
-        let _ = tx.send(unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string()));
-    });
-    unsafe { stream.startCaptureWithCompletionHandler(Some(&done)) };
-    match rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(None) => {}
-        Ok(Some(e)) => return Err(format!("starting capture: {e}")),
-        Err(_) => return Err("timed out starting capture".into()),
-    }
-    Ok(Stream {
+    // Before it starts, so that it is also stopped if that fails or takes too long.
+    let stream = Stream {
         stream: SendBox(stream),
         config: SendBox(config),
         _output: SendBox(output),
         _queue: SendBox(queue),
         stopped,
-    })
+    };
+    let (tx, rx) = mpsc::channel::<Option<String>>();
+    let done = block2::RcBlock::new(move |err: *mut NSError| {
+        let _ = tx.send(unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string()));
+    });
+    unsafe {
+        stream
+            .stream
+            .0
+            .startCaptureWithCompletionHandler(Some(&done))
+    };
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(None) => {}
+        Ok(Some(e)) => return Err(format!("starting capture: {e}")),
+        Err(_) => return Err("timed out starting capture".into()),
+    }
+    Ok(stream)
 }
 
 impl Stream {
