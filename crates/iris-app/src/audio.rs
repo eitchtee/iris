@@ -34,7 +34,7 @@ impl Sound {
         self.output.take_if(|(_, player)| player.has_failed());
         if self.output.is_none() && Instant::now() >= self.next_try {
             self.next_try = Instant::now() + RETRY;
-            match AudioPlayer::new() {
+            match AudioPlayer::with_muted(self.muted.load(Relaxed)) {
                 Ok(player) => self.output = Some((PacketDecoder::default(), player)),
                 Err(_) if self.reported => {}
                 Err(error) => {

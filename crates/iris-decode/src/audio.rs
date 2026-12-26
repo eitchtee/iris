@@ -172,6 +172,32 @@ struct Shared {
     failed: AtomicBool,
 }
 
+impl Shared {
+    fn new(muted: bool) -> Self {
+        Self {
+            ring: AudioRingBuffer::new(PLAYER_FRAMES),
+            muted: AtomicBool::new(muted),
+            volume: AtomicU32::new(1f32.to_bits()),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    fn target_gain(&self) -> f32 {
+        if self.muted.load(Relaxed) {
+            0.0
+        } else {
+            f32::from_bits(self.volume.load(Relaxed))
+        }
+    }
+
+    /// Fills one device buffer. `gain` carries over to the next one.
+    fn render(&self, out: &mut [f32], gain: &mut f32) {
+        // Muted sound is still consumed, so unmuting does not play old sound.
+        self.ring.pop(out);
+        apply_gain(out, gain, self.target_gain());
+    }
+}
+
 /// Plays PCM on the default output device until dropped.
 pub struct AudioPlayer {
     shared: Arc<Shared>,
@@ -180,33 +206,25 @@ pub struct AudioPlayer {
 
 impl AudioPlayer {
     pub fn new() -> Result<Self, AudioError> {
+        Self::with_muted(false)
+    }
+
+    /// Starts muted if asked, without a fade-out of the first sound.
+    pub fn with_muted(muted: bool) -> Result<Self, AudioError> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or(AudioError::NoDevice)?;
-        let shared = Arc::new(Shared {
-            ring: AudioRingBuffer::new(PLAYER_FRAMES),
-            muted: AtomicBool::new(false),
-            volume: AtomicU32::new(1f32.to_bits()),
-            failed: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new(muted));
         let (output, errors) = (shared.clone(), shared.clone());
-        let mut gain = 1.0;
+        let mut gain = shared.target_gain();
         let stream = device.build_output_stream(
             cpal::StreamConfig {
+                // The callback gets this layout whatever the device has: the system maps it.
                 channels: CHANNELS as u16,
                 sample_rate: SAMPLE_RATE,
                 buffer_size: cpal::BufferSize::Default,
             },
-            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                // Muted sound is still consumed, so unmuting does not play old sound.
-                output.ring.pop(out);
-                let target = if output.muted.load(Relaxed) {
-                    0.0
-                } else {
-                    f32::from_bits(output.volume.load(Relaxed))
-                };
-                apply_gain(out, &mut gain, target);
-            },
+            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| output.render(out, &mut gain),
             move |error| {
                 use cpal::ErrorKind::*;
                 // The stream keeps playing after these.
@@ -255,6 +273,10 @@ impl AudioPlayer {
 }
 
 fn apply_gain(pcm: &mut [f32], gain: &mut f32, target: f32) {
+    if *gain == 0.0 && target == 0.0 {
+        pcm.fill(0.0);
+        return;
+    }
     for frame in pcm.chunks_mut(CHANNELS) {
         *gain += (target - *gain) * GAIN_STEP;
         if (target - *gain).abs() < 1e-4 {
@@ -417,6 +439,43 @@ mod tests {
         apply_gain(&mut pcm, &mut gain, 0.0);
         assert!(pcm[0] > 0.98);
         assert_eq!(pcm[3999], 0.0);
+    }
+
+    #[test]
+    fn mute_silences_every_channel() {
+        for channels in [2, 6, 8] {
+            let shared = Shared::new(false);
+            let mut gain = shared.target_gain();
+            let mut out = vec![0.0; 480 * channels];
+            let mut play = |gain: &mut f32| {
+                shared.ring.push(&vec![0.5; out.len()]);
+                shared.render(&mut out, gain);
+                out.clone()
+            };
+            // Past the fade-in of the ring.
+            for _ in 0..3 {
+                play(&mut gain);
+            }
+            assert!(play(&mut gain).iter().all(|&s| s == 0.5));
+
+            shared.muted.store(true, Relaxed);
+            // The fade takes about 20 ms.
+            for _ in 0..3 {
+                play(&mut gain);
+            }
+            assert!(play(&mut gain).iter().all(|&s| s == 0.0), "{channels}");
+        }
+    }
+
+    #[test]
+    fn starting_muted_plays_nothing() {
+        let shared = Shared::new(true);
+        let mut gain = shared.target_gain();
+        shared.ring.push(&[0.5; 960]);
+        let mut out = [1.0; 960];
+        shared.render(&mut out, &mut gain);
+        assert_eq!(out, [0.0; 960]);
+        assert_eq!(shared.ring.buffered(), 0, "unmuting would play old sound");
     }
 
     #[test]

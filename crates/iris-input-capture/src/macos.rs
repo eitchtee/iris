@@ -171,7 +171,11 @@ struct CfOwned(CFTypeRef);
 impl CfOwned {
     /// `object` must be null or carry a reference that the caller owns.
     unsafe fn new(object: CFTypeRef) -> Option<Self> {
-        (!object.is_null()).then_some(Self(object))
+        // Not `then_some`: it builds its argument even for null, and dropping that aborts.
+        if object.is_null() {
+            return None;
+        }
+        Some(Self(object))
     }
 }
 
@@ -465,5 +469,17 @@ fn modifier_flag(usage: Option<HidUsage>) -> u64 {
         Some(HidUsage::RIGHT_CTRL) => 0x2000,
         // Fn (kCGEventFlagMaskSecondaryFn), which has no HID keyboard usage.
         _ => 0x0080_0000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a refused event tap returns. Releasing it would abort the process.
+    #[test]
+    fn null_is_not_owned_or_released() {
+        // SAFETY: null is allowed.
+        assert!(unsafe { CfOwned::new(null()) }.is_none());
     }
 }
