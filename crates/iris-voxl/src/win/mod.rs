@@ -3,6 +3,7 @@
 //! client) runs unchanged.
 //!
 //! - capture: DXGI Desktop Duplication, BGRA frames with dirty and move rectangles
+//! - gpu: pictures that stay in the memory of the GPU, from capture to encoder
 //! - input: SendInput (scan codes, keys resolved against the current layout)
 //! - desktop: cursor images from GetCursorInfo, clipboard sync (text and images)
 //! - audio: system audio from WASAPI loopback
@@ -14,6 +15,7 @@ pub mod audio;
 pub mod audio_device;
 pub mod capture;
 pub mod desktop;
+pub mod gpu;
 pub mod input;
 pub mod mic;
 pub mod screen;

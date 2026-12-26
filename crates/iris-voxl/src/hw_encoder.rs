@@ -13,7 +13,7 @@ use crate::encoder_trait::{Frame, FrameFormat};
 #[cfg(target_os = "macos")]
 pub use mac::VideoToolboxEncoder;
 #[cfg(target_os = "windows")]
-pub(crate) use win::prioritize;
+pub(crate) use win::encodes_on;
 #[cfg(target_os = "windows")]
 pub use win::MediaFoundationEncoder;
 
@@ -78,6 +78,10 @@ pub fn bgra_to_nv12(
 /// Fills `out`, laid out as for [`bgra_to_nv12`], from a validated frame of any format.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn frame_to_nv12(frame: &Frame, width: usize, height: usize, out: &mut [u8]) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    if let FrameFormat::Gpu(picture) = &frame.format {
+        return picture.read(out);
+    }
     if frame.format == FrameFormat::Bgra {
         let p = &frame.planes[0];
         return bgra_to_nv12(p.data, p.stride, width, height, out);
@@ -145,49 +149,36 @@ mod win {
     use std::cmp::Reverse;
     use std::collections::VecDeque;
     use std::mem::ManuallyDrop;
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use windows::core::{IUnknown_Vtbl, Interface, GUID, PWSTR};
-    use windows::Wdk::Graphics::Direct3D::{
-        D3DKMTSetProcessSchedulingPriorityClass, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
-    };
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        D3D11_SDK_VERSION,
-    };
+    use parking_lot::{Condvar, Mutex};
+    use windows::core::{Interface, Ref, GUID, PWSTR};
+    use windows::Win32::Foundation::{E_NOTIMPL, LUID};
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_DESC1,
     };
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{
         CoDecrementMTAUsage, CoIncrementMTAUsage, CoTaskMemFree, CO_MTA_USAGE_COOKIE,
     };
-    use windows::Win32::System::Threading::GetCurrentProcess;
     use windows::Win32::System::Variant::VARIANT;
+    use windows_core::{implement, ComObject};
 
     use super::{frame_to_nv12, leading_nal_types, NAL_IDR, NAL_SPS};
-    use crate::encoder_trait::{EncodedPacket, EncoderConfig, Frame, VideoEncoder};
+    use crate::encoder_trait::{EncodedPacket, EncoderConfig, Frame, FrameFormat, VideoEncoder};
+    use crate::win::gpu::{references, Context, Gpu, GpuPicture};
 
     /// A hardware encoder that takes longer than this for a frame is given up on. The first
     /// frame, which sets up the GPU, can take a few hundred milliseconds.
     const TIMEOUT: Duration = Duration::from_secs(1);
     /// 0 is the fastest and 100 the best looking.
     const SPEED: u32 = 0;
+    /// The smallest rate control buffer, in bytes, so that keyframes stay readable.
+    const MIN_BUFFER: u32 = 128 * 1024;
     /// Input buffers to keep. Encoders may hold on to some after they return a packet.
     const INPUT_BUFFERS: usize = 3;
-
-    /// Names the step that failed.
-    trait Context<T> {
-        fn context(self, operation: &str) -> Result<T, String>;
-    }
-
-    impl<T> Context<T> for windows::core::Result<T> {
-        fn context(self, operation: &str) -> Result<T, String> {
-            self.map_err(|e| format!("{operation}: {e}"))
-        }
-    }
 
     /// Keeps COM and Media Foundation running. Both are counted per process, so unlike
     /// `CoInitializeEx` this may end on another thread.
@@ -246,32 +237,53 @@ mod win {
         MfSession::start().is_ok_and(|_session| !encoders(MFT_ENUM_FLAG_HARDWARE).is_empty())
     }
 
+    /// Whether a GPU has a hardware encoder of its own.
+    pub(crate) fn encodes_on(luid: LUID) -> bool {
+        MfSession::start().is_ok_and(|_session| {
+            let mut all = encoders(MFT_ENUM_FLAG_HARDWARE).into_iter();
+            all.any(|e| {
+                unsafe { gpu(&e, Some(luid)) }.is_ok_and(|(_, desc)| desc.AdapterLuid == luid)
+            })
+        })
+    }
+
     /// H.264 from the GPU vendor's encoder, or from Microsoft's software one if none works.
     pub struct MediaFoundationEncoder {
         cfg: EncoderConfig,
         encoder: Transform,
         /// Which of the installed encoders `encoder` is.
         index: usize,
+        /// The GPU that pictures were last on.
+        home: Option<Arc<Gpu>>,
     }
 
     impl MediaFoundationEncoder {
         pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
             cfg.validate()?;
-            Self::open(cfg, 0)
+            Self::open(cfg, 0, None)
         }
 
-        /// Opens the first encoder that accepts `cfg`, leaving out the best `skip`.
-        pub(super) fn open(cfg: &EncoderConfig, skip: usize) -> Result<Self, String> {
+        /// Opens the first encoder that accepts `cfg`, leaving out the best `skip`. Those on the
+        /// GPU `home` are the best, because they take its pictures as they are.
+        pub(super) fn open(
+            cfg: &EncoderConfig,
+            skip: usize,
+            home: Option<Arc<Gpu>>,
+        ) -> Result<Self, String> {
             // Outlives the list.
             let _session = MfSession::start()?;
             let mut all = encoders(MFT_ENUM_FLAG_HARDWARE);
             // Integrated GPUs encode at half the speed of discrete ones, which have more memory
-            // of their own. Which GPU the display is on doesn't matter: frames come from the CPU.
-            all.sort_by_cached_key(|e| Reverse(unsafe { gpu(e) }.map_or(0, |(_, memory)| memory)));
+            // of their own.
+            all.sort_by_cached_key(|e| {
+                let luid = home.as_ref().map(|h| h.luid);
+                let desc = unsafe { gpu(e, luid) }.map_or(Default::default(), |(_, desc)| desc);
+                Reverse((Some(desc.AdapterLuid) == luid, desc.DedicatedVideoMemory))
+            });
             all.extend(encoders(MFT_ENUM_FLAG_SYNCMFT));
             let mut why = "no H.264 encoder is left to try".to_string();
             for (index, activate) in all.iter().enumerate().skip(skip) {
-                match Transform::open(activate, cfg) {
+                match Transform::open(activate, cfg, home.as_ref().map(|h| h.luid)) {
                     Ok(encoder) => {
                         let (w, h) = (cfg.width, cfg.height);
                         log::info!("encoding {w}x{h} with {}", encoder.name);
@@ -279,6 +291,7 @@ mod win {
                             cfg: cfg.clone(),
                             encoder,
                             index,
+                            home,
                         });
                     }
                     Err(e) => {
@@ -299,6 +312,15 @@ mod win {
     impl VideoEncoder for MediaFoundationEncoder {
         fn encode(&mut self, frame: &Frame) -> Result<Option<EncodedPacket>, String> {
             frame.validate(&self.cfg)?;
+            if let FrameFormat::Gpu(picture) = &frame.format {
+                let is_its = |gpu: &Option<Arc<Gpu>>| {
+                    gpu.as_ref().is_some_and(|g| Arc::ptr_eq(g, &picture.gpu))
+                };
+                // Only once, or one whose encoder doesn't work would be tried for every frame.
+                if !is_its(&self.encoder.gpu) && !is_its(&self.home) {
+                    *self = Self::open(&self.cfg, 0, Some(picture.gpu.clone()))?;
+                }
+            }
             loop {
                 match self.encoder.encode(frame, &self.cfg) {
                     Ok(packet) => return Ok(packet),
@@ -306,7 +328,8 @@ mod win {
                     // can go away at any time.
                     Err(e) => {
                         log::warn!("{} failed: {e}", self.encoder.name);
-                        *self = Self::open(&self.cfg, self.index + 1).map_err(|_| e)?;
+                        *self = Self::open(&self.cfg, self.index + 1, self.home.clone())
+                            .map_err(|_| e)?;
                     }
                 }
             }
@@ -323,8 +346,29 @@ mod win {
             if same_picture && self.encoder.set_bitrate(cfg).is_ok() {
                 self.cfg = cfg.clone();
             } else {
-                *self = Self::open(cfg, 0)?;
+                *self = Self::open(cfg, 0, self.home.clone())?;
             }
+            Ok(())
+        }
+    }
+
+    /// Receives the event that was asked for, on a thread of Media Foundation.
+    #[implement(IMFAsyncCallback)]
+    #[derive(Default)]
+    struct Raised {
+        result: Mutex<Option<IMFAsyncResult>>,
+        arrived: Condvar,
+    }
+
+    impl IMFAsyncCallback_Impl for Raised_Impl {
+        fn GetParameters(&self, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
+            // Has the defaults used.
+            Err(E_NOTIMPL.into())
+        }
+
+        fn Invoke(&self, result: Ref<IMFAsyncResult>) -> windows::core::Result<()> {
+            *self.result.lock() = result.cloned();
+            self.arrived.notify_one();
             Ok(())
         }
     }
@@ -336,6 +380,9 @@ mod win {
         name: String,
         /// Hardware encoders are asynchronous: they say when they want input or have output.
         events: Option<IMFMediaEventGenerator>,
+        raised: ComObject<Raised>,
+        /// The one it encodes on, whose pictures it takes as they are.
+        gpu: Option<Arc<Gpu>>,
         inputs_wanted: u32,
         outputs_ready: u32,
         keyframe: bool,
@@ -380,9 +427,13 @@ mod win {
         }
     }
 
-    /// The GPU of a hardware encoder and how much memory it has. If there are several from the
-    /// encoder's vendor, that is the one with the most.
-    unsafe fn gpu(activate: &IMFActivate) -> Result<(IDXGIAdapter1, usize), String> {
+    /// The GPU of a hardware encoder. If there are several from the encoder's vendor, that is
+    /// `home` or else the one with the most memory. The drivers of virtual displays pose as the
+    /// GPU they draw with, and come after it.
+    unsafe fn gpu(
+        activate: &IMFActivate,
+        home: Option<LUID>,
+    ) -> Result<(IDXGIAdapter1, DXGI_ADAPTER_DESC1), String> {
         // Such as VEN_1002.
         let vendor = text(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
             .and_then(|v| u32::from_str_radix(v.trim_start_matches("VEN_"), 16).ok())
@@ -392,57 +443,35 @@ mod win {
             .map_while(|i| factory.EnumAdapters1(i).ok())
             .filter_map(|a| {
                 let desc = a.GetDesc1().ok().filter(|d| d.VendorId == vendor)?;
-                Some((a, desc.DedicatedVideoMemory))
+                Some((a, desc))
             })
-            .max_by_key(|(_, memory)| *memory);
+            .enumerate()
+            .max_by_key(|(i, (_, desc))| {
+                let at_home = Some(desc.AdapterLuid) == home;
+                (at_home, desc.DedicatedVideoMemory, Reverse(*i))
+            })
+            .map(|(_, found)| found);
         adapter.ok_or("its GPU is not there".into())
     }
 
-    /// Has the GPU do the work of `device` before that of games. This also puts the whole process
-    /// in the realtime class, without which the priority of a device makes no difference.
-    pub(crate) fn prioritize(device: &ID3D11Device) -> windows::core::Result<()> {
-        unsafe {
-            // The highest there is.
-            device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7)?;
-            D3DKMTSetProcessSchedulingPriorityClass(
-                GetCurrentProcess(),
-                D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
-            )
-            .ok()
-        }
-    }
-
     /// Gives a hardware encoder a device on its GPU. AMD's doesn't start without one.
-    unsafe fn attach_gpu(activate: &IMFActivate, transform: &IMFTransform) -> Result<(), String> {
-        let (adapter, _) = gpu(activate)?;
-        let mut device: Option<ID3D11Device> = None;
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )
-        .context("D3D11CreateDevice")?;
-        let device = device.ok_or("no D3D11 device")?;
-        if let Err(e) = prioritize(&device) {
-            log::debug!("encoding gets no GPU priority: {e}");
-        }
-        // The encoder calls it from its own threads.
-        let threads: ID3D11Multithread = device.cast().context("ID3D11Multithread")?;
-        let _ = threads.SetMultithreadProtected(true);
+    unsafe fn attach_gpu(
+        activate: &IMFActivate,
+        home: Option<LUID>,
+        transform: &IMFTransform,
+    ) -> Result<Arc<Gpu>, String> {
+        let gpu = Gpu::on(&gpu(activate, home)?.0)?;
         let (mut token, mut manager) = (0, None);
         MFCreateDXGIDeviceManager(&mut token, &mut manager).context("MFCreateDXGIDeviceManager")?;
         let manager = manager.ok_or("no device manager")?;
-        manager.ResetDevice(&device, token).context("ResetDevice")?;
+        manager
+            .ResetDevice(&gpu.device, token)
+            .context("ResetDevice")?;
         // The transform takes its own reference.
         transform
             .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
-            .context("MFT_MESSAGE_SET_D3D_MANAGER")
+            .context("MFT_MESSAGE_SET_D3D_MANAGER")?;
+        Ok(gpu)
     }
 
     fn video_type(cfg: &EncoderConfig, format: &GUID) -> windows::core::Result<IMFMediaType> {
@@ -468,22 +497,23 @@ mod win {
         cfg.max_kbps.saturating_mul(1000)
     }
 
-    /// Whether nothing else, such as an encoder still reading it, holds `buffer`.
-    fn is_free(buffer: &IMFMediaBuffer) -> bool {
-        let raw = buffer.clone().into_raw();
-        // SAFETY: every COM object starts with a pointer to IUnknown's functions, and this gives
-        // back the reference that `clone` took.
-        unsafe { ((**raw.cast::<*const IUnknown_Vtbl>()).Release)(raw) == 1 }
-    }
-
     impl Transform {
-        fn open(activate: &IMFActivate, cfg: &EncoderConfig) -> Result<Self, String> {
+        fn open(
+            activate: &IMFActivate,
+            cfg: &EncoderConfig,
+            home: Option<LUID>,
+        ) -> Result<Self, String> {
             let name = text(activate, &MFT_FRIENDLY_NAME_Attribute)
                 .unwrap_or_else(|| "an unnamed encoder".into());
-            Self::start(activate, cfg, &name).map_err(|e| format!("{name}: {e}"))
+            Self::start(activate, cfg, home, &name).map_err(|e| format!("{name}: {e}"))
         }
 
-        fn start(activate: &IMFActivate, cfg: &EncoderConfig, name: &str) -> Result<Self, String> {
+        fn start(
+            activate: &IMFActivate,
+            cfg: &EncoderConfig,
+            home: Option<LUID>,
+            name: &str,
+        ) -> Result<Self, String> {
             let session = MfSession::start()?;
             unsafe {
                 let transform: IMFTransform =
@@ -499,11 +529,13 @@ mod win {
                     }
                 }
                 // Made here so that it is shut down if a later step fails.
-                let encoder = Self {
+                let mut encoder = Self {
                     transform,
                     codec,
                     name: name.into(),
                     events,
+                    raised: ComObject::default(),
+                    gpu: None,
                     inputs_wanted: 0,
                     outputs_ready: 0,
                     keyframe: false,
@@ -513,11 +545,12 @@ mod win {
                     _session: session,
                 };
                 if encoder.events.is_some() {
-                    if let Err(e) = attach_gpu(activate, &encoder.transform) {
-                        log::debug!("{name} gets no GPU device: {e}");
-                    }
+                    encoder.gpu = attach_gpu(activate, home, &encoder.transform)
+                        .inspect_err(|e| log::debug!("{name} gets no GPU device: {e}"))
+                        .ok();
                 }
-                encoder.tune(cfg);
+                let vendor = text(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
+                encoder.tune(cfg, vendor.as_deref() == Some("VEN_10DE"));
 
                 let output = video_type(cfg, &MFVideoFormat_H264).context("output type")?;
                 output
@@ -546,7 +579,7 @@ mod win {
         }
 
         /// Asks for low delay. Every encoder supports some of this, so nothing here is fatal.
-        fn tune(&self, cfg: &EncoderConfig) {
+        fn tune(&self, cfg: &EncoderConfig, nvidia: bool) {
             let try_set = |what: &str, result: Result<(), String>| {
                 if let Err(e) = result {
                     log::debug!("{} has no {what}: {e}", self.name);
@@ -559,13 +592,22 @@ mod win {
                     m.0 as u32,
                 )
             };
+            // With its small buffer, this keeps the delay low. The mode named "low delay" is a last
+            // resort: AMD's pads every frame to the full bitrate, and decoders hold such a frame
+            // back until the next one.
+            let vbr = || {
+                mode(eAVEncCommonRateControlMode_PeakConstrainedVBR)
+                    .or_else(|_| mode(eAVEncCommonRateControlMode_LowDelayVBR))
+            };
             try_set(
                 "rate control",
-                // With its small buffer, this keeps the delay low. The mode named "low delay" is
-                // a last resort: AMD's pads every frame to the full bitrate, and decoders hold
-                // such a frame back until the next one.
-                mode(eAVEncCommonRateControlMode_PeakConstrainedVBR)
-                    .or_else(|_| mode(eAVEncCommonRateControlMode_LowDelayVBR)),
+                if nvidia {
+                    // The only one in which it follows changes of the bitrate. It doesn't pad,
+                    // unlike AMD's.
+                    mode(eAVEncCommonRateControlMode_CBR).or_else(|_| vbr())
+                } else {
+                    vbr()
+                },
             );
             try_set("bitrate control", self.set_bitrate(cfg));
             try_set(
@@ -592,9 +634,9 @@ mod win {
             let rate = bits_per_second(cfg);
             // Not every encoder has these.
             let _ = set(&self.codec, &CODECAPI_AVEncCommonMaxBitRate, rate);
-            // A quarter of a second: bounds how long a keyframe takes to send, with enough left
-            // for a whole screen that scrolls.
-            let _ = set(&self.codec, &CODECAPI_AVEncCommonBufferSize, rate / 4);
+            // A tenth of a second, in bytes: bounds how long a burst takes to send.
+            let buffer = (rate / 8 / 10).max(MIN_BUFFER);
+            let _ = set(&self.codec, &CODECAPI_AVEncCommonBufferSize, buffer);
             set(&self.codec, &CODECAPI_AVEncCommonMeanBitRate, rate)
         }
 
@@ -640,8 +682,39 @@ mod win {
             let len = w * h * 3 / 2;
             // 100 ns units.
             let duration = 10_000_000 / cfg.fps as i64;
+            let buffer = match &frame.format {
+                FrameFormat::Gpu(GpuPicture { texture, gpu })
+                    if self.gpu.as_ref().is_some_and(|g| Arc::ptr_eq(g, gpu)) =>
+                {
+                    unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false) }
+                        .context("MFCreateDXGISurfaceBuffer")?
+                }
+                _ => self.memory_buffer(frame, w, h, len)?,
+            };
             unsafe {
-                let buffer = match self.inputs.iter().find(|b| is_free(b)) {
+                let sample = MFCreateSample().context("MFCreateSample")?;
+                buffer
+                    .SetCurrentLength(len as u32)
+                    .and_then(|()| sample.AddBuffer(&buffer))
+                    .and_then(|()| sample.SetSampleTime(self.next_time))
+                    .and_then(|()| sample.SetSampleDuration(duration))
+                    .context("preparing input")?;
+                self.next_time += duration;
+                Ok(sample)
+            }
+        }
+
+        /// The frame as NV12 in main memory, which takes `len` bytes.
+        fn memory_buffer(
+            &mut self,
+            frame: &Frame,
+            w: usize,
+            h: usize,
+            len: usize,
+        ) -> Result<IMFMediaBuffer, String> {
+            unsafe {
+                // Encoders that still read one have a reference to it.
+                let buffer = match self.inputs.iter().find(|b| references(*b) == 1) {
                     Some(buffer) => buffer.clone(),
                     None => {
                         let new = MFCreateMemoryBuffer(len as u32).context("allocating input")?;
@@ -661,15 +734,7 @@ mod win {
                 let converted = frame_to_nv12(frame, w, h, to);
                 buffer.Unlock().context("unlocking input")?;
                 converted?;
-                let sample = MFCreateSample().context("MFCreateSample")?;
-                buffer
-                    .SetCurrentLength(len as u32)
-                    .and_then(|()| sample.AddBuffer(&buffer))
-                    .and_then(|()| sample.SetSampleTime(self.next_time))
-                    .and_then(|()| sample.SetSampleDuration(duration))
-                    .context("preparing input")?;
-                self.next_time += duration;
-                Ok(sample)
+                Ok(buffer)
             }
         }
 
@@ -678,7 +743,6 @@ mod win {
             let Some(events) = &self.events else {
                 return Ok(());
             };
-            let deadline = Instant::now() + TIMEOUT;
             loop {
                 let count = if event == METransformNeedInput {
                     &mut self.inputs_wanted
@@ -689,22 +753,20 @@ mod win {
                     *count -= 1;
                     return Ok(());
                 }
-                match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                    Ok(e) => unsafe {
-                        e.GetStatus()
-                            .and_then(|status| status.ok())
-                            .context("the encoder reported")?;
-                        let kind = MF_EVENT_TYPE(e.GetType().context("GetType")? as i32);
-                        self.inputs_wanted += (kind == METransformNeedInput) as u32;
-                        self.outputs_ready += (kind == METransformHaveOutput) as u32;
-                    },
+                let raised = match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                     Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                        if Instant::now() > deadline {
-                            return Err("the encoder stopped responding".into());
-                        }
-                        std::thread::sleep(Duration::from_micros(200));
+                        next_event(events, &self.raised)?
                     }
-                    Err(e) => return Err(e).context("GetEvent"),
+                    raised => raised.context("GetEvent")?,
+                };
+                unsafe {
+                    raised
+                        .GetStatus()
+                        .and_then(|status| status.ok())
+                        .context("the encoder reported")?;
+                    let kind = MF_EVENT_TYPE(raised.GetType().context("GetType")? as i32);
+                    self.inputs_wanted += (kind == METransformNeedInput) as u32;
+                    self.outputs_ready += (kind == METransformHaveOutput) as u32;
                 }
             }
         }
@@ -768,6 +830,22 @@ mod win {
                 Ok(header)
             }
         }
+    }
+
+    /// Sleeps until there is an event. Unlike `GetEvent`, this doesn't wait forever for a driver
+    /// that hangs. An encoder is given up on when this fails, so no event is asked for twice.
+    fn next_event(
+        events: &IMFMediaEventGenerator,
+        raised: &ComObject<Raised>,
+    ) -> Result<IMFMediaEvent, String> {
+        let callback: IMFAsyncCallback = raised.to_interface();
+        unsafe { events.BeginGetEvent(&callback, None) }.context("BeginGetEvent")?;
+        let mut result = raised.result.lock();
+        raised
+            .arrived
+            .wait_while_for(&mut result, |r| r.is_none(), TIMEOUT);
+        let result = result.take().ok_or("the encoder stopped responding")?;
+        unsafe { events.EndGetEvent(&result) }.context("EndGetEvent")
     }
 
     fn read(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
@@ -1166,7 +1244,7 @@ mod tests {
             max_kbps: 20_000,
             min_kbps: 500,
         };
-        let Ok(mut encoder) = MediaFoundationEncoder::open(&cfg, skip) else {
+        let Ok(mut encoder) = MediaFoundationEncoder::open(&cfg, skip, None) else {
             return false;
         };
         let mut decoder = create_default_decoder();
@@ -1238,6 +1316,133 @@ mod tests {
         true
     }
 
+    /// A picture of blocks in random greys, others for every `seed`: more than there are bits
+    /// for, but not so much that the worst quality is needed.
+    #[cfg(target_os = "windows")]
+    fn blocks(seed: usize, width: usize, height: usize) -> Vec<u8> {
+        let grey = |x: usize, y: usize| {
+            let mixed = (x / 4 * 7919 + y / 4 * 104_729 + seed * 15_485_863) as u32;
+            (mixed.wrapping_mul(0x9e37_79b9) >> 24) as u8
+        };
+        (0..width * height)
+            .flat_map(|i| [grey(i % width, i / width); 4])
+            .collect()
+    }
+
+    /// Adaptive bitrates rely on this.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn bitrates_change_without_a_keyframe() {
+        use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
+
+        let mut cfg = EncoderConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            max_kbps: 18_000,
+            min_kbps: 500,
+        };
+        let mut encoder = MediaFoundationEncoder::new(&cfg).unwrap();
+        if encoder.name() == "H264 Encoder MFT" {
+            println!("skipped: Microsoft's encoder keeps the bitrate it started with");
+            return;
+        }
+        let pictures: Vec<_> = (0..16).map(|i| blocks(i, 1280, 720)).collect();
+        let mut at = 0;
+        // Kilobits per second, once it has settled.
+        let mut rate = |encoder: &mut MediaFoundationEncoder| {
+            let mut sizes = Vec::new();
+            for _ in 0..90 {
+                let planes = [Plane {
+                    data: &pictures[at % 16],
+                    stride: 1280 * 4,
+                }];
+                let frame = Frame {
+                    format: FrameFormat::Bgra,
+                    planes: &planes,
+                    timestamp_us: at as u64,
+                };
+                let packet = encoder.encode(&frame).unwrap().expect("a packet");
+                assert_eq!(packet.is_keyframe, at == 0, "frame {at}");
+                sizes.push(packet.data.len());
+                at += 1;
+            }
+            sizes[30..].iter().sum::<usize>() * 8 / 1000
+        };
+        let fast = rate(&mut encoder);
+        cfg.max_kbps = 6_000;
+        encoder.reconfigure(&cfg).unwrap();
+        let slow = rate(&mut encoder);
+        println!("{}: {fast} and then {slow} kbit/s", encoder.name());
+        assert!(slow < fast / 2, "{fast} and then {slow} kbit/s");
+    }
+
+    /// With pictures from main memory in between, as while a UAC prompt shows.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn encoders_take_pictures_from_gpus() {
+        use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
+        use crate::win::gpu::{Gpu, Screen};
+        use iris_decode::video::{create_default_decoder, FrameBuffer};
+
+        let cfg = EncoderConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            max_kbps: 18_000,
+            min_kbps: 500,
+        };
+        for output in crate::win::outputs() {
+            let screen = Gpu::on(&output.adapter)
+                .and_then(|gpu| Ok((gpu.clone(), Screen::new(gpu, (1280, 720), 0)?)));
+            let (gpu, mut screen) = match screen {
+                Ok(screen) => screen,
+                Err(e) => {
+                    println!("skipped a GPU: {e}");
+                    continue;
+                }
+            };
+            // Those elsewhere, down to the software one, get a copy.
+            for skip in 0.. {
+                let opened = MediaFoundationEncoder::open(&cfg, skip, Some(gpu.clone()));
+                let Ok(mut encoder) = opened else { break };
+                let name = encoder.name().to_string();
+                let mut decoder = create_default_decoder();
+                for i in 0..12u8 {
+                    let colour = [20 * i, 255 - 20 * i, 100, 255];
+                    let bgra = colour.repeat(1280 * 720);
+                    let planes = [Plane {
+                        data: &bgra,
+                        stride: 1280 * 4,
+                    }];
+                    screen.upload(&bgra);
+                    let in_memory = i % 4 == 3;
+                    let frame = Frame {
+                        format: if in_memory {
+                            FrameFormat::Bgra
+                        } else {
+                            FrameFormat::Gpu(screen.picture(None).unwrap().unwrap())
+                        },
+                        planes: if in_memory { &planes } else { &[] },
+                        timestamp_us: i as u64,
+                    };
+                    let packet = encoder.encode(&frame).unwrap().expect("a packet");
+                    assert_eq!(packet.is_keyframe, i == 0, "{name}, frame {i}");
+                    let picture = decoder
+                        .decode(&packet.data, i as u64, 0, packet.is_keyframe)
+                        .unwrap()
+                        .expect("a picture");
+                    let FrameBuffer::BgraCpu { data, stride } = picture.buffer;
+                    let got = &data[360 * stride as usize + 640 * 4..][..3];
+                    let close = got.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 12);
+                    assert!(close, "{name}, frame {i}: {got:?}, want {colour:?}");
+                }
+                assert_eq!(encoder.name(), name, "it was given up on");
+                println!("{name}: ok");
+            }
+        }
+    }
+
     /// Prints what each step takes for text that scrolls over the whole picture, and checks the
     /// encoder that would be used.
     #[cfg(target_os = "windows")]
@@ -1282,7 +1487,7 @@ mod tests {
             println!("{w}x{h}: converting takes {:.2} ms", ms(began.elapsed()));
 
             for skip in 0.. {
-                let Ok(mut encoder) = MediaFoundationEncoder::open(&cfg, skip) else {
+                let Ok(mut encoder) = MediaFoundationEncoder::open(&cfg, skip, None) else {
                     break;
                 };
                 let mut decoder = iris_decode::video::create_default_decoder();

@@ -26,6 +26,7 @@ Added:
 - `src/hw_encoder.rs`: Media Foundation and VideoToolbox H.264.
 - `src/displays.rs`: `list_displays` for Windows and macOS.
 - `src/live_capture.rs`: captures any one display and switches between them.
+- `src/win/gpu.rs`: keeps Windows pictures on the GPU, from capture to encoder.
 - `src/follow.rs`: which display has the cursor and the active window, and when to follow them.
 - `src/live_input.rs`: injects input for both modes, on any display, and releases what is held.
 - `src/win_desktop.rs`: which Windows desktop has the input, following it, and Ctrl+Alt+Del.
@@ -41,7 +42,7 @@ Changed:
 - `src/mic.rs`: Opus packets are ignored without `opus-audio`; PCM still works.
 - `src/server.rs`: the web page's routes need `web-client`.
 - `src/win/capture.rs`: `Capturer::convert` needs `x264`, because it uses libyuv. `open_dup` takes
-  the output to duplicate, and it and `Dup` are visible to the crate.
+  the output to duplicate, and it and `Dup` are visible to the crate. `duplicate` was split out of it.
 - `src/win/desktop.rs`, `src/mac/desktop.rs`: `read_clipboard`, `write_clipboard` and
   `clipboard_change_count` were split out of the code that talks to the `Hub`.
 - `src/mac/capture.rs`, `src/mac/ffi.rs`: `dict_i64` is visible to the crate; more bindings.

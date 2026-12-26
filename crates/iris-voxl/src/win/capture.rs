@@ -87,6 +87,22 @@ fn open_selected() -> Result<Dup, String> {
     Ok(dup)
 }
 
+/// Duplicates an output for a device on its GPU. Also returns the size of its desktop.
+pub(crate) fn duplicate(
+    out: &super::Output,
+    device: &ID3D11Device,
+) -> Result<(IDXGIOutputDuplication, u32, u32), String> {
+    let output1: IDXGIOutput1 = super::cast(&out.output)?;
+    let dup = unsafe { output1.DuplicateOutput(device) }.map_err(|e| {
+        format!(
+            "DuplicateOutput: {e} (capture needs an interactive desktop session; \
+             under Remote Desktop, a session that stays connected)"
+        )
+    })?;
+    let desc = unsafe { dup.GetDesc() };
+    Ok((dup, desc.ModeDesc.Width, desc.ModeDesc.Height))
+}
+
 pub(crate) fn open_dup(out: &super::Output) -> Result<Dup, String> {
     let mut device: Option<ID3D11Device> = None;
     let mut ctx: Option<ID3D11DeviceContext> = None;
@@ -105,15 +121,7 @@ pub(crate) fn open_dup(out: &super::Output) -> Result<Dup, String> {
     }
     .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
     let (device, ctx) = (device.ok_or("no D3D11 device")?, ctx.ok_or("no context")?);
-    let output1: IDXGIOutput1 = super::cast(&out.output)?;
-    let dup = unsafe { output1.DuplicateOutput(&device) }.map_err(|e| {
-        format!(
-            "DuplicateOutput: {e} (capture needs an interactive desktop session; \
-             under Remote Desktop, a session that stays connected)"
-        )
-    })?;
-    let desc = unsafe { dup.GetDesc() };
-    let (width, height) = (desc.ModeDesc.Width, desc.ModeDesc.Height);
+    let (dup, width, height) = duplicate(out, &device)?;
     let tdesc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,

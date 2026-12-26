@@ -70,15 +70,26 @@ impl Drop for Pooled {
     }
 }
 
+/// Where a picture is.
+#[derive(Debug, Clone)]
+pub enum Image {
+    /// In main memory. The alpha bytes have no meaning.
+    Bgra {
+        pixels: Pixels,
+        /// Bytes from one row to the next.
+        stride: usize,
+    },
+    /// Still on the GPU, for an encoder there.
+    #[cfg(windows)]
+    Gpu(crate::win::gpu::GpuPicture),
+}
+
 /// A picture of a display. Both sides are even.
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
-    /// Bytes from one row to the next.
-    pub stride: usize,
-    /// The alpha bytes have no meaning.
-    pub bgra: Pixels,
+    pub image: Image,
     /// Since the capturer was created.
     pub timestamp_us: u64,
 }
@@ -87,8 +98,7 @@ pub struct CapturedFrame {
 struct Picture {
     width: usize,
     height: usize,
-    stride: usize,
-    bgra: Pixels,
+    image: Image,
 }
 
 /// Must stay on the thread that created it.
@@ -140,12 +150,14 @@ impl ScreenCapturer {
             // An odd last row or column is left out.
             width: p.width as u32 & !1,
             height: p.height as u32 & !1,
-            stride: p.stride,
-            bgra: p.bgra,
+            image: p.image,
             timestamp_us: self.started.elapsed().as_micros() as u64,
         }))
     }
 }
+
+#[cfg(target_os = "windows")]
+pub(crate) use platform::measure;
 
 /// The size to capture a `width`x`height` display at, so that H.264 can hold it: up to 4096
 /// pixels a side and as many in total as 4096x2304.
@@ -162,7 +174,7 @@ fn fit(width: usize, height: usize) -> (usize, usize) {
 /// Which of the `len` rows or columns of a cursor that starts at `at` are inside a picture with
 /// `side` of them.
 #[cfg(any(target_os = "windows", test))]
-fn inside(at: i32, len: i32, side: i32) -> std::ops::Range<i32> {
+pub(crate) fn inside(at: i32, len: i32, side: i32) -> std::ops::Range<i32> {
     (-at).clamp(0, len)..(side - at).clamp(0, len)
 }
 
@@ -209,7 +221,7 @@ fn copy_turned(from: &[u8], pitch: usize, turns: usize, width: usize, out: &mut 
     }
 }
 
-/// Desktop Duplication, and GDI where that isn't available: over Remote Desktop, while another
+/// Desktop Duplication, whose pictures stay on the GPU if it has an encoder, and GDI where that isn't available: over Remote Desktop, while another
 /// program has the display, and for displays too big for H.264.
 #[cfg(target_os = "windows")]
 mod platform {
@@ -221,7 +233,7 @@ mod platform {
         ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     };
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, GetObjectW,
@@ -229,28 +241,65 @@ mod platform {
         BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ,
         SRCCOPY,
     };
+    use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
     use windows::Win32::UI::WindowsAndMessaging::{
         DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HCURSOR,
         HICON, ICONINFO,
     };
 
-    use super::{copy_turned, fit, inside, Picture, Pixels, Pool, WAIT};
+    use super::{copy_turned, fit, inside, Image, Picture, Pixels, Pool, WAIT};
     use crate::displays::{list_displays, PhysicalPixels};
-    use crate::hw_encoder::prioritize;
-    use crate::win::capture::{open_dup, Dup};
-    use crate::win::{cast, follow_input_desktop, from_wide, outputs};
+    use crate::hw_encoder::encodes_on;
+    use crate::win::capture::{duplicate, open_dup, Dup};
+    use crate::win::gpu::{prioritize, Gpu, Screen};
+    use crate::win::{cast, follow_input_desktop, from_wide, outputs, Output};
     use crate::win_desktop::{self, is_running_as_system};
 
     /// GDI doesn't say when the picture changes, so it is compared at this interval.
     const GDI_INTERVAL: Duration = Duration::from_millis(16);
+    /// How often to look for an image of Desktop Duplication that shares its device.
+    const POLL: Duration = Duration::from_micros(500);
     /// How often Desktop Duplication is tried again while GDI stands in for it.
     const RETRY: Duration = Duration::from_secs(3);
 
+    /// Has waits end within a millisecond of their time, instead of up to 16 late.
+    struct FineTimer;
+
+    impl FineTimer {
+        fn start() -> Self {
+            unsafe { timeBeginPeriod(1) };
+            Self
+        }
+    }
+
+    impl Drop for FineTimer {
+        fn drop(&mut self) {
+            unsafe { timeEndPeriod(1) };
+        }
+    }
+
+    /// Desktop Duplication, and where its images go.
+    enum Duplication {
+        Gpu(IDXGIOutputDuplication, Screen),
+        /// `usize` is how many quarters clockwise the display is turned from what `Dup` sees.
+        Memory(Dup, usize),
+    }
+
+    impl Duplication {
+        /// Width and height as the display shows them.
+        fn size(&self) -> (usize, usize) {
+            match self {
+                Self::Gpu(_, screen) => screen.size(),
+                Self::Memory(dup, turns) => size(dup, *turns),
+            }
+        }
+    }
+
     pub struct Source {
         display: DisplayInfo,
-        dup: Option<Dup>,
-        /// How many quarters clockwise the display is turned from what `dup` sees.
-        turns: usize,
+        dup: Option<Duplication>,
+        /// The GPU has no encoder, or failed.
+        in_memory: bool,
         /// `dup` has just been opened.
         first: bool,
         retry_at: Instant,
@@ -259,10 +308,12 @@ mod platform {
         looked: Instant,
         pool: Pool,
         show_cursor: bool,
-        /// The last picture, without a cursor, and the cursor that was drawn on it.
+        /// The last picture, without a cursor. `None` if it is on the GPU.
         clean: Option<Picture>,
+        /// The cursor that was drawn on it.
         drawn: Option<Cursor>,
         scratch: Option<Scratch>,
+        _timer: FineTimer,
     }
 
     /// Where the cursor is on the desktop, and its shape.
@@ -360,7 +411,7 @@ mod platform {
     }
 
     /// The size of a cursor and its hotspot.
-    fn measure(shape: HCURSOR) -> windows::core::Result<((i32, i32), (i32, i32))> {
+    pub(crate) fn measure(shape: HCURSOR) -> windows::core::Result<((i32, i32), (i32, i32))> {
         let mut icon = ICONINFO::default();
         let mut mask = BITMAP::default();
         unsafe {
@@ -435,7 +486,7 @@ mod platform {
             let mut source = Self {
                 display,
                 dup: None,
-                turns: 0,
+                in_memory: false,
                 first: true,
                 retry_at: Instant::now(),
                 last: None,
@@ -445,6 +496,7 @@ mod platform {
                 clean: None,
                 drawn: None,
                 scratch: None,
+                _timer: FineTimer::start(),
             };
             if let Err(e) = source.duplicate() {
                 log::info!("capturing {display_id} with GDI: {e}");
@@ -463,19 +515,26 @@ mod platform {
             if fit(size.0, size.1) != size {
                 return Err("it has to be scaled down".into());
             }
-            let mut dup = open_dup(&output)?;
             // Counts from 1, and 0 means unspecified.
-            self.turns = output.desc.Rotation.0.saturating_sub(1) as usize;
-            if self.turns % 2 == 1 {
-                unturn(&mut dup).map_err(|e| format!("a staging texture: {e}"))?;
-            }
-            // Or the copy of each image waits until a game has drawn its frame.
-            if let Err(e) = unsafe { dup.ctx.GetDevice() }.and_then(|d| prioritize(&d)) {
-                log::debug!("capturing gets no GPU priority: {e}");
-            }
+            let turns = output.desc.Rotation.0.saturating_sub(1) as usize;
+            let on_gpu = if self.in_memory {
+                Err("not on the GPU".into())
+            } else {
+                duplicate_on_gpu(&output, turns)
+            };
+            let (dup, place) = match on_gpu {
+                Ok(dup) => (dup, "on the GPU"),
+                Err(e) => {
+                    log::debug!("{} goes through main memory: {e}", self.display.id);
+                    (duplicate_to_memory(&output, turns)?, "in main memory")
+                }
+            };
             self.dup = Some(dup);
             self.first = true;
-            log::info!("capturing {} with Desktop Duplication", self.display.id);
+            log::info!(
+                "capturing {} with Desktop Duplication, {place}",
+                self.display.id
+            );
             Ok(())
         }
 
@@ -490,37 +549,60 @@ mod platform {
                 .show_cursor
                 .then(|| Cursor::on(&self.display))
                 .flatten();
-            if fresh.is_none() && cursor == self.drawn {
+            if !fresh && cursor == self.drawn {
                 return Ok(None);
             }
-            if fresh.is_some() {
-                self.clean = fresh;
-            }
-            let Some(clean) = &self.clean else {
-                return Ok(None);
-            };
             self.drawn = cursor;
-            let Some(cursor) = cursor else {
+            let cursor = cursor.map(|c| (c.shape, (c.x - self.display.x, c.y - self.display.y)));
+            let Some(clean) = &self.clean else {
+                let Some(Duplication::Gpu(_, screen)) = &mut self.dup else {
+                    return Ok(None);
+                };
+                return match screen.picture(cursor) {
+                    Ok(picture) => Ok(picture.map(|picture| Picture {
+                        width: picture.size().0 as usize,
+                        height: picture.size().1 as usize,
+                        image: Image::Gpu(picture),
+                    })),
+                    Err(e) => {
+                        self.leave_gpu(&e);
+                        Ok(None)
+                    }
+                };
+            };
+            let (Some((shape, at)), Image::Bgra { pixels, stride }) = (cursor, &clean.image) else {
                 return Ok(Some(clean.clone()));
             };
-            let at = (cursor.x - self.display.x, cursor.y - self.display.y);
             let scale = clean.width as f64 / self.display.width as f64;
             let scratch = &mut self.scratch;
-            let bgra = self.pool.pixels(clean.bgra.len(), |out| {
-                out.copy_from_slice(&clean.bgra);
+            let pixels = self.pool.pixels(pixels.len(), |out| {
+                out.copy_from_slice(pixels);
                 // Programs may destroy their cursor at any time.
-                if let Err(e) = draw_cursor(cursor.shape, at, scale, out, clean.width, scratch) {
+                if let Err(e) = draw_cursor(shape, at, scale, out, clean.width, scratch) {
                     log::debug!("cannot draw the cursor: {e}");
                 }
             });
             Ok(Some(Picture {
-                bgra,
-                ..clean.clone()
+                image: Image::Bgra {
+                    pixels,
+                    stride: *stride,
+                },
+                ..*clean
             }))
         }
 
-        /// Waits for a picture without the cursor. Returns early with `None` when the mouse moves.
-        fn next_clean(&mut self) -> Result<Option<Picture>, String> {
+        /// Captures through main memory from now on, unless a new device may do better.
+        fn leave_gpu(&mut self, why: &str) {
+            log::warn!("cannot make pictures on the GPU: {why}");
+            self.in_memory =
+                !matches!(&self.dup, Some(Duplication::Gpu(_, screen)) if screen.is_lost());
+            self.dup = None;
+            self.retry_at = Instant::now();
+        }
+
+        /// Waits for a new picture without the cursor, which goes to `clean` or stays on the GPU.
+        /// Returns early with `false` when the mouse moves.
+        fn next_clean(&mut self) -> Result<bool, String> {
             // Without this, GDI would keep showing the desktop it started on.
             if is_running_as_system() && win_desktop::follow_input_desktop() == Ok(true) {
                 log::info!("the input desktop changed");
@@ -533,26 +615,55 @@ mod platform {
                     log::debug!("still capturing {} with GDI: {e}", self.display.id);
                 }
             }
-            let Some(dup) = &self.dup else {
-                return self.next_gdi();
+            let Some(dup) = &mut self.dup else {
+                let picture = self.next_gdi()?;
+                let fresh = picture.is_some();
+                self.clean = picture.or(self.clean.take());
+                return Ok(fresh);
             };
             // Duplication only has what is drawn after it starts, and black until then.
             if std::mem::take(&mut self.first) {
                 let whole = screenshot(&self.display, &self.pool)
-                    .filter(|p| (p.width, p.height) == size(dup, self.turns));
-                if whole.is_some() {
-                    return Ok(whole);
+                    .filter(|p| (p.width, p.height) == dup.size());
+                if let Some(whole) = whole {
+                    self.clean = match (dup, &whole.image) {
+                        (Duplication::Gpu(_, screen), Image::Bgra { pixels, .. }) => {
+                            screen.upload(pixels);
+                            None
+                        }
+                        _ => Some(whole),
+                    };
+                    return Ok(true);
                 }
             }
-            match duplicated(dup, self.turns, &self.pool) {
-                Ok(picture) => Ok(picture),
+            let taken = match dup {
+                Duplication::Gpu(dup, screen) => {
+                    match acquire(dup, true, |image| Ok(screen.load(image))) {
+                        Ok(Some(Err(e))) => {
+                            self.leave_gpu(&e);
+                            return Ok(false);
+                        }
+                        taken => taken.map(|taken| taken.map(|_| None)),
+                    }
+                }
+                Duplication::Memory(dup, turns) => acquire(&dup.dup, false, |image| {
+                    copy(dup, *turns, &self.pool, image)
+                })
+                .map(|taken| taken.map(Some)),
+            };
+            match taken {
+                Ok(Some(clean)) => {
+                    self.clean = clean;
+                    Ok(true)
+                }
+                Ok(None) => Ok(false),
                 // A desktop switch, a UAC prompt or a new display mode.
                 Err(e) => {
                     log::info!("Desktop Duplication was interrupted: {e}");
                     self.dup = None;
                     self.last = None;
                     self.retry_at = Instant::now();
-                    Ok(None)
+                    Ok(false)
                 }
             }
         }
@@ -561,11 +672,16 @@ mod platform {
             std::thread::sleep(GDI_INTERVAL.saturating_sub(self.looked.elapsed()));
             self.looked = Instant::now();
             match screenshot(&self.display, &self.pool) {
-                Some(picture) if self.last.as_deref() != Some(&*picture.bgra) => {
-                    self.last = Some(picture.bgra.clone());
+                Some(picture) => {
+                    let Image::Bgra { pixels, .. } = &picture.image else {
+                        return Ok(None);
+                    };
+                    if self.last.as_deref() == Some(&**pixels) {
+                        return Ok(None);
+                    }
+                    self.last = Some(pixels.clone());
                     Ok(Some(picture))
                 }
-                Some(_) => Ok(None),
                 None if list_displays()?.iter().any(|d| d.id == self.display.id) => {
                     // The secure desktop is showing, which only the system may look at.
                     Ok(None)
@@ -573,6 +689,34 @@ mod platform {
                 None => Err(format!("{} is gone", self.display.id)),
             }
         }
+    }
+
+    fn duplicate_on_gpu(output: &Output, turns: usize) -> Result<Duplication, String> {
+        let gpu = Gpu::on(&output.adapter)?;
+        // Others would have to read every picture back.
+        if !encodes_on(gpu.luid) {
+            return Err("its GPU has no encoder".into());
+        }
+        let (dup, width, height) = duplicate(output, &gpu.device)?;
+        // Images come unturned, while this is the size of the desktop.
+        let size = if turns % 2 == 0 {
+            (width, height)
+        } else {
+            (height, width)
+        };
+        Ok(Duplication::Gpu(dup, Screen::new(gpu, size, turns)?))
+    }
+
+    fn duplicate_to_memory(output: &Output, turns: usize) -> Result<Duplication, String> {
+        let mut dup = open_dup(output)?;
+        if turns % 2 == 1 {
+            unturn(&mut dup).map_err(|e| format!("a staging texture: {e}"))?;
+        }
+        // Or the copy of each image waits until a game has drawn its frame.
+        if let Err(e) = unsafe { dup.ctx.GetDevice() }.and_then(|d| prioritize(&d)) {
+            log::debug!("capturing gets no GPU priority: {e}");
+        }
+        Ok(Duplication::Memory(dup, turns))
     }
 
     /// Makes room for the images of a display on its side. They come unturned, while `open_dup`
@@ -601,57 +745,74 @@ mod platform {
         }
     }
 
-    fn duplicated(d: &Dup, turns: usize, pool: &Pool) -> Result<Option<Picture>, String> {
+    /// Has `take` copy the next image, and gives it back at once. `None` if there is no new one.
+    ///
+    /// `AcquireNextFrame` locks its device for as long as it waits, which would keep an encoder
+    /// that shares the device from its work, so with `shared` it doesn't wait.
+    fn acquire<T>(
+        dup: &IDXGIOutputDuplication,
+        shared: bool,
+        take: impl FnOnce(&ID3D11Texture2D) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut image: Option<IDXGIResource> = None;
+        let wait = if shared { Duration::ZERO } else { WAIT };
+        let until = Instant::now() + WAIT;
         unsafe {
-            match d
-                .dup
-                .AcquireNextFrame(WAIT.as_millis() as u32, &mut info, &mut image)
-            {
-                Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-                Err(e) => return Err(e.to_string()),
+            loop {
+                match dup.AcquireNextFrame(wait.as_millis() as u32, &mut info, &mut image) {
+                    Ok(()) => break,
+                    Err(e) if e.code() != DXGI_ERROR_WAIT_TIMEOUT => return Err(e.to_string()),
+                    Err(_) if Instant::now() >= until => return Ok(None),
+                    Err(_) if shared => std::thread::sleep(POLL),
+                    Err(_) => {}
+                }
             }
-            let picture = match &image {
+            let taken = match &image {
                 // Without a present time, there is no new image: only the pointer moved.
-                Some(image) if info.LastPresentTime != 0 => copy(d, turns, pool, image).map(Some),
+                Some(image) if info.LastPresentTime != 0 => {
+                    cast(image).and_then(|texture| take(&texture)).map(Some)
+                }
                 _ => Ok(None),
             };
             drop(image);
-            d.dup.ReleaseFrame().map_err(|e| e.to_string())?;
-            picture
+            dup.ReleaseFrame().map_err(|e| e.to_string())?;
+            taken
         }
     }
 
-    unsafe fn copy(
+    fn copy(
         d: &Dup,
         turns: usize,
         pool: &Pool,
-        image: &IDXGIResource,
+        image: &ID3D11Texture2D,
     ) -> Result<Picture, String> {
-        let texture: ID3D11Texture2D = cast(image)?;
-        d.ctx.CopyResource(&d.staging, &texture);
-        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        d.ctx
-            .Map(&d.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
-            .map_err(|e| format!("Map: {e}"))?;
         let (row, rows) = (d.width as usize * 4, d.height as usize);
-        let pitch = map.RowPitch as usize;
-        // SAFETY: while mapped, there are `rows` rows of `pitch` bytes, the last of which may end
-        // without its padding.
-        let mapped = std::slice::from_raw_parts(map.pData as *const u8, pitch * (rows - 1) + row);
         let (width, height) = size(d, turns);
-        let bgra = pool.pixels(row * rows, |out| {
-            copy_turned(mapped, pitch, turns, width, out)
-        });
-        d.ctx.Unmap(&d.staging, 0);
-        Ok(Picture {
-            width,
-            height,
-            stride: width * 4,
-            bgra,
-        })
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            d.ctx.CopyResource(&d.staging, image);
+            d.ctx
+                .Map(&d.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                .map_err(|e| format!("Map: {e}"))?;
+            let pitch = map.RowPitch as usize;
+            // SAFETY: while mapped, there are `rows` rows of `pitch` bytes, the last of which may
+            // end without its padding.
+            let mapped =
+                std::slice::from_raw_parts(map.pData as *const u8, pitch * (rows - 1) + row);
+            let pixels = pool.pixels(row * rows, |out| {
+                copy_turned(mapped, pitch, turns, width, out)
+            });
+            d.ctx.Unmap(&d.staging, 0);
+            Ok(Picture {
+                width,
+                height,
+                image: Image::Bgra {
+                    pixels,
+                    stride: width * 4,
+                },
+            })
+        }
     }
 
     /// `None` when this process may not see the current desktop.
@@ -698,11 +859,13 @@ mod platform {
             });
             let _ = DeleteDC(memory);
             ReleaseDC(None, screen);
-            picture.map(|bgra| Picture {
+            picture.map(|pixels| Picture {
                 width,
                 height,
-                stride: width * 4,
-                bgra,
+                image: Image::Bgra {
+                    pixels,
+                    stride: width * 4,
+                },
             })
         }
     }
@@ -731,7 +894,7 @@ mod platform {
 
         use super::*;
         use crate::encoder_trait::{EncoderConfig, Frame, FrameFormat, Plane, VideoEncoder};
-        use crate::hw_encoder::MediaFoundationEncoder;
+        use crate::hw_encoder::{bgra_to_nv12, MediaFoundationEncoder};
 
         #[test]
         fn cursors_are_drawn_around_their_hotspot_and_clipped() {
@@ -795,15 +958,103 @@ mod platform {
             assert!(drawn.is_some());
             let (without, drawn) = next(false);
             assert_eq!(drawn, None);
-            assert!(*with.bgra != *without.bgra);
+            assert!(nv12(&with) != nv12(&without));
+        }
+
+        /// As an encoder sees it.
+        fn nv12(picture: &Picture) -> Vec<u8> {
+            let (width, height) = (picture.width & !1, picture.height & !1);
+            let mut out = vec![0; width * height * 3 / 2];
+            match &picture.image {
+                Image::Bgra { pixels, stride } => {
+                    bgra_to_nv12(pixels, *stride, width, height, &mut out)
+                }
+                Image::Gpu(picture) => picture.read(&mut out),
+            }
+            .unwrap();
+            out
+        }
+
+        /// Turned and with a cursor, on every GPU here that can.
+        #[test]
+        fn gpus_make_the_same_pictures_as_the_cpu() {
+            const WIDTH: usize = 640;
+            const HEIGHT: usize = 360;
+            let image: Vec<u8> = (0..WIDTH * HEIGHT)
+                .flat_map(|i| {
+                    let (x, y) = (i % WIDTH, i / WIDTH);
+                    [(x * 255 / WIDTH) as u8, (y * 255 / HEIGHT) as u8, 90, 255]
+                })
+                .collect();
+            let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap();
+            let beam = unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap();
+            for output in outputs() {
+                for turns in 0..4 {
+                    let size = (WIDTH as u32, HEIGHT as u32);
+                    let screen =
+                        Gpu::on(&output.adapter).and_then(|gpu| Screen::new(gpu, size, turns));
+                    let mut screen = match screen {
+                        Ok(screen) => screen,
+                        Err(e) => {
+                            println!("skipped a GPU: {e}");
+                            break;
+                        }
+                    };
+                    assert_eq!(screen.picture(None), Ok(None));
+                    screen.load(&screen.texture_of(&image, size)).unwrap();
+                    let (width, height) = screen.size();
+                    let mut upright = vec![0; image.len()];
+                    copy_turned(&image, WIDTH * 4, turns, width, &mut upright);
+                    let edge = (width as i32 - 5, height as i32 - 5);
+                    // The last one also shows that cursors leave nothing behind.
+                    let cursors = [
+                        Some((arrow, (50, 60))),
+                        Some((beam, (120, 200))),
+                        Some((arrow, edge)),
+                        Some((beam, (0, 0))),
+                        Some((arrow, (-500, 0))),
+                        None,
+                    ];
+                    for cursor in cursors {
+                        let mut want = upright.clone();
+                        if let Some((shape, at)) = cursor {
+                            draw_cursor(shape, at, 1.0, &mut want, width, &mut None).unwrap();
+                        }
+                        let mut expected = vec![0; want.len() * 3 / 8];
+                        bgra_to_nv12(&want, width * 4, width, height, &mut expected).unwrap();
+                        let mut got = vec![0; expected.len()];
+                        let picture = screen.picture(cursor).unwrap().unwrap();
+                        picture.read(&mut got).unwrap();
+                        let wrong = |plane: std::ops::Range<usize>, by: u8| {
+                            let pairs = got[plane.clone()].iter().zip(&expected[plane]);
+                            pairs.filter(|(a, b)| a.abs_diff(**b) > by).count()
+                        };
+                        let luma = width * height;
+                        let what = format!("turned by {turns}, {cursor:?}");
+                        assert_eq!(wrong(0..luma, 3), 0, "{what}");
+                        // GPUs place the colours of the cursor's edges a little differently.
+                        let colours = wrong(luma..got.len(), 6);
+                        assert!(colours < 200, "{what}: {colours}");
+                    }
+                }
+            }
         }
 
         #[test]
         #[ignore = "needs a desktop that is not locked, on which something moves"]
         fn duplication_and_gdi_see_the_same() {
-            for display in list_displays().unwrap() {
+            for (display, in_memory) in list_displays()
+                .unwrap()
+                .into_iter()
+                .flat_map(|d| [(d.clone(), false), (d, true)])
+            {
                 let id = &display.id;
                 let mut source = Source::open(id).unwrap();
+                if in_memory {
+                    source.in_memory = true;
+                    source.dup = None;
+                    source.duplicate().unwrap();
+                }
                 assert!(source.dup.is_some(), "{id}");
                 for what in ["the first picture", "a duplicated one"] {
                     let picture = (0..200).find_map(|_| source.next().unwrap());
@@ -813,16 +1064,14 @@ mod platform {
                     };
                     let gdi = screenshot(&source.display, &source.pool).unwrap();
                     assert_eq!((gdi.width, gdi.height), (picture.width, picture.height));
-                    let near = |(a, b): (&u8, &u8)| a.abs_diff(*b) < 8;
-                    let same = gdi.bgra.chunks(4).zip(picture.bgra.chunks(4));
-                    let same = same.filter(|(a, b)| a[..3].iter().zip(&b[..3]).all(near));
-                    let same = same.count() as f64 / (gdi.width * gdi.height) as f64;
-                    println!(
-                        "{id}, turned by {}: {what} is {same} the same",
-                        source.turns
-                    );
+                    let (gdi, seen) = (nv12(&gdi), nv12(&picture));
+                    let same = gdi.iter().zip(&seen);
+                    let same = same.filter(|(a, b)| a.abs_diff(**b) < 8).count();
+                    let same = same as f64 / gdi.len() as f64;
+                    let on_gpu = matches!(picture.image, Image::Gpu(_));
+                    println!("{id}, on the GPU: {on_gpu}: {what} is {same} the same");
                     // Something may have moved in between.
-                    assert!(same > 0.8, "{id}, {what}: only {same} of the pixels match");
+                    assert!(same > 0.8, "{id}, {what}: only {same} of it matches");
                 }
                 assert!(source.dup.is_some(), "{id}");
             }
@@ -893,16 +1142,17 @@ mod platform {
             }
         }
 
-        /// Keeps the GPU of the first display as busy as a game that renders without a limit: with
-        /// frames of about 20 ms, queued three deep. Ends by itself if nobody stops it.
+        /// Keeps the GPU of the display in `IRIS_GAME_ON` as busy as a game that renders without a
+        /// limit: with frames of about 20 ms, queued three deep. With `IRIS_GAME_CAPPED`, frames
+        /// take 13 ms and start 60 times a second, for a load of 80%. Ends by itself if nobody stops it.
         #[test]
         #[ignore = "`keeps_up_while_games_play` runs it"]
         fn game() {
             let end = Instant::now() + Duration::from_secs(15);
-            let display = list_displays().unwrap().remove(0);
+            let display = std::env::var("IRIS_GAME_ON").unwrap();
             let output = outputs()
                 .into_iter()
-                .find(|o| from_wide(&o.desc.DeviceName) == display.id)
+                .find(|o| from_wide(&o.desc.DeviceName) == display)
                 .unwrap();
             let (mut device, mut ctx) = (None, None);
             unsafe {
@@ -984,9 +1234,16 @@ mod platform {
                 finish(&frame(20));
                 let began = Instant::now();
                 finish(&frame(20));
-                let draws = 20.0 * 0.020 / began.elapsed().as_secs_f64();
+                let capped = std::env::var_os("IRIS_GAME_CAPPED").is_some();
+                let length = if capped { 0.0133 } else { 0.020 };
+                let draws = 20.0 * length / began.elapsed().as_secs_f64();
+                let mut due = Instant::now();
                 let mut queued = VecDeque::new();
                 while Instant::now() < end {
+                    if capped {
+                        due += Duration::from_nanos(1_000_000_000 / 60);
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    }
                     queued.push_back(frame(draws.max(1.0) as usize));
                     if queued.len() == 3 {
                         finish(&queued.pop_front().unwrap());
@@ -996,108 +1253,162 @@ mod platform {
             }
         }
 
-        /// Captures at 60 fps as a host does, and encodes on another thread.
+        fn encode(encoder: &mut MediaFoundationEncoder, picture: &Picture, at: u64) {
+            let mut planes = Vec::new();
+            let format = match &picture.image {
+                Image::Bgra { pixels, stride } => {
+                    planes.push(Plane {
+                        data: pixels,
+                        stride: *stride,
+                    });
+                    FrameFormat::Bgra
+                }
+                Image::Gpu(picture) => FrameFormat::Gpu(picture.clone()),
+            };
+            let packet = encoder.encode(&Frame {
+                format,
+                planes: &planes,
+                timestamp_us: at,
+            });
+            packet.unwrap().expect("a packet");
+        }
+
+        /// Captures every display, or just that in `IRIS_DISPLAY`, at 60 fps as a host does, and
+        /// encodes on another thread.
         #[test]
         #[ignore = "measures this machine: run alone, with --release and --nocapture"]
         fn keeps_up_while_games_play() {
-            const LENGTH: Duration = Duration::from_secs(5);
+            const WARM: Duration = Duration::from_secs(2);
+            const LENGTH: Duration = Duration::from_secs(4);
             const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 60);
-            let display = list_displays().unwrap().remove(0);
-            // A game on its own lets others use the GPU only between its frames, about 50 times a
-            // second. Several of them are switched between more often.
-            for (games, at_least) in [(0, 55.0), (1, 46.0), (4, 55.0)] {
-                // Of their own, since GPU priority is also given to whole processes.
-                let mut playing: Vec<_> = (0..games)
-                    .map(|_| {
-                        std::process::Command::new(std::env::current_exe().unwrap())
-                            .args(["platform::tests::game", "--ignored"])
-                            .stdout(std::process::Stdio::null())
-                            .spawn()
-                            .unwrap()
-                    })
-                    .collect();
-                let stop = AtomicBool::new(false);
-                let (pictures, encode) = std::sync::mpsc::sync_channel::<Picture>(1);
-                let fps = std::thread::scope(|scope| {
-                    scope.spawn(|| flicker(&display, &stop));
-                    let encoder = scope.spawn(move || {
-                        let first = encode.recv().unwrap();
-                        let mut encoder = MediaFoundationEncoder::new(&EncoderConfig {
-                            width: first.width as u32,
-                            height: first.height as u32,
-                            fps: 60,
-                            max_kbps: 35_000,
-                            min_kbps: 500,
-                        })
-                        .unwrap();
-                        let mut took = Vec::new();
-                        for picture in encode {
-                            let began = Instant::now();
-                            let planes = [Plane {
-                                data: &picture.bgra,
-                                stride: picture.stride,
-                            }];
-                            encoder
-                                .encode(&Frame {
-                                    format: FrameFormat::Bgra,
-                                    planes: &planes,
-                                    timestamp_us: took.len() as u64,
-                                })
-                                .unwrap();
-                            took.push(began.elapsed());
-                        }
-                        took
-                    });
-                    let mut source = Source::open(&display.id).unwrap();
-                    // Lets everything get up to speed.
-                    let warm = Instant::now() + Duration::from_secs(2);
-                    while Instant::now() < warm {
-                        if let Some(picture) = source.next().unwrap() {
-                            let _ = pictures.try_send(picture);
-                        }
-                    }
-                    let (mut taking, mut count) = (Vec::new(), 0);
-                    let began = Instant::now();
-                    let mut due = began;
-                    let mut asked = began;
-                    while began.elapsed() < LENGTH {
-                        let Some(picture) = source.next().unwrap() else {
-                            continue;
-                        };
-                        count += 1;
-                        taking.push(asked.elapsed());
-                        let _ = pictures.try_send(picture);
-                        let now = Instant::now();
-                        due = (due + FRAME_TIME).max(now);
-                        std::thread::sleep(due - now);
-                        asked = Instant::now();
-                    }
-                    let fps = count as f64 / began.elapsed().as_secs_f64();
-                    drop(pictures);
-                    stop.store(true, Relaxed);
-                    let encoding = encoder.join().unwrap();
-                    let ms = |mut times: Vec<Duration>| {
-                        times.sort();
-                        let at = |share: usize| times[(times.len() - 1) * share / 100];
-                        format!("{:.1?} (99%: {:.1?})", at(50), at(99))
-                    };
-                    println!(
-                        "{}x{} with {games} games: {fps:.1} fps, capturing {}, encoding {} of {}",
-                        display.width,
-                        display.height,
-                        ms(taking),
-                        encoding.len(),
-                        ms(encoding),
-                    );
-                    assert!(source.dup.is_some(), "GDI took over");
-                    fps
-                });
-                for game in &mut playing {
-                    game.kill().unwrap();
-                    game.wait().unwrap();
+            const EARLY: Duration = Duration::from_millis(4);
+            let mut slow = Vec::new();
+            let only = std::env::var("IRIS_DISPLAY").ok();
+            for display in list_displays().unwrap() {
+                if only.as_ref().is_some_and(|id| *id != display.id) {
+                    continue;
                 }
-                assert!(fps >= at_least, "{fps:.1} fps");
+                // A game on its own lets others use the GPU only between its frames, about 50
+                // times a second. Several of them are switched between more often.
+                for (games, capped, at_least) in [
+                    (0, false, 55.0),
+                    (1, true, 55.0),
+                    (1, false, 46.0),
+                    (4, false, 55.0),
+                ] {
+                    // Of their own, since GPU priority is also given to whole processes.
+                    let mut playing: Vec<_> = (0..games)
+                        .map(|_| {
+                            let mut game =
+                                std::process::Command::new(std::env::current_exe().unwrap());
+                            if capped {
+                                game.env("IRIS_GAME_CAPPED", "");
+                            }
+                            game.args(["platform::tests::game", "--ignored"])
+                                .env("IRIS_GAME_ON", &display.id)
+                                .stdout(std::process::Stdio::null())
+                                .spawn()
+                                .unwrap()
+                        })
+                        .collect();
+                    let stop = AtomicBool::new(false);
+                    let (pictures, encode_next) =
+                        std::sync::mpsc::sync_channel::<(Picture, Instant)>(1);
+                    let fps = std::thread::scope(|scope| {
+                        scope.spawn(|| flicker(&display, &stop));
+                        // Games also take 70% of every core.
+                        let cores = std::thread::available_parallelism().unwrap().get();
+                        for _ in 0..if games > 0 { cores } else { 0 } {
+                            scope.spawn(|| {
+                                while !stop.load(Relaxed) {
+                                    let began = Instant::now();
+                                    while began.elapsed() < Duration::from_millis(7) {
+                                        std::hint::spin_loop();
+                                    }
+                                    std::thread::sleep(Duration::from_millis(3));
+                                }
+                            });
+                        }
+                        let encoder = scope.spawn(move || {
+                            let (first, _) = encode_next.recv().unwrap();
+                            let mut encoder = MediaFoundationEncoder::new(&EncoderConfig {
+                                width: first.width as u32 & !1,
+                                height: first.height as u32 & !1,
+                                fps: 60,
+                                max_kbps: 18_000,
+                                min_kbps: 500,
+                            })
+                            .unwrap();
+                            let mut took = Vec::new();
+                            for (at, (picture, since)) in encode_next.into_iter().enumerate() {
+                                encode(&mut encoder, &picture, at as u64);
+                                took.push((since, since.elapsed()));
+                            }
+                            (took, encoder.name().to_string())
+                        });
+                        let mut source = Source::open(&display.id).unwrap();
+                        // Lets everything get up to speed.
+                        let began = Instant::now() + WARM;
+                        let end = began + LENGTH;
+                        let mut taking = Vec::new();
+                        let mut due = Instant::now();
+                        let mut asked = due;
+                        while Instant::now() < end {
+                            let Some(picture) = source.next().unwrap() else {
+                                continue;
+                            };
+                            let now = Instant::now();
+                            if asked >= began {
+                                taking.push(now - asked);
+                            }
+                            let _ = pictures.try_send((picture, now));
+                            due = (due + FRAME_TIME).max(now);
+                            std::thread::sleep((due - now).saturating_sub(EARLY));
+                            asked = Instant::now();
+                        }
+                        drop(pictures);
+                        stop.store(true, Relaxed);
+                        let (encoded, name) = encoder.join().unwrap();
+                        let encoded: Vec<_> = encoded
+                            .into_iter()
+                            .filter(|(since, _)| (began..end).contains(since))
+                            .map(|(_, took)| took)
+                            .collect();
+                        let fps = encoded.len() as f64 / LENGTH.as_secs_f64();
+                        let ms = |mut times: Vec<Duration>| {
+                            times.sort();
+                            let at = |share: usize| times[(times.len() - 1) * share / 100];
+                            format!("{:.1?} (99%: {:.1?})", at(50), at(99))
+                        };
+                        println!(
+                            "{} {}x{} through {} with {games} games{}: {fps:.1} fps, waiting for a picture {}, until its packet {}, {name}",
+                            display.id,
+                            display.width,
+                            display.height,
+                            match &source.dup {
+                            Some(Duplication::Gpu(..)) => "the GPU",
+                            _ => "main memory",
+                        },
+                            if capped { " at 60 fps" } else { "" },
+                            ms(taking),
+                            ms(encoded),
+                        );
+                        assert!(source.dup.is_some(), "GDI took over");
+                        fps
+                    });
+                    for game in &mut playing {
+                        game.kill().unwrap();
+                        game.wait().unwrap();
+                    }
+                    if fps < at_least {
+                        slow.push(format!(
+                            "{} with {games} games, capped: {capped}: {fps:.1} fps",
+                            display.id
+                        ));
+                    }
+                }
             }
+            assert!(slow.is_empty(), "{slow:?}");
         }
     }
 }
@@ -1113,7 +1424,7 @@ mod platform {
     use objc2_screen_capture_kit::{SCCaptureResolutionType, SCStreamFrameInfoStatus};
     use parking_lot::{Condvar, Mutex};
 
-    use super::{fit, Picture, Pool, WAIT};
+    use super::{fit, Image, Picture, Pool, WAIT};
     use crate::mac::capture::dict_i64;
     use crate::mac::ffi::*;
     use crate::mac::native_scale;
@@ -1229,8 +1540,10 @@ mod platform {
         Some(Picture {
             width,
             height,
-            stride,
-            bgra: bgra?,
+            image: Image::Bgra {
+                pixels: bgra?,
+                stride,
+            },
         })
     }
 }
@@ -1344,8 +1657,14 @@ mod tests {
                 started.elapsed()
             );
             assert!(frame.width % 2 == 0 && frame.height % 2 == 0);
-            let rows = frame.bgra.chunks(frame.stride).count();
-            assert!(rows >= frame.height as usize && frame.stride >= frame.width as usize * 4);
+            match frame.image {
+                Image::Bgra { pixels, stride } => {
+                    let rows = pixels.chunks(stride).count();
+                    assert!(rows >= frame.height as usize && stride >= frame.width as usize * 4);
+                }
+                #[cfg(windows)]
+                Image::Gpu(picture) => assert_eq!(picture.size(), (frame.width, frame.height)),
+            }
         }
         assert!(capturer.switch_display("nowhere").is_err());
         assert!(capturer.next_frame().is_err());

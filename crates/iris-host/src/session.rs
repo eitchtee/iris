@@ -61,7 +61,9 @@ const STREAM_RETRY: Duration = Duration::from_secs(2);
 
 const FPS: u32 = 60;
 const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
-const MAX_KBPS: u32 = 35_000;
+/// How early to ask for the next picture. Displays decide when it comes, so without this, one that
+/// is a little early would wait here.
+const EARLY: Duration = Duration::from_millis(4);
 const MIN_KBPS: u32 = 500;
 
 /// Why a session ended, for the log.
@@ -863,9 +865,89 @@ fn capture(
         // lower the rate.
         let now = Instant::now();
         due = (due + FRAME_TIME).max(now);
-        thread::sleep(due - now);
+        thread::sleep((due - now).saturating_sub(EARLY));
     }
     Ok(())
+}
+
+/// Follows what the connection can carry, going by how long the encoder has to wait until there is
+/// room for its next packet.
+struct Bitrate {
+    ceiling: u32,
+    kbps: u32,
+    /// Waits in a row that were too long.
+    slow: u32,
+    /// Since when no wait was long, and the bitrate didn't change.
+    clear_since: Instant,
+    /// What was sent before a change says nothing about it.
+    settled_at: Instant,
+}
+
+impl Bitrate {
+    const FLOOR: u32 = 2_000;
+    /// Longer than this, and there is no time left to encode the next picture.
+    const SLOW: Duration = Duration::from_millis(12);
+    const CLEAR: Duration = Duration::from_millis(4);
+    /// One long wait may be a keyframe.
+    const SLOW_WAITS: u32 = 3;
+    const SETTLE: Duration = Duration::from_millis(250);
+    const RAISE_AFTER: Duration = Duration::from_millis(2_500);
+
+    fn new(width: u32, height: u32, now: Instant) -> Self {
+        let ceiling = Self::ceiling(width, height);
+        Self {
+            ceiling,
+            kbps: ceiling,
+            slow: 0,
+            clear_since: now,
+            settled_at: now,
+        }
+    }
+
+    /// Between the sizes that these are for, the nearest one counts.
+    fn ceiling(width: u32, height: u32) -> u32 {
+        match width * height {
+            0..=2_800_000 => 18_000,         // 1080p
+            2_800_001..=5_500_000 => 25_000, // 1440p
+            _ => 35_000,                     // 4K
+        }
+    }
+
+    /// For pictures of another size from now on. The connection stays the same.
+    fn resize(&mut self, width: u32, height: u32) {
+        let ceiling = Self::ceiling(width, height);
+        if self.kbps == self.ceiling {
+            self.kbps = ceiling;
+        }
+        self.ceiling = ceiling;
+        self.kbps = self.kbps.min(ceiling);
+    }
+
+    /// Counts how long one packet had to wait.
+    fn waited(&mut self, wait: Duration, now: Instant) {
+        if wait > Self::CLEAR {
+            self.clear_since = now;
+        }
+        if wait <= Self::SLOW {
+            self.slow = 0;
+        } else if now >= self.settled_at {
+            self.slow += 1;
+        }
+        let kbps = if self.slow >= Self::SLOW_WAITS {
+            (self.kbps * 3 / 4).max(Self::FLOOR)
+        } else if now.duration_since(self.clear_since) >= Self::RAISE_AFTER {
+            (self.kbps * 23 / 20).min(self.ceiling)
+        } else {
+            return;
+        };
+        if kbps != self.kbps {
+            log::debug!("bitrate {} -> {kbps} kbit/s", self.kbps);
+        }
+        self.kbps = kbps;
+        self.slow = 0;
+        self.clear_since = now;
+        self.settled_at = now + Self::SETTLE;
+    }
 }
 
 /// Encodes and sends the pictures from the mailbox until it is closed.
@@ -877,6 +959,7 @@ fn encode(
     let _close = Close(mailbox);
     let runtime = Handle::current();
     let mut encoder: Option<(Box<dyn VideoEncoder>, EncoderConfig)> = None;
+    let mut bitrate: Option<Bitrate> = None;
     let mut current: Option<(u32, CapturedFrame)> = None;
     // This generation still needs its keyframe.
     let mut starting = true;
@@ -885,9 +968,11 @@ fn encode(
         stats.report(out);
         // Before taking a picture, so that a slow connection skips pictures that aren't encoded
         // yet. Without one that is, the client couldn't decode those after it.
+        let waiting = Instant::now();
         let Ok(room) = runtime.block_on(video.reserve()) else {
             return Ok(());
         };
+        let waited = waiting.elapsed();
         let slot = mailbox.take(FRAME_TIME);
         if slot.closed {
             return Ok(());
@@ -910,11 +995,16 @@ fn encode(
             continue;
         };
 
+        let now = Instant::now();
+        let bitrate = bitrate.get_or_insert_with(|| Bitrate::new(frame.width, frame.height, now));
+        bitrate.resize(frame.width, frame.height);
+        // Only with a picture to send: an idle connection says nothing about what it can carry.
+        bitrate.waited(waited, now);
         let config = EncoderConfig {
             width: frame.width,
             height: frame.height,
             fps: FPS,
-            max_kbps: MAX_KBPS,
+            max_kbps: bitrate.kbps,
             min_kbps: MIN_KBPS,
         };
         let encoder = match &mut encoder {
@@ -937,7 +1027,7 @@ fn encode(
             .collect();
         let encoding = Instant::now();
         let packet = encoder.encode(&Frame {
-            format: frame.format,
+            format: frame.format.clone(),
             planes: &planes,
             timestamp_us: frame.timestamp_us,
         })?;
@@ -962,6 +1052,69 @@ mod tests {
     use iris_voxl::encoder_trait::FrameFormat;
 
     use super::*;
+
+    /// Counts `waits` of `ms` each, a frame apart, and returns the bitrates they led to.
+    fn after(bitrate: &mut Bitrate, now: &mut Instant, waits: u32, ms: u64) -> Vec<u32> {
+        let mut seen = vec![bitrate.kbps];
+        for _ in 0..waits {
+            *now += FRAME_TIME.max(Duration::from_millis(ms));
+            bitrate.waited(Duration::from_millis(ms), *now);
+            seen.push(bitrate.kbps);
+        }
+        seen.dedup();
+        seen
+    }
+
+    #[test]
+    fn bitrate_falls_with_a_slow_connection_and_recovers() {
+        let mut now = Instant::now();
+        let mut bitrate = Bitrate::new(1920, 1080, now);
+        assert_eq!(after(&mut bitrate, &mut now, 2, 30), [18_000]);
+        assert_eq!(after(&mut bitrate, &mut now, 1, 30), [18_000, 13_500]);
+        // What was already on its way doesn't lower it again.
+        assert_eq!(after(&mut bitrate, &mut now, 8, 30), [13_500]);
+        let falling = after(&mut bitrate, &mut now, 1000, 30);
+        assert_eq!(falling[..3], [13_500, 10_125, 7_593]);
+        assert_eq!(falling.last(), Some(&Bitrate::FLOOR));
+
+        // Two seconds are not enough to raise it, three are.
+        assert_eq!(after(&mut bitrate, &mut now, 120, 0), [2_000]);
+        assert_eq!(after(&mut bitrate, &mut now, 60, 0), [2_000, 2_300]);
+        let rising = after(&mut bitrate, &mut now, 5000, 0);
+        assert!(
+            rising.windows(2).all(|w| w[1] <= w[0] * 23 / 20),
+            "{rising:?}"
+        );
+        assert_eq!(rising.last(), Some(&18_000));
+    }
+
+    #[test]
+    fn bitrate_ignores_single_waits_and_stays_while_waits_are_middling() {
+        let mut now = Instant::now();
+        let mut bitrate = Bitrate::new(1920, 1080, now);
+        for _ in 0..200 {
+            after(&mut bitrate, &mut now, 2, 100);
+            after(&mut bitrate, &mut now, 1, 0);
+        }
+        assert_eq!(bitrate.kbps, 18_000);
+        after(&mut bitrate, &mut now, 3, 100);
+        assert_eq!(after(&mut bitrate, &mut now, 1000, 8), [13_500]);
+    }
+
+    #[test]
+    fn bitrate_goes_by_the_size_of_the_picture() {
+        let mut now = Instant::now();
+        let mut bitrate = Bitrate::new(1080, 1920, now);
+        assert_eq!(bitrate.kbps, 18_000);
+        bitrate.resize(2560, 1440);
+        assert_eq!(bitrate.kbps, 25_000);
+        // A slow connection doesn't get faster with another display.
+        after(&mut bitrate, &mut now, 3, 100);
+        bitrate.resize(3840, 2160);
+        assert_eq!((bitrate.kbps, bitrate.ceiling), (18_750, 35_000));
+        bitrate.resize(1920, 1080);
+        assert_eq!(bitrate.kbps, 18_000);
+    }
 
     #[test]
     fn mailbox_keeps_only_the_newest_picture() {

@@ -37,7 +37,7 @@ impl EncoderConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameFormat {
     /// One packed plane, as Windows captures.
     Bgra,
@@ -45,6 +45,9 @@ pub enum FrameFormat {
     Nv12,
     /// Y, U and V.
     I420,
+    /// No planes: the picture is still on the GPU that captured it.
+    #[cfg(windows)]
+    Gpu(crate::win::gpu::GpuPicture),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -55,7 +58,7 @@ pub struct Plane<'a> {
 }
 
 /// One captured picture, the size of the encoder's [`EncoderConfig`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Frame<'a> {
     pub format: FrameFormat,
     pub planes: &'a [Plane<'a>],
@@ -66,12 +69,20 @@ impl Frame<'_> {
     /// Checks that the planes hold a whole `cfg`-sized picture, which encoders rely on when
     /// they hand the pointers to native code.
     pub(crate) fn validate(&self, cfg: &EncoderConfig) -> Result<(), String> {
+        #[cfg(windows)]
+        if let FrameFormat::Gpu(picture) = &self.format {
+            if picture.size() != (cfg.width, cfg.height) {
+                return Err(format!("{picture:?} is not {}x{}", cfg.width, cfg.height));
+            }
+        }
         let (w, h) = (cfg.width as usize, cfg.height as usize);
         // Bytes per row and rows of each plane.
         let layout: &[(usize, usize)] = match self.format {
             FrameFormat::Bgra => &[(w * 4, h)],
             FrameFormat::Nv12 => &[(w, h), (w, h / 2)],
             FrameFormat::I420 => &[(w, h), (w / 2, h / 2), (w / 2, h / 2)],
+            #[cfg(windows)]
+            FrameFormat::Gpu(_) => &[],
         };
         if self.planes.len() != layout.len() {
             return Err(format!(
@@ -245,7 +256,7 @@ mod x264 {
         /// Fills `self.i420` from a captured frame, with each platform's own converter.
         fn convert(&mut self, frame: &Frame) -> Result<(), String> {
             let h = self.cfg.height as usize;
-            match (frame.format, frame.planes) {
+            match (&frame.format, frame.planes) {
                 #[cfg(not(target_os = "macos"))]
                 (FrameFormat::Bgra, [p]) => {
                     crate::convert::convert_band(
@@ -280,7 +291,7 @@ mod x264 {
     impl VideoEncoder for X264Encoder {
         fn encode(&mut self, frame: &Frame) -> Result<Option<EncodedPacket>, String> {
             frame.validate(&self.cfg)?;
-            let planes = if let (FrameFormat::I420, [y, u, v]) = (frame.format, frame.planes) {
+            let planes = if let (FrameFormat::I420, [y, u, v]) = (&frame.format, frame.planes) {
                 if u.stride != v.stride {
                     return Err("x264 needs the same stride for U and V".into());
                 }

@@ -17,7 +17,7 @@ use iris_voxl::{
     follow::{sample_focus_displays, FocusSample},
     hw_encoder,
     live_audio::{self, HostSpeakerMuteGuard},
-    live_capture::ScreenCapturer,
+    live_capture::{Image, ScreenCapturer},
     live_input::{InputInjector, LiveInput, NativeInputInjector},
     mouse_grab::{sample_mouse_grab, GrabSample},
 };
@@ -268,16 +268,26 @@ impl HostBackend for LiveHostBackend {
 
 impl FrameSource for ScreenCapturer {
     fn next_frame(&mut self) -> Result<Option<CapturedFrame>, String> {
-        let frame = ScreenCapturer::next_frame(self)?;
-        Ok(frame.map(|f| CapturedFrame {
-            format: FrameFormat::Bgra,
-            width: f.width,
-            height: f.height,
-            planes: vec![CapturedPlane {
-                data: f.bgra.into(),
-                stride: f.stride,
-            }],
-            timestamp_us: f.timestamp_us,
+        let Some(frame) = ScreenCapturer::next_frame(self)? else {
+            return Ok(None);
+        };
+        let (format, planes) = match frame.image {
+            Image::Bgra { pixels, stride } => (
+                FrameFormat::Bgra,
+                vec![CapturedPlane {
+                    data: pixels.into(),
+                    stride,
+                }],
+            ),
+            #[cfg(windows)]
+            Image::Gpu(picture) => (FrameFormat::Gpu(picture), Vec::new()),
+        };
+        Ok(Some(CapturedFrame {
+            format,
+            width: frame.width,
+            height: frame.height,
+            planes,
+            timestamp_us: frame.timestamp_us,
         }))
     }
 
