@@ -50,7 +50,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::FULL_HOTKEY_CAPTURE.0
         | Capabilities::AUTO_GAME_MODE.0
         | Capabilities::AUDIO.0
-        | Capabilities::HOST_AUDIO_MUTE.0,
+        | Capabilities::HOST_AUDIO_MUTE.0
+        | Capabilities::HOST_CURSOR.0,
 );
 
 #[derive(Debug, Clone)]
@@ -123,6 +124,8 @@ pub enum ClientCommand {
     SendSas,
     /// Whether the host silences its own speakers.
     SetHostAudioMute(bool),
+    /// Whether the video includes the host's own cursor.
+    SetShowHostCursor(bool),
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -221,7 +224,7 @@ impl IrisClient {
     }
 
     /// Commands sent before `Connected` or after the end are ignored. While reconnecting, only
-    /// the choice of display, follow mode, input mode and muted host speakers is kept.
+    /// the choice of display, follow mode, input mode, muted host speakers and host cursor is kept.
     pub fn send(&self, command: ClientCommand) {
         let _ = self.commands.send(command);
     }
@@ -240,6 +243,7 @@ struct Choices {
     follow_mode: Option<FollowMode>,
     input_mode: Option<InputMode>,
     host_audio_muted: Option<bool>,
+    show_host_cursor: Option<bool>,
 }
 
 impl Choices {
@@ -249,6 +253,7 @@ impl Choices {
             ClientCommand::SetFollowMode(mode) => self.follow_mode = Some(*mode),
             ClientCommand::SetInputMode(mode) => self.input_mode = Some(*mode),
             ClientCommand::SetHostAudioMute(muted) => self.host_audio_muted = Some(*muted),
+            ClientCommand::SetShowHostCursor(show) => self.show_host_cursor = Some(*show),
             _ => {}
         }
     }
@@ -258,7 +263,13 @@ impl Choices {
         let follow = self.follow_mode.map(ClientCommand::SetFollowMode);
         let input = self.input_mode.map(ClientCommand::SetInputMode);
         let mute = self.host_audio_muted.map(ClientCommand::SetHostAudioMute);
-        display.into_iter().chain(follow).chain(input).chain(mute)
+        let cursor = self.show_host_cursor.map(ClientCommand::SetShowHostCursor);
+        display
+            .into_iter()
+            .chain(follow)
+            .chain(input)
+            .chain(mute)
+            .chain(cursor)
     }
 }
 
@@ -590,6 +601,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SendInput(event) => ControlMessage::InputEvent { event },
         ClientCommand::SendSas => ControlMessage::SendSas,
         ClientCommand::SetHostAudioMute(muted) => ControlMessage::SetHostAudioMute { muted },
+        ClientCommand::SetShowHostCursor(show) => ControlMessage::SetShowHostCursor { show },
         ClientCommand::SendClipboard(update) => ControlMessage::ClipboardUpdate {
             sequence: update.sequence,
             content_hash: update.content_hash,
@@ -1008,10 +1020,13 @@ mod tests {
         client.send(ClientCommand::SelectDisplay("left".into()));
         client.send(ClientCommand::SetFollowMode(FollowMode::Cursor));
         client.send(ClientCommand::SetHostAudioMute(true));
+        client.send(ClientCommand::SetShowHostCursor(true));
         assert_eq!(heard(&mut socket).await, text(&display("left")).unwrap());
         assert_eq!(heard(&mut socket).await, text(&follow).unwrap());
         let mute = ControlMessage::SetHostAudioMute { muted: true };
         assert_eq!(heard(&mut socket).await, text(&mute).unwrap());
+        let cursor = ControlMessage::SetShowHostCursor { show: true };
+        assert_eq!(heard(&mut socket).await, text(&cursor).unwrap());
 
         // The host disappears, port and all.
         let address = host.listener.local_addr().unwrap();
@@ -1049,6 +1064,7 @@ mod tests {
             follow,
             game,
             mute,
+            cursor,
             ControlMessage::RequestKeyframe,
         ] {
             assert_eq!(heard(&mut socket).await, text(&expected).unwrap());

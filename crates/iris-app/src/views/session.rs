@@ -388,6 +388,10 @@ impl SessionView {
         self.hud.capture_hotkeys = prefs.capture_hotkeys && has(Capabilities::FULL_HOTKEY_CAPTURE);
         self.hud.auto_game_mode = prefs.auto_game_mode;
         self.hud.show_host_cursor = prefs.show_host_cursor;
+        // A session starts without it.
+        if prefs.show_host_cursor && has(Capabilities::HOST_CURSOR) {
+            self.client.send(ClientCommand::SetShowHostCursor(true));
+        }
         // Only to mute: other clients share the host's speakers and may have muted them.
         if prefs.host_audio_muted && has(Capabilities::HOST_AUDIO_MUTE) {
             self.hud.host_audio_muted = true;
@@ -506,6 +510,10 @@ impl SessionView {
 
     /// Runs whenever the window or the remote screen gains or loses focus.
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Not left to `render`, which does not run for a minimized window.
+        if !window.is_window_active() {
+            self.hidden_cursor = None;
+        }
         let active =
             self.is_live() && window.is_window_active() && self.screen_focus.is_focused(window);
         if active == self.input_active {
@@ -750,12 +758,18 @@ impl SessionView {
         }
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (x, y) = (event.position.x.into(), event.position.y.into());
         let on_picture = self
             .picture_rect()
             .and_then(|rect| rect.normalize(x, y, false));
-        if !self.hud.show_host_cursor || on_picture.is_none() {
+        // During a drag, `on_hover` would not say that the pointer left the screen.
+        let hide = self.hud.show_host_cursor
+            && self.hud.capabilities.contains(Capabilities::HOST_CURSOR)
+            && on_picture.is_some()
+            && window.is_window_active()
+            && !cx.has_active_drag();
+        if !hide {
             self.hidden_cursor = None;
         } else if self.hidden_cursor.is_none() {
             self.hidden_cursor = Some(HiddenCursor::new());
@@ -807,6 +821,9 @@ impl SessionView {
     fn toggle_host_cursor(&mut self, cx: &mut Context<Self>) {
         let on = !self.hud.show_host_cursor;
         self.hud.show_host_cursor = on;
+        // The next move over the picture hides it again if need be.
+        self.hidden_cursor = None;
+        self.client.send(ClientCommand::SetShowHostCursor(on));
         self.change_prefs(|prefs| prefs.show_host_cursor = on);
         cx.notify();
     }
@@ -1636,15 +1653,17 @@ impl SessionView {
                     .into_any_element(),
             );
         }
-        items.push(
-            check_row(
-                "host-cursor",
-                "Show original host cursor",
-                hud.show_host_cursor,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_host_cursor(cx)))
-            .into_any_element(),
-        );
+        if has(Capabilities::HOST_CURSOR) {
+            items.push(
+                check_row(
+                    "host-cursor",
+                    "Show original host cursor",
+                    hud.show_host_cursor,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_host_cursor(cx)))
+                .into_any_element(),
+            );
+        }
         if has(Capabilities::REMOTE_UNLOCK_SAS) {
             let divider = div().flex_none().h(px(1.)).my_1();
             items.push(divider.bg(rgba(theme::GLASS_BORDER)).into_any_element());
@@ -2898,7 +2917,9 @@ mod tests {
         click("host-mute", &mut window);
         click("fullscreen", &mut window);
         let mute = ClientCommand::SetHostAudioMute(true);
-        assert!(commands(&mut receiver).contains(&mute));
+        let cursor = ClientCommand::SetShowHostCursor(true);
+        let sent = commands(&mut receiver);
+        assert!(sent.contains(&mute) && sent.contains(&cursor), "{sent:?}");
         let chosen = HostSessionPrefs {
             display_id: Some("id2".into()),
             follow_mode: FollowMode::Cursor,
@@ -2922,6 +2943,7 @@ mod tests {
         for command in [
             ClientCommand::SetFollowMode(FollowMode::Cursor),
             mute,
+            cursor,
             second,
         ] {
             assert!(sent.contains(&command), "{command:?} is not in {sent:?}");
@@ -3471,10 +3493,15 @@ mod tests {
             cx.notify();
         });
         click("input-menu", cx);
-        for item in ["follow-Off", "hotkeys", "game-mode", "menu-sas"] {
+        for item in [
+            "follow-Off",
+            "hotkeys",
+            "game-mode",
+            "host-cursor",
+            "menu-sas",
+        ] {
             assert!(cx.debug_bounds(item).is_none(), "{item}");
         }
-        assert!(cx.debug_bounds("host-cursor").is_some());
     }
 
     #[gpui::test]
@@ -3491,7 +3518,45 @@ mod tests {
         assert!(!hidden_at(400., 300., cx));
         view.update(cx, |view, cx| view.toggle_host_cursor(cx));
         cx.run_until_parked();
+        // This host can't show its cursor, so there would be none at all.
+        assert!(!hidden_at(401., 300., cx));
+        view.update(cx, |view, _| {
+            view.hud.capabilities = Capabilities::HOST_CURSOR;
+        });
+        assert!(hidden_at(400., 300., cx));
+        // Turned off and on from the keyboard, with the pointer at rest.
+        for _ in 0..2 {
+            view.update(cx, |view, cx| {
+                view.toggle_host_cursor(cx);
+                assert!(view.hidden_cursor.is_none());
+            });
+        }
         assert!(hidden_at(401., 300., cx));
+
+        // Files dragged across the picture, perhaps to the drawer.
+        let position = point(px(400.), px(300.));
+        let paths = ExternalPaths::default();
+        cx.simulate_event(FileDropEvent::Entered { position, paths });
+        view.update_in(cx, |view, window, cx| {
+            let event = MouseMoveEvent {
+                position,
+                ..Default::default()
+            };
+            view.mouse_move(&event, window, cx);
+            // Before the next frame, which shows it in tests anyway.
+            assert!(view.hidden_cursor.is_none());
+        });
+        cx.simulate_event(FileDropEvent::Submit { position });
+
+        // Another window comes up over the pointer, which moves on across this one.
+        assert!(hidden_at(400., 300., cx));
+        cx.deactivate_window();
+        assert!(view.read_with(cx, |view, _| view.hidden_cursor.is_none()));
+        assert!(!hidden_at(401., 300., cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(hidden_at(400., 300., cx));
+
         // The bar below the picture, and the toolbar.
         assert!(!hidden_at(400., 590., cx));
         assert!(hidden_at(400., 300., cx));
