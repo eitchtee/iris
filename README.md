@@ -21,6 +21,7 @@ account or a relay server.
 | **Remote unlock** | Connecting wakes the display; unlock [Windows](docs/WINDOWS_UNLOCK.md) and [macOS](docs/MACOS_UNLOCK.md) hosts. One click on **Enable Remote Unlock** sets it up |
 | **Discovery and pairing** | Finds hosts on the LAN over mDNS; each device proves an Ed25519 identity that the host approves once |
 | **Hardware video** | H.264 and HEVC (H.265), encoded and decoded through Media Foundation on Windows and VideoToolbox on macOS. HEVC is used where both computers have the hardware for it, or choose the codec for each host |
+| **QUIC transport** | Video, sound and mouse movement go over QUIC (UDP) where the network lets it through, and over TCP where it doesn't. Choose Auto, QUIC or TCP for each host |
 
 Connections use TLS, and clients pin the host's certificate the first time they connect.
 
@@ -47,7 +48,8 @@ cargo run --release -p iris-app
 
 1. On the computer to control, open **Share this device** and click **Start sharing**. On
    macOS, allow Iris under Screen Recording and Accessibility first; the page shows what is missing.
-2. On the other one, pick it from the list, or enter its address. The default port is 7890.
+2. On the other one, pick it from the list, or enter its address. The default port is 7890, TCP and, for
+   QUIC, also UDP.
 3. Compare the device ID, then approve the request on the first computer.
 
 While sharing is on, opening Iris again resumes it. **Stop sharing** ends that.

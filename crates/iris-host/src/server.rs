@@ -38,7 +38,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     clean_name,
     discovery::HostAdvertiser,
-    files, session, storage, tls,
+    files, quic, session, storage, tls,
     trust::{load_or_create_identity, PairingPrompt, TrustStore},
     FileAccess, HostBackend, HostError, LiveHostBackend,
 };
@@ -144,6 +144,8 @@ pub(crate) struct Live {
     pub permissions: watch::Sender<SessionPermissions>,
     /// Hashed, so that comparing it takes the same time however much of a guess is right.
     pub token_hash: [u8; 32],
+    /// Takes QUIC connections that have shown the token.
+    pub media: mpsc::Sender<quinn::Connection>,
     pub display_id: Option<String>,
 }
 
@@ -170,6 +172,8 @@ pub(crate) struct Host {
     pub pairing: mpsc::Sender<PairingPrompt>,
     pub sessions: Option<mpsc::UnboundedSender<HostSessionEvent>>,
     pub live: Mutex<Vec<Live>>,
+    /// Whether clients can attach QUIC connections.
+    pub quic: bool,
     /// Clients that the user disconnected, and when.
     refused: Mutex<HashMap<[u8; 32], Instant>>,
     pub started: Instant,
@@ -184,6 +188,14 @@ impl Host {
         let live = self.live.lock();
         let session = live.iter().find(|l| l.token_hash == hash)?;
         Some(session.permissions.subscribe())
+    }
+
+    /// Where the session with this token takes its QUIC connection.
+    pub fn media(&self, token: &[u8]) -> Option<mpsc::Sender<quinn::Connection>> {
+        let hash = content_sha256(token);
+        let live = self.live.lock();
+        let session = live.iter().find(|l| l.token_hash == hash)?;
+        Some(session.media.clone())
     }
 
     /// The user has just disconnected this client.
@@ -224,6 +236,11 @@ impl HostServer {
         let listener = listen(config.bind_addr).await.map_err(bind_error)?;
         let bind_addr = listener.local_addr().map_err(bind_error)?;
 
+        // Sessions work without it.
+        let endpoint = quic::bind(bind_addr, tls.quic_config)
+            .inspect_err(|e| log::warn!("no QUIC on UDP {bind_addr}, only TCP: {e}"))
+            .ok();
+
         let device_name = clean_name(&config.device_name);
         let mut advertiser = None;
         if config.advertise && !bind_addr.ip().is_loopback() {
@@ -244,6 +261,7 @@ impl HostServer {
             pairing: config.pairing,
             sessions: config.sessions,
             live: Mutex::default(),
+            quic: endpoint.is_some(),
             refused: Mutex::default(),
             started: Instant::now(),
             cancel: CancellationToken::new(),
@@ -256,6 +274,9 @@ impl HostServer {
             .with_state(host.clone());
         host.tasks
             .spawn(accept(host.clone(), listener, tls.config.into(), app));
+        if let Some(endpoint) = endpoint {
+            host.tasks.spawn(quic::accept(host.clone(), endpoint));
+        }
         Ok(HostHandle {
             host,
             bind_addr,

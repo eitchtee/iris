@@ -23,8 +23,8 @@ use iris_proto::{
     hid::HidUsage,
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, CursorShape,
-        DesktopState, DisplayInfo, FollowMode, InputEvent, InputMode, MouseButton, VideoCodec,
-        PROTOCOL_VERSION,
+        DesktopState, DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, MouseButton,
+        VideoCodec, PROTOCOL_VERSION, QUIC_ALPN, QUIC_ATTACHED,
     },
 };
 use iris_voxl::{
@@ -287,18 +287,22 @@ async fn connect(host: &HostHandle) -> TlsStream<TcpStream> {
     connect_to(host, host.status().bind_addr).await
 }
 
-async fn connect_to(host: &HostHandle, addr: SocketAddr) -> TlsStream<TcpStream> {
+/// Trusts only the certificate of `host`.
+fn tls_config(host: &HostHandle) -> rustls::ClientConfig {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let pinned = Pinned(host.tls_fingerprint().into(), provider.clone());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(pinned))
-        .with_no_client_auth();
+        .with_no_client_auth()
+}
+
+async fn connect_to(host: &HostHandle, addr: SocketAddr) -> TlsStream<TcpStream> {
     let tcp = TcpStream::connect(addr).await.unwrap();
-    TlsConnector::from(Arc::new(config))
+    TlsConnector::from(Arc::new(tls_config(host)))
         .connect("localhost".try_into().unwrap(), tcp)
         .await
         .unwrap()
@@ -518,7 +522,8 @@ async fn unknown_client_pairs_and_stays_paired_across_restarts() {
     let identity = DeviceIdentity::generate();
     let (mut client, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
     let promised = Capabilities::GAME_MODE | Capabilities::MULTI_MONITOR;
-    assert_eq!(client.1, promised | Capabilities::FILE_TRANSFER);
+    let promised = promised | Capabilities::FILE_TRANSFER | Capabilities::QUIC_MEDIA;
+    assert_eq!(client.1, promised);
     assert_eq!(verdict["status"], "pairing_required");
     assert_eq!(f.host.status().connected_clients, 0);
     client.send(ControlMessage::PairRequest).await;
@@ -1136,6 +1141,7 @@ async fn start_at(dir: &Path, ip: Ipv4Addr, port: u16) -> Result<HostHandle, Hos
     let mut config = HostConfig::new(dir.into(), mpsc::channel(1).0);
     config.bind_addr = (ip, port).into();
     config.advertise = false;
+    config.device_name = "Desk".into();
     config.backend = Arc::new(TestBackend::default());
     HostServer::start(config).await
 }
@@ -1156,6 +1162,8 @@ async fn check_port_is_exclusive_until_shutdown(ip: Ipv4Addr) {
     // Sharing can resume at once, even if a client has not hung up yet.
     host.shutdown().await;
     let again = start_at(dir.path(), ip, port).await.unwrap();
+    let (client_again, _) = Client::paired_with(&again).await;
+    assert!(client_again.1.contains(Capabilities::QUIC_MEDIA));
     again.shutdown().await;
     drop(client);
 }
@@ -1255,6 +1263,129 @@ async fn live_backend_streams_every_display() {
         assert!(!first, "no video from {}", display.id);
     }
     host.shutdown().await;
+}
+
+/// Attaches QUIC to the session with this token, or returns the host's refusal.
+async fn attach(host: &HostHandle, token: &str) -> Result<quinn::Connection, String> {
+    let mut tls = tls_config(host);
+    tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let config = quinn::ClientConfig::new(Arc::new(crypto));
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let connection = endpoint
+        .connect_with(config, host.status().bind_addr, "iris")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut send, mut answer) = connection.open_bi().await.unwrap();
+    send.write_all(token.as_bytes()).await.unwrap();
+    send.finish().unwrap();
+    match answer.read_to_end(16).await {
+        Ok(answer) => assert_eq!(answer, QUIC_ATTACHED),
+        Err(e) => return Err(e.to_string()),
+    }
+    Ok(connection)
+}
+
+/// The next frame that comes over QUIC, and whether it was a datagram.
+async fn quic_frame(connection: &quinn::Connection) -> (BinaryFrame, bool) {
+    let next = async {
+        tokio::select! {
+            datagram = connection.read_datagram() => (datagram.unwrap(), true),
+            stream = connection.accept_uni() => {
+                (stream.unwrap().read_to_end(1 << 20).await.unwrap().into(), false)
+            }
+        }
+    };
+    let (data, datagram) = timeout(Duration::from_secs(10), next).await.unwrap();
+    (BinaryFrame::decode(data).unwrap(), datagram)
+}
+
+#[tokio::test]
+async fn media_moves_to_quic_and_back() {
+    let f = start().await;
+    let (mut client, token) = Client::paired_as(&f.host, Capabilities::AUDIO).await;
+    assert_eq!(client.video().await, (true, 1));
+    let mode = InputMode::Game;
+    client.send(ControlMessage::SetInputMode { mode }).await;
+    client.sync().await;
+
+    let refused = attach(&f.host, "not a token").await;
+    assert!(refused.is_err());
+
+    // Ends once by the client's message, and once with the connection.
+    let sound = f.backend.audio.lock().pop().unwrap();
+    for (round, display_gen) in [(0, 2), (1, 4)] {
+        let quic = attach(&f.host, &token).await.unwrap();
+        let (frame, datagram) = quic_frame(&quic).await;
+        assert!(
+            matches!(frame, BinaryFrame::Video { keyframe: true, display_gen: g, .. }
+                if g == display_gen),
+            "{frame:?}"
+        );
+        assert!(!datagram);
+
+        // The second is too large for a datagram, as PCM is.
+        for (length, fits) in [(5, true), (4000, false)] {
+            let packet = BinaryFrame::Audio {
+                timestamp_us: 7,
+                data: vec![1; length].into(),
+            };
+            sound.send(packet.clone()).await.unwrap();
+            assert_eq!(quic_frame(&quic).await, (packet, fits));
+        }
+
+        let mouse = |dx| {
+            let mut buffer = Default::default();
+            BinaryFrame::MouseRelative { dx, dy: 0 }.encode(&mut buffer);
+            buffer.freeze()
+        };
+        let moved = |dx: i32| {
+            let event = InputEvent::MouseMoveRel { dx, dy: 0 };
+            let event = format!("one: {event:?}");
+            f.backend.done.lock().contains(&event)
+        };
+        quic.send_datagram(mouse(10 + round)).unwrap();
+        let mut stream = quic.open_uni().await.unwrap();
+        stream.write_all(&mouse(20 + round)).await.unwrap();
+        stream.finish().unwrap();
+        eventually(|| moved(10 + round) && moved(20 + round)).await;
+
+        if round == 0 {
+            let transport = MediaTransport::Tcp;
+            client
+                .send(ControlMessage::SetMediaTransport { transport })
+                .await;
+        } else {
+            quic.close(0u32.into(), b"");
+        }
+        // Nothing came over TCP meanwhile.
+        assert_eq!(client.video().await, (true, display_gen + 1));
+        timeout(Duration::from_secs(5), quic.closed())
+            .await
+            .expect("QUIC goes on");
+    }
+
+    // The connection and the token end with the session.
+    let quic = attach(&f.host, &token).await.unwrap();
+    drop(client);
+    timeout(Duration::from_secs(5), quic.closed())
+        .await
+        .expect("QUIC outlives the session");
+    assert!(attach(&f.host, &token).await.is_err());
+}
+
+#[tokio::test]
+async fn hosts_whose_udp_port_is_taken_use_tcp() {
+    let taken = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let host = start_at(dir.path(), Ipv4Addr::LOCALHOST, port)
+        .await
+        .unwrap();
+    let (mut client, _) = Client::paired_with(&host).await;
+    assert!(!client.1.contains(Capabilities::QUIC_MEDIA));
+    assert_eq!(client.video().await, (true, 1));
 }
 
 #[tokio::test]

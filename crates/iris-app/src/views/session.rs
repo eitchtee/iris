@@ -18,7 +18,9 @@ use gpui::{
 use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
-use iris_proto::protocol::{Capabilities, FollowMode, InputEvent, MouseButton, VideoCodec};
+use iris_proto::protocol::{
+    Capabilities, FollowMode, InputEvent, MediaTransport, MouseButton, VideoCodec,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 
@@ -33,8 +35,8 @@ use crate::integration::{
 use crate::keys::KeyForwarder;
 use crate::native_cursor::RemoteCursor;
 use crate::state::{
-    codec_label, display_label, follow_mode_label, HostSessionPrefs, Rect, SessionHudState, Store,
-    ToolbarMenu, VideoCodecPref,
+    codec_label, display_label, follow_mode_label, transport_label, HostSessionPrefs,
+    MediaTransportPref, Rect, SessionHudState, Store, ToolbarMenu, VideoCodecPref,
 };
 use crate::toolbar_prefs::{
     fraction, snap_to_border, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore,
@@ -59,6 +61,7 @@ const TOAST_TIME: Duration = Duration::from_secs(4);
 const TOOLBAR_MARGIN: f32 = 12.0;
 const LINES_PER_NOTCH: f32 = 3.0;
 const PIXELS_PER_NOTCH: f32 = 40.0;
+const NO_QUIC: &str = "QUIC (UDP) unavailable — using TCP";
 
 const BUTTONS: [(gpui::MouseButton, MouseButton); 5] = [
     (gpui::MouseButton::Left, MouseButton::Left),
@@ -336,6 +339,7 @@ impl SessionView {
                     ClientEvent::DisplayList(_) => self.restore_display(),
                     ClientEvent::MouseGrabChanged(_) => self.follow_mouse_grab(window, cx),
                     ClientEvent::CursorShape(shape) => self.remote_cursor.receive(shape),
+                    ClientEvent::MediaTransport(_) => self.check_transport(),
                     ClientEvent::ClipboardUpdate(update) => {
                         if let Some(clipboard) = &self.clipboard {
                             clipboard.apply(update);
@@ -371,6 +375,10 @@ impl SessionView {
         let first = self.prefs.is_none();
         if first {
             self.restore_prefs();
+        }
+        // Otherwise the client tells once it has tried.
+        if !host.capabilities.contains(Capabilities::QUIC_MEDIA) {
+            self.check_transport();
         }
         // Another connection, so nothing is in sync yet.
         self.remote_cursor = RemoteCursor::default();
@@ -410,6 +418,8 @@ impl SessionView {
             self.client.send(ClientCommand::SetShowHostCursor(true));
         }
         self.hud.video_codec = prefs.video_codec;
+        // The client has had it since it was started.
+        self.hud.media_transport = prefs.media_transport;
         // A session starts with H.264.
         let codec = prefs.video_codec.resolve(capabilities);
         if codec != VideoCodec::H264 {
@@ -424,6 +434,17 @@ impl SessionView {
         self.muted.store(prefs.audio_muted, Relaxed);
         self.wanted_display = prefs.display_id.clone();
         self.prefs = Some(prefs);
+    }
+
+    /// Tells users who insist on QUIC when it doesn't work.
+    fn check_transport(&mut self) {
+        let missing = self.hud.media_transport == MediaTransportPref::Quic
+            && self.hud.active_transport == MediaTransport::Tcp;
+        if missing {
+            self.notice = Some(NO_QUIC.into());
+        } else if self.notice.as_deref() == Some(NO_QUIC) {
+            self.notice = None;
+        }
     }
 
     fn restore_display(&mut self) {
@@ -934,6 +955,16 @@ impl SessionView {
         cx.notify();
     }
 
+    fn set_media_transport(&mut self, pref: MediaTransportPref, cx: &mut Context<Self>) {
+        self.hud.media_transport = pref;
+        if self.notice.as_deref() == Some(NO_QUIC) {
+            self.notice = None;
+        }
+        self.client.send(ClientCommand::SetMediaTransport(pref));
+        self.change_prefs(|prefs| prefs.media_transport = pref);
+        cx.notify();
+    }
+
     fn send_sas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.client.send(ClientCommand::SendSas);
         self.hud.open_menu = None;
@@ -1210,6 +1241,8 @@ impl SessionView {
             parts.push(format!("{:.0} fps", stats.fps));
             parts.push(format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0));
             parts.push(format!("Codec: {}", codec_label(stats.codec)));
+            let transport = transport_label(self.hud.active_transport);
+            parts.push(format!("Transport: {transport}"));
             parts.push(format!("Encode: {:.1} ms", stats.encode_ms));
         }
         if let Some(rtt) = self.hud.rtt_ms {
@@ -1739,6 +1772,7 @@ impl SessionView {
             items.push(self.follow_row(cx).into_any_element());
         }
         items.push(self.codec_row(cx).into_any_element());
+        items.push(self.transport_row(cx).into_any_element());
         if has(Capabilities::FULL_HOTKEY_CAPTURE) {
             items.push(
                 check_row("hotkeys", "Capture all hotkeys", hud.capture_hotkeys)
@@ -1804,7 +1838,7 @@ impl SessionView {
         items
     }
 
-    fn follow_row(&self, cx: &mut Context<Self>) -> Div {
+    fn follow_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let modes = [
             FollowMode::Off,
             FollowMode::Cursor,
@@ -1821,7 +1855,7 @@ impl SessionView {
         pill_row("Auto-follow", pills)
     }
 
-    fn codec_row(&self, cx: &mut Context<Self>) -> Div {
+    fn codec_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let hevc = self.hud.capabilities.contains(Capabilities::HEVC);
         let prefs = [
             VideoCodecPref::Auto,
@@ -1841,6 +1875,28 @@ impl SessionView {
             }
         });
         pill_row("Video codec", pills)
+    }
+
+    fn transport_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let quic = self.hud.capabilities.contains(Capabilities::QUIC_MEDIA);
+        let prefs = [
+            MediaTransportPref::Auto,
+            MediaTransportPref::Quic,
+            MediaTransportPref::Tcp,
+        ];
+        let pills = prefs.map(|pref| {
+            let label = pref.label();
+            let enabled = quic || pref != MediaTransportPref::Quic;
+            let pill = pill(label, self.hud.media_transport == pref, enabled)
+                .debug_selector(|| format!("transport-{label}"))
+                .aria_label(format!("Transport: {label}"));
+            if enabled {
+                pill.on_click(cx.listener(move |this, _, _, cx| this.set_media_transport(pref, cx)))
+            } else {
+                with_tooltip(pill, "The host doesn't offer QUIC")
+            }
+        });
+        pill_row("Transport", pills)
     }
 
     fn audio_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2083,6 +2139,7 @@ fn connect(
         identity: env.identity.clone(),
         device_name: env.device_name.clone(),
         pinned_cert: target.pinned_cert,
+        media_transport: env.store.load_host_prefs(&target.address).media_transport,
     };
     let decoder = env.decoder.clone();
     let client = IrisClient::connect(&env.runtime, options, events);
@@ -2348,8 +2405,10 @@ fn pill(label: &'static str, on: bool, enabled: bool) -> Stateful<Div> {
         .text_size(px(11.))
 }
 
-fn pill_row(name: &'static str, pills: impl IntoIterator<Item = Stateful<Div>>) -> Div {
+fn pill_row(name: &'static str, pills: impl IntoIterator<Item = Stateful<Div>>) -> Stateful<Div> {
     div()
+        // Rows can have pills with the same label, and so the same ID.
+        .id(name)
         .flex()
         .flex_none()
         .items_center()
@@ -3130,6 +3189,7 @@ mod tests {
             view.toggle_swap_ctrl_cmd(window, cx);
             view.toggle_mute(cx);
             view.set_video_codec(VideoCodecPref::Hevc, cx);
+            view.set_media_transport(MediaTransportPref::Tcp, cx);
             view.hud.collapsed = false;
         });
         click("audio-menu", &mut window);
@@ -3151,6 +3211,7 @@ mod tests {
             show_host_cursor: true,
             swap_ctrl_cmd: true,
             video_codec: VideoCodecPref::Hevc,
+            media_transport: MediaTransportPref::Tcp,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
         // The escape chord is not a choice for the next session.
@@ -3172,6 +3233,7 @@ mod tests {
         }
         view.read_with(&window, |view, _| {
             assert_eq!(view.hud.follow_mode, FollowMode::Cursor);
+            assert_eq!(view.hud.media_transport, MediaTransportPref::Tcp);
             assert_eq!(view.hud.capture_mode(), CaptureMode::HotkeysOnly);
             assert!(!view.hud.auto_game_mode && view.hud.host_audio_muted);
             assert!(view.hud.show_host_cursor && view.keys.swap_ctrl_cmd);
@@ -3575,8 +3637,11 @@ mod tests {
             view.hud.apply(&ClientEvent::Pong { rtt_ms: 4.2 });
             assert_eq!(
                 view.stream_details(),
-                "Desk · 60 fps · 12.3 Mbps · Codec: HEVC · Encode: 1.2 ms · RTT: 4 ms"
+                "Desk · 60 fps · 12.3 Mbps · Codec: HEVC · Transport: TCP · Encode: 1.2 ms · RTT: 4 ms"
             );
+            view.hud
+                .apply(&ClientEvent::MediaTransport(MediaTransport::Quic));
+            assert!(view.stream_details().contains(" · Transport: QUIC · "));
         });
     }
 
@@ -3845,6 +3910,15 @@ mod tests {
             let choose = ClientCommand::SetVideoCodec(codec);
             assert_eq!(commands(&mut receiver), [choose], "{item}");
         }
+        for (item, pref) in [
+            ("transport-TCP", MediaTransportPref::Tcp),
+            ("transport-QUIC", MediaTransportPref::Quic),
+            ("transport-Auto", MediaTransportPref::Auto),
+        ] {
+            click(item, cx);
+            let choose = ClientCommand::SetMediaTransport(pref);
+            assert_eq!(commands(&mut receiver), [choose], "{item}");
+        }
         click("audio-menu", cx);
         for item in ["mute", "host-mute"] {
             click(item, cx);
@@ -3877,6 +3951,26 @@ mod tests {
         click("codec-HEVC", cx);
         let chosen = view.read_with(cx, |view, _| view.hud.video_codec);
         assert_eq!(chosen, VideoCodecPref::Auto);
+        click("transport-QUIC", cx);
+        let chosen = view.read_with(cx, |view, _| view.hud.media_transport);
+        assert_eq!(chosen, MediaTransportPref::Auto);
+    }
+
+    #[gpui::test]
+    fn only_users_who_insist_on_quic_hear_that_it_does_not_work(cx: &mut TestAppContext) {
+        let (view, _receiver, cx) = live_view(None, cx);
+        let (quic, tcp) = (MediaTransport::Quic, MediaTransport::Tcp);
+        for (pref, active, expected) in [
+            (MediaTransportPref::Auto, tcp, None),
+            (MediaTransportPref::Quic, tcp, Some(NO_QUIC)),
+            (MediaTransportPref::Quic, quic, None),
+            (MediaTransportPref::Tcp, tcp, None),
+        ] {
+            view.update(cx, |view, cx| view.set_media_transport(pref, cx));
+            client_event(&view, ClientEvent::MediaTransport(active), cx);
+            let notice = view.read_with(cx, |view, _| view.notice.clone());
+            assert_eq!(notice.as_deref(), expected, "{pref:?} {active:?}");
+        }
     }
 
     #[gpui::test]

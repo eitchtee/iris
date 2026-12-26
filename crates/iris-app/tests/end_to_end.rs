@@ -1,6 +1,6 @@
 //! The app's client, host and file backends talking to each other on this machine.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,18 +9,19 @@ use iris_app::backends::files::HttpFiles;
 use iris_app::backends::host::{HostBridge, HostSettings};
 use iris_app::client::{ClientCommand, ClientEvent, ConnectOptions, IrisClient};
 use iris_app::integration::{FileSession, FileTransferBridge, HostBackendBridge};
-use iris_app::state::{HostEvent, PeerInfo};
+use iris_app::state::{HostEvent, MediaTransportPref, PeerInfo};
 use iris_app::views::files_drawer::{FileEntry, FileTransferEvent, FileTransferRequest, Listing};
 use iris_app::Store;
 use iris_host::trust::{load_or_create_identity, TrustStore};
 use iris_host::{
-    control_ipc, FileAccess, FrameSource, HostBackend, HostConfig, HostServer, SessionPermissions,
-    StubBackend,
+    control_ipc, FileAccess, FrameSource, HostBackend, HostConfig, HostHandle, HostServer,
+    SessionPermissions, StubBackend,
 };
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
-use iris_proto::protocol::{Capabilities, DisplayInfo, VideoCodec};
+use iris_proto::protocol::{Capabilities, DisplayInfo, MediaTransport, VideoCodec};
 use iris_voxl::encoder_trait::hevc_encode_available;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -59,6 +60,7 @@ fn connect(port: u16, identity: &DeviceIdentity) -> (IrisClient, mpsc::Receiver<
         identity: identity.clone(),
         device_name: "laptop".into(),
         pinned_cert: None,
+        media_transport: MediaTransportPref::Auto,
     };
     (
         IrisClient::connect(&Handle::current(), options, sender),
@@ -352,6 +354,133 @@ impl HostBackend for GreyDisplay {
     }
 }
 
+/// Shares [`GreyDisplay`] with a client that is paired already.
+async fn share_grey_display(dir: &std::path::Path, client: &DeviceIdentity) -> HostHandle {
+    load_or_create_identity(dir).unwrap();
+    let trust = TrustStore::load(dir).unwrap();
+    trust.add_trusted(&client.public_key(), "laptop").unwrap();
+    let (pairing, _prompts) = mpsc::channel(1);
+    let mut config = HostConfig::new(dir.into(), pairing);
+    config.bind_addr = (Ipv4Addr::LOCALHOST, 0).into();
+    config.files = FileAccess::Jailed(dir.join("files"));
+    config.backend = Arc::new(GreyDisplay);
+    HostServer::start(config).await.unwrap()
+}
+
+/// Waits until the media has moved to `transport` and 60 more frames have come. Each generation has
+/// to start with a keyframe, and `last`, the generation and time of a frame, must not go back.
+async fn plays_over(
+    events: &mut mpsc::Receiver<ClientEvent>,
+    transport: MediaTransport,
+    last: &mut (u32, u64),
+) {
+    let before = last.0;
+    let (mut moved, mut shown) = (false, 0);
+    while shown < 60 {
+        let event = until!(
+            events,
+            event @ (ClientEvent::VideoFrame(_)
+            | ClientEvent::MediaTransport(_)
+            | ClientEvent::Reconnecting { .. }) => event
+        );
+        match event {
+            ClientEvent::VideoFrame(BinaryFrame::Video {
+                keyframe,
+                display_gen,
+                timestamp_us,
+                ..
+            }) => {
+                let frame = (display_gen, timestamp_us);
+                assert!(frame >= *last, "{frame:?} after {last:?}");
+                assert!(keyframe || display_gen == last.0, "no keyframe");
+                *last = frame;
+                // The host can switch before the client says so.
+                shown += u32::from(moved && display_gen > before);
+            }
+            ClientEvent::MediaTransport(now) if now == transport => moved = true,
+            other => panic!("{other:?} instead of {transport:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_transport_switches_while_the_video_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = DeviceIdentity::generate();
+    let host = share_grey_display(dir.path(), &laptop).await;
+    let (client, mut events) = connect(host.status().bind_addr.port(), &laptop);
+    let mut last = (0, 0);
+    plays_over(&mut events, MediaTransport::Quic, &mut last).await;
+    for (pref, transport) in [
+        (MediaTransportPref::Tcp, MediaTransport::Tcp),
+        (MediaTransportPref::Quic, MediaTransport::Quic),
+        (MediaTransportPref::Tcp, MediaTransport::Tcp),
+        (MediaTransportPref::Auto, MediaTransport::Quic),
+    ] {
+        client.send(ClientCommand::SetMediaTransport(pref));
+        plays_over(&mut events, transport, &mut last).await;
+    }
+    client.send(ClientCommand::Disconnect);
+}
+
+/// Passes TCP connections and one client's UDP packets on to `host`. Aborting the second task
+/// blocks UDP.
+async fn forward(host: SocketAddr) -> (u16, tokio::task::JoinHandle<()>) {
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = tcp.accept().await {
+            let mut server = TcpStream::connect(host).await.unwrap();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+    let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let udp = tokio::spawn(async move {
+        let mut client = None;
+        let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
+        loop {
+            tokio::select! {
+                Ok((length, from)) = front.recv_from(&mut up) => {
+                    client = Some(from);
+                    let _ = back.send_to(&up[..length], host).await;
+                }
+                Ok((length, _)) = back.recv_from(&mut down) => {
+                    if let Some(client) = client {
+                        let _ = front.send_to(&down[..length], client).await;
+                    }
+                }
+            }
+        }
+    });
+    (port, udp)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_takes_over_where_udp_is_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = DeviceIdentity::generate();
+    let host = share_grey_display(dir.path(), &laptop).await;
+    let (port, udp) = forward(host.status().bind_addr).await;
+    let (client, mut events) = connect(port, &laptop);
+    let mut last = (0, 0);
+    plays_over(&mut events, MediaTransport::Quic, &mut last).await;
+
+    // In the middle of the session.
+    udp.abort();
+    plays_over(&mut events, MediaTransport::Tcp, &mut last).await;
+
+    // And from the start.
+    let pref = MediaTransportPref::Quic;
+    client.send(ClientCommand::SetMediaTransport(pref));
+    let retried = until!(events, ClientEvent::MediaTransport(transport) => transport);
+    assert_eq!(retried, MediaTransport::Tcp);
+    until!(events, ClientEvent::VideoFrame(_) => ());
+    client.send(ClientCommand::Disconnect);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_codec_switches_while_the_video_goes_on() {
     if !hevc_encode_available() || !hevc_decode_available() {
@@ -360,15 +489,7 @@ async fn the_codec_switches_while_the_video_goes_on() {
     }
     let dir = tempfile::tempdir().unwrap();
     let laptop = DeviceIdentity::generate();
-    load_or_create_identity(dir.path()).unwrap();
-    let trust = TrustStore::load(dir.path()).unwrap();
-    trust.add_trusted(&laptop.public_key(), "laptop").unwrap();
-    let (pairing, _prompts) = mpsc::channel(1);
-    let mut config = HostConfig::new(dir.path().into(), pairing);
-    config.bind_addr = (Ipv4Addr::LOCALHOST, 0).into();
-    config.files = FileAccess::Jailed(dir.path().join("files"));
-    config.backend = Arc::new(GreyDisplay);
-    let host = HostServer::start(config).await.unwrap();
+    let host = share_grey_display(dir.path(), &laptop).await;
 
     let (client, mut events) = connect(host.status().bind_addr.port(), &laptop);
     let connected = until!(events, ClientEvent::Connected(host) => host);

@@ -9,7 +9,7 @@ use iris_host::ActiveSessionInfo;
 use iris_input_capture::CaptureMode;
 use iris_proto::auth::{DeviceId, DeviceIdentity};
 use iris_proto::protocol::{
-    Capabilities, DesktopState, DisplayInfo, FollowMode, InputMode, VideoCodec,
+    Capabilities, DesktopState, DisplayInfo, FollowMode, InputMode, MediaTransport, VideoCodec,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -97,6 +97,35 @@ pub fn codec_label(codec: VideoCodec) -> &'static str {
     }
 }
 
+/// How the user wants video and sound to travel from a host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaTransportPref {
+    /// QUIC where it works.
+    #[default]
+    Auto,
+    /// The same, but the user hears of it where it doesn't.
+    Quic,
+    Tcp,
+}
+
+impl MediaTransportPref {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Quic => transport_label(MediaTransport::Quic),
+            Self::Tcp => transport_label(MediaTransport::Tcp),
+        }
+    }
+}
+
+pub fn transport_label(transport: MediaTransport) -> &'static str {
+    match transport {
+        MediaTransport::Quic => "QUIC",
+        MediaTransport::Tcp => "TCP",
+    }
+}
+
 /// What the user last chose in sessions with one host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -122,6 +151,8 @@ pub struct HostSessionPrefs {
     pub swap_ctrl_cmd: bool,
     #[serde(default)]
     pub video_codec: VideoCodecPref,
+    #[serde(default)]
+    pub media_transport: MediaTransportPref,
 }
 
 impl Default for HostSessionPrefs {
@@ -138,6 +169,7 @@ impl Default for HostSessionPrefs {
             show_host_cursor: false,
             swap_ctrl_cmd: false,
             video_codec: VideoCodecPref::Auto,
+            media_transport: MediaTransportPref::Auto,
         }
     }
 }
@@ -361,6 +393,9 @@ pub struct SessionHudState {
     pub host_audio_muted: bool,
     pub show_host_cursor: bool,
     pub video_codec: VideoCodecPref,
+    pub media_transport: MediaTransportPref,
+    /// What carries the media now.
+    pub active_transport: MediaTransport,
     /// Whether game mode follows `host_mouse_grabbed`.
     pub auto_game_mode: bool,
     /// Whether a game on the host has taken the mouse for itself.
@@ -401,6 +436,8 @@ impl Default for SessionHudState {
             host_audio_muted: false,
             show_host_cursor: false,
             video_codec: VideoCodecPref::Auto,
+            media_transport: MediaTransportPref::Auto,
+            active_transport: MediaTransport::Tcp,
             auto_game_mode: true,
             host_mouse_grabbed: false,
             auto_grab_suppressed: false,
@@ -420,7 +457,9 @@ impl SessionHudState {
                 self.capabilities = host.capabilities;
                 // The host tells only of changes from this.
                 self.host_mouse_grabbed = false;
+                self.active_transport = MediaTransport::Tcp;
             }
+            ClientEvent::MediaTransport(transport) => self.active_transport = *transport,
             ClientEvent::MouseGrabChanged(grabbed) => {
                 self.host_mouse_grabbed = *grabbed;
                 self.suppressed_grab_ended |= !*grabbed;
@@ -841,6 +880,22 @@ mod tests {
         );
         assert!(!expected.fullscreen && !expected.show_host_cursor && !expected.swap_ctrl_cmd);
         assert_eq!(expected.video_codec, VideoCodecPref::Auto);
+        assert_eq!(expected.media_transport, MediaTransportPref::Auto);
+    }
+
+    #[test]
+    fn saved_transports_keep_their_names() {
+        for (pref, name) in [
+            (MediaTransportPref::Auto, "auto"),
+            (MediaTransportPref::Quic, "quic"),
+            (MediaTransportPref::Tcp, "tcp"),
+        ] {
+            let saved = serde_json::json!({ "media_transport": name });
+            let prefs: HostSessionPrefs = serde_json::from_value(saved).unwrap();
+            assert_eq!(prefs.media_transport, pref);
+            let saved = serde_json::to_value(&prefs).unwrap();
+            assert_eq!(saved["media_transport"], name);
+        }
     }
 
     #[test]
@@ -875,6 +930,7 @@ mod tests {
             show_host_cursor: true,
             swap_ctrl_cmd: true,
             video_codec: VideoCodecPref::Hevc,
+            media_transport: MediaTransportPref::Tcp,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();
         assert_eq!(store.load_host_prefs("a:1"), prefs);

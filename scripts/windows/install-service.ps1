@@ -119,9 +119,11 @@ Assert-ExitCode 'Setting the recovery actions'
 sc.exe failureflag $name 1 | Out-Null
 Assert-ExitCode 'Setting the recovery flag'
 
-Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-New-NetFirewallRule -Name $name -DisplayName 'Iris Host' -Direction Inbound -Action Allow `
-    -Protocol TCP -LocalPort $Port -Program $exe -Profile Domain, Private | Out-Null
+foreach ($rule in @{ Name = $name; Protocol = 'TCP' }, @{ Name = "$name-UDP"; Protocol = 'UDP' }) {
+    Get-NetFirewallRule -Name $rule.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    New-NetFirewallRule @rule -DisplayName 'Iris Host' -Direction Inbound -Action Allow `
+        -LocalPort $Port -Program $exe -Profile Domain, Private | Out-Null
+}
 
 if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
     Write-Warning "Another program listens on port $Port. The service keeps retrying until it stops; if it is the Iris app, turn off sharing there."

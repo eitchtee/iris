@@ -2,7 +2,8 @@
 //! message loop.
 
 use std::future::pending;
-use std::net::Ipv6Addr;
+use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::{interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::{self, http::uri::Authority, Message};
@@ -30,7 +32,8 @@ use tokio_tungstenite::{
 
 use crate::backends::decoder::hevc_decode_available;
 use crate::clipboard::ClipboardUpdate;
-use crate::state::{StreamStats, DEFAULT_PORT};
+use crate::quic::{self, QuicLink};
+use crate::state::{MediaTransportPref, StreamStats, DEFAULT_PORT};
 
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,9 +41,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const MAX_RETRY: Duration = Duration::from_secs(5);
-const PING_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// The host answers every ping, so this much silence means the link is gone.
-const SILENCE_LIMIT: Duration = Duration::from_secs(4);
+pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(4);
 
 /// Besides [`Capabilities::HEVC`], which depends on the computer.
 const CAPABILITIES: Capabilities = Capabilities(
@@ -55,7 +58,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::AUDIO.0
         | Capabilities::HOST_AUDIO_MUTE.0
         | Capabilities::HOST_CURSOR.0
-        | Capabilities::CURSOR_SHAPE.0,
+        | Capabilities::CURSOR_SHAPE.0
+        | Capabilities::QUIC_MEDIA.0,
 );
 
 #[derive(Debug, Clone)]
@@ -66,6 +70,8 @@ pub struct ConnectOptions {
     pub device_name: String,
     /// Certificate trusted earlier. `None` trusts whichever one the host presents.
     pub pinned_cert: Option<[u8; 32]>,
+    /// Until [`ClientCommand::SetMediaTransport`] changes it.
+    pub media_transport: MediaTransportPref,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +108,9 @@ pub enum ClientEvent {
     MouseGrabChanged(bool),
     /// What the host's cursor looks like now.
     CursorShape(CursorShape),
+    /// What carries the media from now on. A connection starts with TCP. TCP again without the user
+    /// having chosen it means that QUIC doesn't work.
+    MediaTransport(MediaTransport),
     /// The link was lost. `Connected` follows once a retry succeeds.
     Reconnecting {
         /// Counts from 1 for each loss.
@@ -134,6 +143,8 @@ pub enum ClientCommand {
     SetShowHostCursor(bool),
     /// Not sent to hosts without [`Capabilities::HEVC`].
     SetVideoCodec(VideoCodec),
+    /// Applies at once. Hosts without [`Capabilities::QUIC_MEDIA`] stay with TCP.
+    SetMediaTransport(MediaTransportPref),
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -232,8 +243,8 @@ impl IrisClient {
     }
 
     /// Commands sent before `Connected` or after the end are ignored. While reconnecting, only
-    /// the choice of display, follow mode, input mode, muted host speakers, host cursor and codec is
-    /// kept.
+    /// the choice of display, follow mode, input mode, muted host speakers, host cursor, codec and
+    /// transport is kept.
     pub fn send(&self, command: ClientCommand) {
         let _ = self.commands.send(command);
     }
@@ -254,6 +265,8 @@ struct Choices {
     host_audio_muted: Option<bool>,
     show_host_cursor: Option<bool>,
     video_codec: Option<VideoCodec>,
+    /// Followed by [`quic::run`].
+    media_transport: watch::Sender<MediaTransportPref>,
 }
 
 impl Choices {
@@ -265,6 +278,9 @@ impl Choices {
             ClientCommand::SetHostAudioMute(muted) => self.host_audio_muted = Some(*muted),
             ClientCommand::SetShowHostCursor(show) => self.show_host_cursor = Some(*show),
             ClientCommand::SetVideoCodec(codec) => self.video_codec = Some(*codec),
+            ClientCommand::SetMediaTransport(pref) => {
+                self.media_transport.send_replace(*pref);
+            }
             _ => {}
         }
     }
@@ -292,30 +308,39 @@ async fn run(
     mut commands: UnboundedReceiver<ClientCommand>,
 ) -> Result<(), ClientError> {
     let mut ignored = Choices::default();
-    let (mut socket, mut host) = tokio::select! {
+    let (mut socket, mut host, mut link) = tokio::select! {
         connection = handshake(&options, events, false) => {
-            let (socket, host, cert_sha256) = connection?;
+            let (socket, host, cert_sha256, link) = connection?;
             // Whatever answers after a loss must be this same host.
             options.pinned_cert = Some(cert_sha256);
-            (socket, host)
+            (socket, host, link)
         }
         () = cancelled(&mut commands, &mut ignored) => return Ok(()),
     };
-    let mut choices = Choices::default();
+    let mut choices = Choices {
+        media_transport: watch::Sender::new(options.media_transport),
+        ..Default::default()
+    };
     loop {
         let started = Instant::now();
         let (sink, stream) = socket.split();
+        let newest = Newest::default();
+        let active = watch::Sender::new(None);
+        let transport = choices.media_transport.subscribe();
         let result = tokio::select! {
             // First, because it knows whether the host ended the session on purpose.
             biased;
-            result = read_loop(stream, events, started) => result,
-            result = write_loop(sink, host, &mut commands, &mut choices, started) => result,
+            result = read_loop(stream, events, &newest, started) => result,
+            result = write_loop(sink, host, &mut commands, &mut choices, &active, started) => {
+                result
+            }
+            () = quic::run(link, transport, &active, &newest, events) => unreachable!(),
         };
         let Err(mut error) = result else {
             return Ok(());
         };
         let mut attempt = 0;
-        (socket, host) = loop {
+        (socket, host, link) = loop {
             if !error.is_link_loss() {
                 return Err(error);
             }
@@ -330,7 +355,7 @@ async fn run(
             };
             tokio::select! {
                 connection = retry => match connection {
-                    Ok((socket, host, _)) => break (socket, host),
+                    Ok((socket, host, _, link)) => break (socket, host, link),
                     Err(failure) => error = failure,
                 },
                 () = cancelled(&mut commands, &mut choices) => return Ok(()),
@@ -356,12 +381,13 @@ async fn cancelled(commands: &mut UnboundedReceiver<ClientCommand>, choices: &mu
     }
 }
 
-/// Returns the authenticated connection, what the host supports and the hash of its certificate.
+/// Returns the authenticated connection, what the host supports, the hash of its certificate, and
+/// where to attach QUIC if the host takes it.
 async fn handshake(
     options: &ConnectOptions,
     events: &mpsc::Sender<ClientEvent>,
     reconnecting: bool,
-) -> Result<(Socket, Capabilities, [u8; 32]), ClientError> {
+) -> Result<(Socket, Capabilities, [u8; 32], Option<QuicLink>), ClientError> {
     // The first look takes a while, so it goes on while the connection is made.
     let hevc = spawn_blocking(hevc_decode_available);
     let verifier = Arc::new(PinnedCert::new(options.pinned_cert));
@@ -437,6 +463,11 @@ async fn handshake(
     if status != AuthStatus::Accepted {
         return Err(ClientError::Rejected);
     }
+    let link = QuicLink::new(
+        peer_address(&socket).filter(|_| host.capabilities.contains(Capabilities::QUIC_MEDIA)),
+        cert_sha256,
+        session_token.as_deref(),
+    );
     let _ = events
         .send(ClientEvent::Connected(ConnectedHost {
             name: host.device_name,
@@ -446,7 +477,30 @@ async fn handshake(
             session_token,
         }))
         .await;
-    Ok((socket, host.capabilities, cert_sha256))
+    Ok((socket, host.capabilities, cert_sha256, link))
+}
+
+/// Where the name of the host led, so that QUIC reaches the same machine.
+fn peer_address(socket: &Socket) -> Option<SocketAddr> {
+    match socket.get_ref() {
+        MaybeTlsStream::Rustls(tls) => tls.get_ref().0.peer_addr().ok(),
+        _ => None,
+    }
+}
+
+/// The highest `display_gen` that has arrived on either transport.
+#[derive(Default)]
+pub(crate) struct Newest(AtomicU32);
+
+impl Newest {
+    /// Whether to show this video frame. Every switch of the transport starts a generation, so what
+    /// the transport before still delivers is older.
+    pub fn admits(&self, frame: &BinaryFrame) -> bool {
+        let BinaryFrame::Video { display_gen, .. } = frame else {
+            return true;
+        };
+        self.0.fetch_max(*display_gen, Ordering::Relaxed) <= *display_gen
+    }
 }
 
 fn auth_result(message: ControlMessage) -> Result<(AuthStatus, Option<String>), ClientError> {
@@ -501,6 +555,7 @@ where
 async fn read_loop<S>(
     mut stream: S,
     events: &mpsc::Sender<ClientEvent>,
+    newest: &Newest,
     started: Instant,
 ) -> Result<(), ClientError>
 where
@@ -514,6 +569,7 @@ where
             .ok_or(ClientError::Closed)??;
         let event = match message {
             Message::Binary(data) => match BinaryFrame::decode(data)? {
+                frame if !newest.admits(&frame) => continue,
                 frame @ BinaryFrame::Video { .. } => ClientEvent::VideoFrame(frame),
                 BinaryFrame::Audio { data, .. } => ClientEvent::AudioPacket(data),
                 _ => continue,
@@ -567,7 +623,11 @@ where
 
 /// Hosts hang up at messages they don't know.
 fn understands(host: Capabilities, command: &ClientCommand) -> bool {
-    !matches!(command, ClientCommand::SetVideoCodec(_)) || host.contains(Capabilities::HEVC)
+    match command {
+        ClientCommand::SetVideoCodec(_) => host.contains(Capabilities::HEVC),
+        ClientCommand::SetMediaTransport(_) => host.contains(Capabilities::QUIC_MEDIA),
+        _ => true,
+    }
 }
 
 async fn write_loop<S>(
@@ -575,6 +635,7 @@ async fn write_loop<S>(
     host: Capabilities,
     commands: &mut UnboundedReceiver<ClientCommand>,
     choices: &mut Choices,
+    quic: &watch::Sender<Option<quinn::Connection>>,
     started: Instant,
 ) -> Result<(), ClientError>
 where
@@ -597,7 +658,16 @@ where
                     if !understands(host, &command) {
                         continue;
                     }
-                    encode(command)?
+                    // The next movement makes up for a lost one. Nothing would for a lost key.
+                    let expendable = matches!(command, ClientCommand::SendRawMouse { .. });
+                    match (encode(command)?, &*quic.borrow()) {
+                        (Message::Binary(data), Some(connection))
+                            if expendable && connection.send_datagram(data.clone()).is_ok() =>
+                        {
+                            continue;
+                        }
+                        (message, _) => message,
+                    }
                 }
             },
             _ = pings.tick() => text(&ControlMessage::Ping { client_ts_us: micros(started) })?,
@@ -634,6 +704,12 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SetHostAudioMute(muted) => ControlMessage::SetHostAudioMute { muted },
         ClientCommand::SetShowHostCursor(show) => ControlMessage::SetShowHostCursor { show },
         ClientCommand::SetVideoCodec(codec) => ControlMessage::SetVideoCodec { codec },
+        ClientCommand::SetMediaTransport(pref) => ControlMessage::SetMediaTransport {
+            transport: match pref {
+                MediaTransportPref::Tcp => MediaTransport::Tcp,
+                MediaTransportPref::Auto | MediaTransportPref::Quic => MediaTransport::Quic,
+            },
+        },
         ClientCommand::SendClipboard(update) => ControlMessage::ClipboardUpdate {
             sequence: update.sequence,
             content_hash: update.content_hash,
@@ -784,6 +860,7 @@ mod tests {
                 identity: DeviceIdentity::generate(),
                 device_name: "laptop".into(),
                 pinned_cert,
+                media_transport: MediaTransportPref::Quic,
             };
             let client = IrisClient::connect(&Handle::current(), options, sender);
             (client, events)
@@ -1111,7 +1188,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_hosts_with_hevc_are_asked_for_a_codec() {
+    async fn hosts_are_asked_only_for_what_they_know() {
         let mut host = TestHost::start().await;
         let ask = ControlMessage::SetVideoCodec {
             codec: VideoCodec::Hevc,
@@ -1120,6 +1197,8 @@ mod tests {
         let (client, mut events) = host.connect(None);
         let mut socket = host.admit(&mut events).await;
         client.send(ClientCommand::SetVideoCodec(VideoCodec::Hevc));
+        let tcp = ClientCommand::SetMediaTransport(MediaTransportPref::Tcp);
+        client.send(tcp);
         client.send(ClientCommand::RequestKeyframe);
         assert_eq!(heard(&mut socket).await, text(&keyframe).unwrap());
 
@@ -1159,11 +1238,13 @@ mod tests {
         });
         let (_sender, mut commands) = mpsc::unbounded_channel();
         let mut choices = Choices::default();
+        let quic = watch::Sender::new(None);
         let write = write_loop(
             Box::pin(stuck),
             Capabilities::default(),
             &mut commands,
             &mut choices,
+            &quic,
             Instant::now(),
         );
         let result = timeout(Duration::from_secs(5), write).await.unwrap();

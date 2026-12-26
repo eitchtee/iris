@@ -8,6 +8,11 @@ use crate::hid::HidUsage;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// ALPN protocol of the optional QUIC connection.
+pub const QUIC_ALPN: &[u8] = b"iris-media-1";
+/// What the host answers on QUIC once it has accepted the session token.
+pub const QUIC_ATTACHED: &[u8] = b"ok";
+
 /// Feature bits. Unknown bits are kept, so newer peers can still connect.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -30,6 +35,9 @@ impl Capabilities {
     /// The host can encode HEVC, for clients that ask with [`ControlMessage::SetVideoCodec`]. Clients
     /// set it if they can decode it.
     pub const HEVC: Self = Self(1 << 13);
+    /// Video, sound and mouse movement can also go over QUIC, on the UDP port with the number of the
+    /// TCP one.
+    pub const QUIC_MEDIA: Self = Self(1 << 14);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -113,6 +121,11 @@ pub enum ControlMessage {
     /// frame says which one it really has.
     SetVideoCodec {
         codec: VideoCodec,
+    },
+    /// `Tcp` ends the QUIC connection. `Quic` changes nothing, because attaching one is enough. Only
+    /// for hosts with [`Capabilities::QUIC_MEDIA`].
+    SetMediaTransport {
+        transport: MediaTransport,
     },
 
     SetInputMode {
@@ -328,6 +341,16 @@ pub enum VideoCodec {
     Av1,
 }
 
+/// What carries video and sound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaTransport {
+    /// The WebSocket.
+    #[default]
+    Tcp,
+    Quic,
+}
+
 /// Bytes as standard padded base64, checking the length of fixed-size arrays.
 mod base64_bytes {
     use base64::{prelude::BASE64_STANDARD, Engine};
@@ -429,6 +452,18 @@ mod tests {
                     codec: VideoCodec::Hevc,
                 },
                 json!({"type": "set_video_codec", "codec": "hevc"}),
+            ),
+            (
+                ControlMessage::SetMediaTransport {
+                    transport: MediaTransport::Tcp,
+                },
+                json!({"type": "set_media_transport", "transport": "tcp"}),
+            ),
+            (
+                ControlMessage::SetMediaTransport {
+                    transport: MediaTransport::Quic,
+                },
+                json!({"type": "set_media_transport", "transport": "quic"}),
             ),
             (
                 ControlMessage::RequestKeyframe,

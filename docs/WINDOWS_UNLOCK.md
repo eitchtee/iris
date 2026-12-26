@@ -92,7 +92,7 @@ Only the console session is shared, not Remote Desktop sessions.
 - Never install the service with `--auto-approve-pairing`.
 - The installer sets `SoftwareSASGeneration` to 3, which lets every service and accessibility program
   send Ctrl+Alt+Del, not only Iris. A group policy from your organization can override it.
-- The firewall rule covers this program and port, on private and domain networks only.
+- The firewall rules cover this program and port, TCP and UDP, on private and domain networks only.
 
 ## Problems
 

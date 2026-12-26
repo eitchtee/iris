@@ -2,6 +2,7 @@
 
 use std::{path::Path, sync::Arc};
 
+use iris_proto::protocol::QUIC_ALPN;
 use tokio_rustls::rustls::{
     self,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
@@ -11,6 +12,7 @@ use crate::{storage, HostError};
 
 pub struct TlsIdentity {
     pub(crate) config: Arc<rustls::ServerConfig>,
+    pub(crate) quic_config: rustls::ServerConfig,
     pub fingerprint: String,
 }
 
@@ -47,8 +49,11 @@ pub fn load_or_create(data_dir: &Path, extra_hosts: &[String]) -> Result<TlsIden
         .map_err(|e| corrupt(e.to_string()))?;
     // WebSockets are opened over HTTP/1.1.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut quic_config = config.clone();
+    quic_config.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     Ok(TlsIdentity {
         config: Arc::new(config),
+        quic_config,
         fingerprint,
     })
 }

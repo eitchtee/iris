@@ -9,6 +9,7 @@ pub mod control_ipc;
 pub mod discovery;
 mod error;
 mod files;
+mod quic;
 pub mod self_install;
 pub mod server;
 mod session;

@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-Stops and removes IrisHostService, its program and its firewall rule.
+Stops and removes IrisHostService, its program and its firewall rules.
 
 .DESCRIPTION
 %ProgramData%\Iris, with the service's pairings and shared files, is kept, and so is the
@@ -19,7 +19,7 @@ if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
     sc.exe delete $name | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Removing the service failed with exit code $LASTEXITCODE" }
 }
-Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+Get-NetFirewallRule -Name $name, "$name-UDP" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 $exe = "$env:ProgramFiles\Iris\iris-host.exe"
 if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe }
 

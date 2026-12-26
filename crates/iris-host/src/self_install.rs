@@ -143,7 +143,7 @@ mod platform {
         win_service::{query_service_status, SERVICE_NAME},
     };
 
-    /// Also of the rule that `install-service.ps1` makes.
+    /// Also of the rules that `install-service.ps1` makes.
     const FIREWALL_RULE: &str = "name=Iris Host";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const STOP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -254,7 +254,7 @@ mod platform {
             .map_err(describe("starting the service"))
     }
 
-    /// Removes the service, its program and its firewall rule. Needs administrator rights.
+    /// Removes the service, its program and its firewall rules. Needs administrator rights.
     ///
     /// Keeps `%ProgramData%\Iris`, with pairings and shared files, and the policy that lets
     /// services send Ctrl+Alt+Del, which other programs may rely on.
@@ -545,19 +545,23 @@ mod platform {
     }
 
     fn allow_in_firewall(exe: &Path) -> Result<(), String> {
-        // Rules with the same name add up.
+        // Rules with the same name add up, and are deleted together.
         let _ = firewall(&["delete", "rule", FIREWALL_RULE]);
-        firewall(&[
-            "add",
-            "rule",
-            FIREWALL_RULE,
-            "dir=in",
-            "action=allow",
-            "protocol=TCP",
-            &format!("localport={}", Options::default().port),
-            &format!("program={}", exe.display()),
-            "profile=domain,private",
-        ])
+        // A rule for a port needs a protocol.
+        for protocol in ["protocol=TCP", "protocol=UDP"] {
+            firewall(&[
+                "add",
+                "rule",
+                FIREWALL_RULE,
+                "dir=in",
+                "action=allow",
+                protocol,
+                &format!("localport={}", Options::default().port),
+                &format!("program={}", exe.display()),
+                "profile=domain,private",
+            ])?;
+        }
+        Ok(())
     }
 
     fn firewall(args: &[&str]) -> Result<(), String> {

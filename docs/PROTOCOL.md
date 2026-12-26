@@ -6,7 +6,8 @@ controlled) and a **client**.
 - **Text messages** are JSON control messages (`iris_proto::protocol::ControlMessage`).
 - **Binary messages** are media and high-rate input (`iris_proto::frame::BinaryFrame`).
 
-Each WebSocket message holds exactly one control message or frame.
+Each WebSocket message holds exactly one control message or frame. Frames can also take an optional
+[QUIC connection](#quic-media).
 
 ## Control messages
 
@@ -24,7 +25,7 @@ from the two peers cannot be compared directly.
 | Group | Client → host | Host → client | Either way |
 | --- | --- | --- | --- |
 | Session | `client_hello`, `auth_response`, `pair_request` | `server_hello`, `auth_challenge`, `pair_decision`, `auth_result` | |
-| Displays | `select_display`, `set_follow_mode`, `set_show_host_cursor`, `request_keyframe`, `set_video_codec` | `display_list`, `display_changed`, `cursor_shape` | |
+| Displays | `select_display`, `set_follow_mode`, `set_show_host_cursor`, `request_keyframe`, `set_video_codec`, `set_media_transport` | `display_list`, `display_changed`, `cursor_shape` | |
 | Input | `set_input_mode`, `input_event` | | |
 | Clipboard | | | `clipboard_update` |
 | Audio | `set_host_audio_mute` | | |
@@ -60,7 +61,7 @@ The host verifies the signature with the key from `client_hello` before anything
 
 - Invalid signature: `rejected`, then close.
 - Valid signature from a paired key: `accepted`. This message also carries `session_token`,
-  which authorizes [file transfer](#file-transfer). The other statuses leave the field out.
+  which authorizes [file transfer](#file-transfer) and [QUIC](#quic-media). The other statuses leave the field out.
 - Valid signature from an unknown key: `pairing_required`. The client may then send
   `pair_request`. The host shows its user the client's name and device ID. If the user
   accepts, the host stores the client's full public key.
@@ -104,11 +105,12 @@ Unknown bits are ignored.
 | 11 | `HOST_CURSOR` (see [Host cursor](#host-cursor)) |
 | 12 | `CURSOR_SHAPE` (see [Cursor shape](#cursor-shape)) |
 | 13 | `HEVC` (see [Video codec](#video-codec)) |
+| 14 | `QUIC_MEDIA` (see [QUIC media](#quic-media)) |
 
 ## Binary frames
 
 Integers are big-endian. The first byte is the frame type. "Rest" runs to the end of the
-WebSocket message.
+WebSocket message, QUIC stream or datagram.
 
 | Type | Frame | Layout after the type byte |
 | --- | --- | --- |
@@ -123,6 +125,42 @@ must be zero.
 
 Decoders reject unknown types, short headers, reserved flag bits, other `down` values, and
 extra bytes after the fixed-size frames `0x04` and `0x05`.
+
+## QUIC media
+
+A client can attach one QUIC connection to its session. It then carries the binary frames, and the
+WebSocket everything else. Hosts that set `QUIC_MEDIA` listen on the UDP port with the same number
+as the TCP one. A host that can't have that port leaves the bit out.
+
+1. The client connects with ALPN `iris-media-1`. The host presents the same certificate as on TCP,
+   and the client must check that.
+2. The client opens a bidirectional stream, sends the `session_token` from `accepted` as it is, and
+   finishes the stream. It has 5 seconds for all of this.
+3. The host answers `ok` and finishes the stream too. If no session has the token, it closes the
+   connection with error code 1.
+
+A new connection replaces the one before. Attaching and detaching both start a new generation, so
+that the video goes on with a keyframe on the other transport. Clients drop video of older
+generations, which can still arrive on the transport before.
+
+| Frame | Sent as |
+| --- | --- |
+| Video | A unidirectional stream for each frame, opened in the order of the frames |
+| Audio | A datagram, or a unidirectional stream if it is too large for one. PCM always is |
+| Relative mouse move, microphone | A datagram, or a unidirectional stream |
+| Raw key | The WebSocket, because nothing makes up for a lost key. Hosts also take it over QUIC |
+
+Clients read all streams at the same time. Each picture builds on the one before, so they decode
+video in the order of the stream IDs, except that a keyframe doesn't wait for earlier streams and
+makes those obsolete. Sound never waits for video.
+
+`set_media_transport` has a `transport`, `tcp` or `quic`. With `tcp`, the host closes the QUIC
+connection. `quic` changes nothing, because attaching is enough. Clients send it only to hosts that
+set `QUIC_MEDIA`.
+
+When the QUIC connection ends for any reason, the host goes on over the WebSocket at once. Both
+peers send keepalives, and clients should set an idle timeout of a few seconds: until it has passed,
+a network that starts to drop UDP freezes the picture.
 
 ## Input modes
 

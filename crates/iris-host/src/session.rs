@@ -21,7 +21,8 @@ use iris_proto::{
     frame::BinaryFrame,
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DesktopState,
-        DisplayInfo, FollowMode, InputEvent, InputMode, ServerHello, VideoCodec, PROTOCOL_VERSION,
+        DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, ServerHello, VideoCodec,
+        PROTOCOL_VERSION,
     },
 };
 use iris_voxl::{
@@ -39,7 +40,7 @@ use tokio::{
 };
 
 use crate::{
-    clean_name,
+    clean_name, quic,
     server::{Host, Live},
     ActiveSessionInfo, CapturedFrame, HostBackend, HostSessionEvent, PairingPrompt,
     SessionPermissions,
@@ -51,7 +52,7 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const PERSON_TIMEOUT: Duration = Duration::from_secs(120);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// Clients answer pings, so one that is silent for this long is gone.
-const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often displays, the desktop and the pairing are checked.
 const TICK: Duration = Duration::from_millis(500);
 /// How often the cursor and the active window are looked up while following them.
@@ -148,7 +149,12 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
         device_name: host.device_name.clone(),
         capabilities: host.backend.capabilities()
             | Capabilities::MULTI_MONITOR
-            | Capabilities::FILE_TRANSFER,
+            | Capabilities::FILE_TRANSFER
+            | if host.quic {
+                Capabilities::QUIC_MEDIA
+            } else {
+                Capabilities::default()
+            },
     });
     send(socket, &hello).await?;
     if client.protocol_version != PROTOCOL_VERSION {
@@ -238,18 +244,28 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
         .then(|| host.backend.audio())
         .flatten();
     let (permissions, mut allowed) = watch::channel(SessionPermissions::default());
+    let (attach, mut attached) = mpsc::channel(1);
+    let (quic_input, mut quic_inputs) = mpsc::channel(64);
+    let mut clipboard = host.backend.clipboard();
+    let mut session = Session::new(
+        host.clone(),
+        client,
+        out,
+        video,
+        generation.clone(),
+        permissions,
+        attach,
+    );
     let sending = write(
         sink,
         out_rx,
         audio,
         video_rx,
-        generation.clone(),
+        generation,
         allowed.clone(),
+        session.route.subscribe(),
     );
     let writer = tokio::spawn(sending);
-
-    let mut clipboard = host.backend.clipboard();
-    let mut session = Session::new(host.clone(), client, out, video, generation, permissions);
     let why: Result<(), Ended> = async {
         session.start()?;
         let mut tick = interval(TICK);
@@ -270,8 +286,18 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
             .contains(Capabilities::CURSOR_SHAPE);
         let mut heard = Instant::now();
         loop {
+            let quic = session.route.borrow().quic.clone();
             tokio::select! {
                 _ = host.cancel.cancelled() => return Err("the host is stopping".into()),
+                Some(connection) = attached.recv() => {
+                    tokio::spawn(quic::read(connection.clone(), quic_input.clone()));
+                    session.take_route(Some(connection))?;
+                }
+                Some(why) = async { Some(quic.as_ref()?.closed().await) } => {
+                    log::info!("media goes back to TCP: {why}");
+                    session.detach_quic()?;
+                }
+                Some(frame) = quic_inputs.recv() => session.receive(Message::Binary(frame))?,
                 changed = allowed.changed() => {
                     changed.map_err(|_| "disconnected by the user")?;
                     session.permissions_changed();
@@ -325,6 +351,8 @@ async fn copied(clipboard: &mut watch::Receiver<Option<ClipboardContent>>) -> Cl
 
 /// Sends control messages before video, so that a `display_changed` precedes its frames. Sound goes
 /// before video too, because gaps in it are heard.
+///
+/// While there is a QUIC connection, it takes the sound and video. The WebSocket never waits for it.
 async fn write(
     mut sink: SplitSink<WebSocket, Message>,
     mut out: mpsc::Receiver<String>,
@@ -332,9 +360,13 @@ async fn write(
     mut video: mpsc::Receiver<BinaryFrame>,
     generation: Arc<AtomicU32>,
     allowed: watch::Receiver<SessionPermissions>,
+    route: watch::Receiver<Route>,
 ) {
     let mut ping = interval(PING_INTERVAL);
     let mut buffer = BytesMut::new();
+    // What QUIC has no room for yet. No more is taken meanwhile, which slows the encoder down.
+    let mut quic_audio = None;
+    let mut quic_video = None;
     loop {
         let message = tokio::select! {
             biased;
@@ -343,23 +375,44 @@ async fn write(
                 None => break,
             },
             _ = ping.tick() => Message::Ping(Default::default()),
-            Some(frame) = async { audio.as_mut()?.recv().await } => {
+            Some(()) = async { quic_audio.as_mut()?.await; Some(()) } => {
+                quic_audio = None;
+                continue;
+            }
+            Some(()) = async { quic_video.as_mut()?.await; Some(()) } => {
+                quic_video = None;
+                continue;
+            }
+            Some(frame) = async { audio.as_mut()?.recv().await }, if quic_audio.is_none() => {
                 // Still taken, so that none of it is left over for later.
                 if !allowed.borrow().audio {
                     continue;
                 }
                 frame.encode(&mut buffer);
-                Message::Binary(buffer.split().freeze())
+                let data = buffer.split().freeze();
+                if let Some(connection) = route.borrow().quic.clone() {
+                    quic_audio = Some(Box::pin(quic::send_audio(connection, data)));
+                    continue;
+                }
+                Message::Binary(data)
             }
-            Some(frame) = video.recv() => {
-                // Left over from the display before a switch.
+            Some(frame) = video.recv(), if quic_video.is_none() => {
+                // First, because the generation moves on after the route.
+                let current = generation.load(Ordering::Acquire);
+                let Route { quic, since } = route.borrow().clone();
+                // Left over from the display before a switch, or from the other route.
                 if matches!(frame, BinaryFrame::Video { display_gen, .. }
-                    if display_gen != generation.load(Ordering::Relaxed))
+                    if display_gen != current || display_gen < since)
                 {
                     continue;
                 }
                 frame.encode(&mut buffer);
-                Message::Binary(buffer.split().freeze())
+                let data = buffer.split().freeze();
+                if let Some(connection) = quic {
+                    quic_video = Some(Box::pin(quic::send_video(connection, data)));
+                    continue;
+                }
+                Message::Binary(data)
             }
         };
         if sink.send(message).await.is_err() {
@@ -367,6 +420,16 @@ async fn write(
         }
     }
     let _ = sink.close().await;
+}
+
+/// How media gets to the client.
+#[derive(Clone, Default)]
+struct Route {
+    /// Carries it instead of the WebSocket.
+    quic: Option<quinn::Connection>,
+    /// The generation that goes this way first. Its keyframe must not take another way than the
+    /// frames after it.
+    since: u32,
 }
 
 /// What a stream shows from now on.
@@ -394,6 +457,7 @@ struct Session {
     token: String,
     out: mpsc::Sender<String>,
     video: mpsc::Sender<BinaryFrame>,
+    route: watch::Sender<Route>,
     /// `display_gen` of the current picture. Frames from before it moved on are dropped.
     generation: Arc<AtomicU32>,
     /// As last sent.
@@ -419,6 +483,9 @@ struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(connection) = self.route.send_replace(Route::default()).quic {
+            connection.close(0u32.into(), b"");
+        }
         self.release_all();
         // Still locked while unmuting, so that this can't undo what a new session asks for.
         let mut live = self.host.live.lock();
@@ -438,6 +505,7 @@ impl Session {
         video: mpsc::Sender<BinaryFrame>,
         generation: Arc<AtomicU32>,
         permissions: watch::Sender<SessionPermissions>,
+        media: mpsc::Sender<quinn::Connection>,
     ) -> Self {
         // Not by host, so that a late request can't hit a session of the next one.
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -459,6 +527,7 @@ impl Session {
             public_key: client.public_key,
             permissions,
             token_hash: content_sha256(token.as_bytes()),
+            media,
             display_id: None,
         });
         host.tell(HostSessionEvent::Connected(info));
@@ -470,6 +539,7 @@ impl Session {
             token,
             out,
             video,
+            route: watch::Sender::default(),
             generation,
             desktop_state: DesktopState::Unknown,
             displays: Vec::new(),
@@ -611,7 +681,7 @@ impl Session {
     }
 
     fn stream(&mut self, display: Option<DisplayInfo>) -> Result<(), Ended> {
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
         self.active = display.clone();
         self.follow
             .set_current(display.as_ref().map(|d| d.id.clone()));
@@ -659,6 +729,23 @@ impl Session {
             since: Instant::now(),
         });
         Ok(())
+    }
+
+    /// Sends media over `quic` from now on, or over the WebSocket, starting with a keyframe.
+    fn take_route(&mut self, quic: Option<quinn::Connection>) -> Result<(), Ended> {
+        let since = self.generation.load(Ordering::Relaxed) + 1;
+        let before = self.route.send_replace(Route { quic, since });
+        if let Some(connection) = before.quic {
+            connection.close(0u32.into(), b"");
+        }
+        self.restart_stream()
+    }
+
+    fn detach_quic(&mut self) -> Result<(), Ended> {
+        if self.route.borrow().quic.is_none() {
+            return Ok(());
+        }
+        self.take_route(None)
     }
 
     fn permissions_changed(&mut self) {
@@ -737,6 +824,11 @@ impl Session {
                 }
                 _ => {}
             },
+            ControlMessage::SetMediaTransport { transport } => {
+                if transport == MediaTransport::Tcp {
+                    self.detach_quic()?;
+                }
+            }
             ControlMessage::SetInputMode { mode } => {
                 if mode != self.mode {
                     self.release_all();
