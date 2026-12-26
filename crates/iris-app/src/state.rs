@@ -304,9 +304,12 @@ pub struct SessionHudState {
     pub auto_game_mode: bool,
     /// Whether a game on the host has taken the mouse for itself.
     host_mouse_grabbed: bool,
-    /// The user left game mode during this grab, so game mode waits for the next one. A reconnect
-    /// keeps it, because the host then reports the same grab again.
+    /// The user left game mode during this grab, so game mode waits for the next one or for a
+    /// click on the screen. A reconnect keeps it, because the host then reports the same grab
+    /// again.
     auto_grab_suppressed: bool,
+    /// The grab that `auto_grab_suppressed` is about has ended.
+    suppressed_grab_ended: bool,
     /// Features both peers support.
     pub capabilities: Capabilities,
     pub desktop_state: DesktopState,
@@ -337,6 +340,7 @@ impl Default for SessionHudState {
             auto_game_mode: true,
             host_mouse_grabbed: false,
             auto_grab_suppressed: false,
+            suppressed_grab_ended: false,
             capabilities: Capabilities::default(),
             desktop_state: DesktopState::Unknown,
             stats: None,
@@ -355,7 +359,7 @@ impl SessionHudState {
             }
             ClientEvent::MouseGrabChanged(grabbed) => {
                 self.host_mouse_grabbed = *grabbed;
-                self.auto_grab_suppressed &= *grabbed;
+                self.suppressed_grab_ended |= !*grabbed;
             }
             ClientEvent::DisplayList(displays) => self.displays = displays.clone(),
             ClientEvent::DisplayChanged(display) => {
@@ -396,6 +400,25 @@ impl SessionHudState {
         self.files_open = false;
     }
 
+    /// Keeps game mode off for the rest of this grab.
+    pub fn suppress_auto_game(&mut self) {
+        self.auto_grab_suppressed = self.host_mouse_grabbed;
+        self.suppressed_grab_ended = false;
+    }
+
+    /// The user wants game mode to follow the host again, also during this grab.
+    pub fn resume_auto_game(&mut self) {
+        self.auto_grab_suppressed = false;
+    }
+
+    /// Ends the suppression at a new grab, but only if it starts while the user is at the screen.
+    pub fn resume_at_new_grab(&mut self, at_screen: bool) {
+        if self.host_mouse_grabbed {
+            self.auto_grab_suppressed &= !(at_screen && self.suppressed_grab_ended);
+            self.suppressed_grab_ended = false;
+        }
+    }
+
     /// What the host's last mouse grab or release asks of game mode, if it has to change.
     pub fn auto_game_change(&self) -> Option<bool> {
         let wanted = self.host_mouse_grabbed && !self.auto_grab_suppressed;
@@ -404,7 +427,7 @@ impl SessionHudState {
 
     /// The escape chord ends game mode and keeps hotkey capture; pressed again, it ends that too.
     pub fn escape_capture(&mut self) {
-        self.auto_grab_suppressed = self.host_mouse_grabbed;
+        self.suppress_auto_game();
         if self.game_mode {
             self.game_mode = false;
         } else {

@@ -523,15 +523,21 @@ impl SessionView {
         if let Err(failure) = self.capture.set_focused(active) {
             self.capture_failed(failure);
         }
-        if !active {
+        if active {
+            self.join_mouse_grab(window, cx);
+        } else {
             self.focus_lost(window, cx);
         }
         cx.notify();
     }
 
-    /// Ends game mode, so coming back to the window does not lock the pointer by surprise.
+    /// Ends game mode, so coming back to the window does not lock the pointer by surprise. A click
+    /// on the screen does. After a lost link, the user did not leave, so game mode comes back.
     fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.hud.game_mode {
+            if self.is_live() {
+                self.hud.suppress_auto_game();
+            }
             self.leave_game_mode(window, cx);
         } else {
             self.forget_held();
@@ -624,6 +630,7 @@ impl SessionView {
     /// Enters game mode with the game on the host, unless the user is busy elsewhere, and leaves
     /// it with the game. File transfers go on.
     fn follow_mouse_grab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.resume_at_new_grab(self.input_active);
         match self.hud.auto_game_change() {
             Some(true) if self.input_active => self.enter_game_mode(window, cx),
             Some(false) => self.leave_game_mode(window, cx),
@@ -631,11 +638,24 @@ impl SessionView {
         }
     }
 
+    /// Enters game mode for a grab that began before the user came to the screen. Not after a
+    /// failed capture, which would fail again at every click.
+    fn join_mouse_grab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_active
+            && self.capture_failure.is_none()
+            && self.hud.auto_game_change() == Some(true)
+        {
+            self.enter_game_mode(window, cx);
+        }
+    }
+
     fn toggle_auto_game_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = !self.hud.auto_game_mode;
         self.hud.auto_game_mode = on;
         self.change_prefs(|prefs| prefs.auto_game_mode = on);
+        self.hud.resume_auto_game();
         self.back_to_screen(window, cx);
+        self.join_mouse_grab(window, cx);
         cx.notify();
     }
 
@@ -731,7 +751,9 @@ impl SessionView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.resume_auto_game();
         self.back_to_screen(window, cx);
+        self.join_mouse_grab(window, cx);
         // Game mode reports clicks through the capture; the window sees them as well.
         if self.hud.game_mode || !self.send_pointer(event.position) {
             return;
@@ -3048,6 +3070,121 @@ mod tests {
         assert_eq!(grab(true, cx), CaptureMode::Disabled);
         view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
         assert_eq!(grab(false, cx), CaptureMode::GameMode);
+    }
+
+    fn click_screen(cx: &mut VisualTestContext) {
+        cx.simulate_click(point(px(400.), px(300.)), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_grab_from_before_the_screen_had_focus_starts_game_mode(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, _commands, cx) = live_view_with(None, &capture, cx);
+        client_event(&view, ClientEvent::MouseGrabChanged(true), cx);
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+        view.update_in(cx, |view, window, cx| view.back_to_screen(window, cx));
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+    }
+
+    #[gpui::test]
+    fn a_click_on_the_screen_returns_to_the_game_after_losing_focus(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(false, false, &capture, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.show_picture(picture(1), window, cx);
+        });
+        client_event(&view, ClientEvent::MouseGrabChanged(true), cx);
+        cx.deactivate_window();
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.input_active));
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+        commands(&mut receiver);
+        click_screen(cx);
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+        // The click itself is not for the game.
+        assert_eq!(commands(&mut receiver), released(InputMode::Game));
+
+        // The link breaks and comes back: the user never left.
+        let reason = "gone".into();
+        client_event(&view, ClientEvent::Reconnecting { attempt: 1, reason }, cx);
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+        client_event(&view, connected_again(), cx);
+        client_event(&view, ClientEvent::MouseGrabChanged(true), cx);
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+    }
+
+    #[gpui::test]
+    fn after_the_escape_chord_only_a_click_on_the_screen_returns_to_the_game(
+        cx: &mut TestAppContext,
+    ) {
+        let capture = FakeCapture::default();
+        let (view, _commands, cx) = capturing_view(false, false, &capture, cx);
+        let grab = |grabbed, cx: &mut VisualTestContext| {
+            client_event(&view, ClientEvent::MouseGrabChanged(grabbed), cx);
+        };
+        grab(true, cx);
+        captured(&view, CapturedEvent::EscapeChordTriggered, cx);
+
+        // Each of these gives the focus back to the screen.
+        click("expand", cx);
+        click("collapse", cx);
+        view.update_in(cx, |view, window, cx| view.toggle_files(window, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, _| window.refresh());
+        // The game takes the mouse anew behind the user's back.
+        view.update_in(cx, |view, window, cx| view.hud_focus.focus(window, cx));
+        cx.run_until_parked();
+        grab(false, cx);
+        grab(true, cx);
+        click("close-files", cx);
+        cx.deactivate_window();
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.input_active));
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+
+        click_screen(cx);
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+    }
+
+    #[gpui::test]
+    fn a_click_on_the_screen_starts_game_mode_only_for_a_grab_it_may_follow(
+        cx: &mut TestAppContext,
+    ) {
+        let capture = FakeCapture::default();
+        let (view, _commands, cx) = capturing_view(false, false, &capture, cx);
+        let toggle_auto = |cx: &mut VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                view.toggle_auto_game_mode(window, cx)
+            });
+            cx.run_until_parked();
+        };
+        client_event(&view, ClientEvent::MouseGrabChanged(true), cx);
+        captured(&view, CapturedEvent::EscapeChordTriggered, cx);
+        toggle_auto(cx);
+        click_screen(cx);
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+        toggle_auto(cx);
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+
+        client_event(&view, ClientEvent::MouseGrabChanged(false), cx);
+        click_screen(cx);
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+
+        // A capture that does not work is not tried again at every click.
+        capture.broken.set(true);
+        client_event(&view, ClientEvent::MouseGrabChanged(true), cx);
+        capture.take();
+        click_screen(cx);
+        assert_eq!(capture.take(), []);
     }
 
     #[gpui::test]
