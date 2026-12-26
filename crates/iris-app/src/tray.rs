@@ -11,6 +11,12 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEv
 use crate::state::{HostPanelState, HostStatus, SavedDevice};
 use crate::ui::theme;
 
+#[cfg(not(target_os = "macos"))]
+const ICON: &[u8] = include_bytes!("../assets/tray.png");
+/// Black on transparent: macOS picks the color that shows on the menu bar.
+#[cfg(target_os = "macos")]
+const ICON: &[u8] = include_bytes!("../assets/tray-macos.png");
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Open,
@@ -77,11 +83,16 @@ pub type Tray = Box<dyn Fn(&[Entry])>;
 
 /// Must run on the main thread, once the app runs. `None` when the OS has no place for the icon.
 pub fn create(commands: UnboundedSender<Command>) -> Option<Tray> {
-    let image = image::load_from_memory(include_bytes!("../assets/tray.png")).ok()?;
+    let image = image::load_from_memory(ICON).ok()?;
     let image = image.into_rgba8();
     let (width, height) = image.dimensions();
-    let icon = TrayIconBuilder::new()
-        .with_icon(Icon::from_rgba(image.into_raw(), width, height).ok()?)
+    let icon = Icon::from_rgba(image.into_raw(), width, height).ok()?;
+    let builder = TrayIconBuilder::new();
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_icon(icon);
+    let icon = builder
         .with_tooltip("Iris")
         // On Windows a left click opens the window instead.
         .with_menu_on_left_click(cfg!(target_os = "macos"))

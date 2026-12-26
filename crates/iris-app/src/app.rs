@@ -27,6 +27,8 @@ use crate::tray::{self, Command, Entry, Tray};
 use crate::ui::{dot, icon, muted, navigate_focus, theme, window_frame};
 use crate::views::devices::{ConnectRequested, DevicesView, SessionTarget};
 use crate::views::host::{status_color, HostView};
+use crate::views::host_session::HostSessionView;
+use crate::views::pairing_popup::PairingPopup;
 use crate::views::session::{session_title, SessionEnv, SessionEvent, SessionView};
 use crate::views::settings::SettingsView;
 
@@ -150,6 +152,26 @@ fn hide(window: &Window, cx: &App) {
     }
 }
 
+/// Takes the app out of the Dock and Cmd+Tab, or puts it back. AppKit may call GPUI back, which must
+/// not be busy.
+#[cfg(target_os = "macos")]
+fn set_activation_policy(accessory: bool) {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    let Some(main_thread) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let policy = if accessory {
+        NSApplicationActivationPolicy::Accessory
+    } else {
+        NSApplicationActivationPolicy::Regular
+    };
+    NSApplication::sharedApplication(main_thread).setActivationPolicy(policy);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_activation_policy(_: bool) {}
+
 fn window_options(title: impl Into<SharedString>, cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     WindowOptions {
@@ -225,6 +247,8 @@ struct IrisApp {
     /// Whether the system has a Dock, which brings the app back even without the tray's icon.
     /// There, closing the main window only hides it.
     has_dock: bool,
+    /// Whether only the tray's icon shows the app, see `IrisApp::should_be_accessory`.
+    accessory: bool,
     /// `None` where there is none, and while quitting.
     tray: Option<Tray>,
     /// What the tray shows.
@@ -238,7 +262,7 @@ struct IrisApp {
     settings: Entity<SettingsView>,
     sessions: Vec<OpenSession>,
     focus: FocusHandle,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 6],
 }
 
 impl IrisApp {
@@ -297,10 +321,25 @@ impl IrisApp {
                         let _ = app.update(cx, |app, cx| app.window_closed(closed, cx));
                     }
                 }),
+                // The windows that `HostWindows` opens.
+                cx.observe_new({
+                    let app = cx.weak_entity();
+                    move |_: &mut PairingPopup, _, cx| {
+                        let _ = app.update(cx, |app, cx| app.update_accessory(true, cx));
+                    }
+                }),
+                cx.observe_new({
+                    let app = cx.weak_entity();
+                    // Whoever works here goes on typing in the program they are in.
+                    move |_: &mut HostSessionView, _, cx| {
+                        let _ = app.update(cx, |app, cx| app.update_accessory(false, cx));
+                    }
+                }),
             ],
             env: Rc::new(env),
             main: MainState::Closed,
             has_dock: cfg!(target_os = "macos"),
+            accessory: false,
             tray: None,
             tray_menu: Vec::new(),
             quitting: false,
@@ -349,6 +388,7 @@ impl IrisApp {
                 .detach();
             }
         }
+        self.update_accessory(true, cx);
         cx.activate(true);
     }
 
@@ -397,7 +437,7 @@ impl IrisApp {
     }
 
     /// Hides the main window instead of closing it if the app stays in the tray. On macOS, users saw
-    /// the app end after its last window closed, for a reason not found yet, so one is always kept.
+    /// the app end after its last window closed, so one is always kept.
     /// `false` if `window` should close.
     fn hide_main(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let main = window.window_handle();
@@ -407,7 +447,35 @@ impl IrisApp {
         }
         self.main = MainState::Hidden(main);
         hide(window, cx);
+        self.update_accessory(false, cx);
         true
+    }
+
+    /// Whether to leave the Dock, where utilities such as DockDoor quit apps without a visible
+    /// window. Never without the tray's icon, because then only the Dock brings the app back.
+    fn should_be_accessory(&self, cx: &App) -> bool {
+        self.tray.is_some()
+            && self.sessions.is_empty()
+            && matches!(self.main, MainState::Hidden(main) if cx.windows() == [main])
+    }
+
+    /// Call after windows come or go. `activate` brings the app to the front if it returns to the
+    /// Dock, without which macOS may not show its menu bar.
+    fn update_accessory(&mut self, activate: bool, cx: &mut Context<Self>) {
+        let accessory = self.should_be_accessory(cx);
+        // Quitting gives up the tray, which should not bring the Dock's icon back.
+        if self.quitting || accessory == self.accessory {
+            return;
+        }
+        self.accessory = accessory;
+        // Later, after `hide` took the window off the screen, and while GPUI is not busy.
+        cx.spawn(async move |_, cx| {
+            set_activation_policy(accessory);
+            if activate && !accessory {
+                cx.update(|cx| cx.activate(true));
+            }
+        })
+        .detach();
     }
 
     fn stays_in_tray(&self, cx: &App) -> bool {
@@ -462,6 +530,7 @@ impl IrisApp {
             address: address.clone(),
             window: None,
         });
+        self.update_accessory(true, cx);
         let app = cx.weak_entity();
         let env = self.env.clone();
         let mut options = window_options(session_title(&target.name), cx);
@@ -480,6 +549,7 @@ impl IrisApp {
             let Err(error) = opening.await else { return };
             let _ = this.update(cx, |this, cx| {
                 this.sessions.retain(|open| open.address != address);
+                this.update_accessory(false, cx);
                 this.devices.update(cx, |devices, cx| {
                     devices.fail(format!("Could not open a window: {error}"), cx);
                 });
@@ -517,6 +587,7 @@ impl IrisApp {
             self.main = MainState::Closed;
         }
         self.quit_if_unreachable(cx);
+        self.update_accessory(false, cx);
         cx.notify();
     }
 
@@ -716,7 +787,7 @@ mod tests {
     use std::cell::RefCell;
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use iris_host::FileAccess;
+    use iris_host::{ActiveSessionInfo, FileAccess, SessionPermissions};
     use tokio::sync::mpsc::UnboundedSender;
 
     use super::*;
@@ -929,11 +1000,69 @@ mod tests {
         tray.app.update(cx, |app, _| app.tray = None);
         assert!(!VisualTestContext::from_window(tray.main, cx).simulate_close());
         assert!(hidden(cx));
+        assert!(!tray.app.read_with(cx, |app, _| app.accessory));
         assert!(!tray.quitting(cx));
         assert_eq!(*tray.host.calls.borrow(), ["start"]);
 
         dispatch(Quit, tray.main, cx);
         assert!(cx.windows().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_app_leaves_the_dock_while_only_the_tray_shows_it(cx: &mut TestAppContext) {
+        let tray = InTray::open(true, cx);
+        tray.app.update(cx, |app, _| app.has_dock = true);
+        let accessory = |cx: &TestAppContext| tray.app.read_with(cx, |app, _| app.accessory);
+        let close_other = |cx: &mut TestAppContext| {
+            let mut others = cx.windows();
+            others.retain(|window| *window != tray.main);
+            assert_eq!(others.len(), 1);
+            dispatch(CloseWindow, others[0], cx);
+        };
+        let events = tray.host.events.borrow().clone().unwrap();
+        assert!(!accessory(cx));
+        dispatch(CloseWindow, tray.main, cx);
+        assert!(accessory(cx));
+        tray.command(Command::Open, cx);
+        assert!(!accessory(cx));
+
+        // A session's window keeps the Dock's icon after the main one, and brings it back.
+        tray.command(Command::Connect("desk:7890".into()), cx);
+        dispatch(CloseWindow, tray.main, cx);
+        assert!(!accessory(cx));
+        close_other(cx);
+        assert!(accessory(cx));
+        tray.command(Command::Connect("desk:7890".into()), cx);
+        assert!(!accessory(cx));
+        close_other(cx);
+        assert!(accessory(cx));
+
+        // So do the windows of the host.
+        let peer = PeerInfo {
+            name: "laptop".into(),
+            public_key: [1; 32],
+        };
+        let session = ActiveSessionInfo {
+            session_id: 7,
+            device_id: "AAAA".into(),
+            device_name: "laptop".into(),
+            permissions: SessionPermissions::default(),
+        };
+        for event in [
+            HostEvent::PairingRequested(peer),
+            HostEvent::SessionStarted(session),
+        ] {
+            events.send(event).unwrap();
+            cx.run_until_parked();
+            assert!(!accessory(cx));
+            close_other(cx);
+            assert!(accessory(cx));
+        }
+
+        // Quitting does not show the icon again.
+        tray.command(Command::Quit, cx);
+        assert!(cx.windows().is_empty());
+        assert!(accessory(cx));
     }
 
     #[gpui::test]
