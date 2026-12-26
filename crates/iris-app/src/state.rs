@@ -10,7 +10,8 @@ use iris_host::ActiveSessionInfo;
 use iris_input_capture::CaptureMode;
 use iris_proto::auth::{DeviceId, DeviceIdentity};
 use iris_proto::protocol::{
-    Capabilities, DesktopState, DisplayInfo, FollowMode, InputMode, MediaTransport, VideoCodec,
+    Capabilities, DesktopState, DisplayInfo, FollowMode, InputMode, MediaTransport, StreamQuality,
+    VideoCodec,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -101,6 +102,14 @@ pub fn codec_label(codec: VideoCodec) -> &'static str {
     }
 }
 
+pub fn quality_label(quality: StreamQuality) -> &'static str {
+    match quality {
+        StreamQuality::Balanced => "Balanced",
+        StreamQuality::Sharp => "Sharp",
+        StreamQuality::Native => "Native",
+    }
+}
+
 /// How the user wants video and sound to travel from a host.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,6 +166,8 @@ pub struct HostSessionPrefs {
     pub video_codec: VideoCodecPref,
     #[serde(default)]
     pub media_transport: MediaTransportPref,
+    #[serde(default)]
+    pub stream_quality: StreamQuality,
 }
 
 impl Default for HostSessionPrefs {
@@ -174,6 +185,7 @@ impl Default for HostSessionPrefs {
             swap_ctrl_cmd: false,
             video_codec: VideoCodecPref::Auto,
             media_transport: MediaTransportPref::Auto,
+            stream_quality: StreamQuality::Balanced,
         }
     }
 }
@@ -495,6 +507,7 @@ pub struct SessionHudState {
     pub show_host_cursor: bool,
     pub video_codec: VideoCodecPref,
     pub media_transport: MediaTransportPref,
+    pub stream_quality: StreamQuality,
     /// What carries the media now.
     pub active_transport: MediaTransport,
     /// Whether game mode follows `host_mouse_grabbed`.
@@ -538,6 +551,7 @@ impl Default for SessionHudState {
             show_host_cursor: false,
             video_codec: VideoCodecPref::Auto,
             media_transport: MediaTransportPref::Auto,
+            stream_quality: StreamQuality::Balanced,
             active_transport: MediaTransport::Tcp,
             auto_game_mode: true,
             host_mouse_grabbed: false,
@@ -1073,6 +1087,7 @@ mod tests {
         assert!(!expected.fullscreen && !expected.show_host_cursor && !expected.swap_ctrl_cmd);
         assert_eq!(expected.video_codec, VideoCodecPref::Auto);
         assert_eq!(expected.media_transport, MediaTransportPref::Auto);
+        assert_eq!(expected.stream_quality, StreamQuality::Balanced);
     }
 
     #[test]
@@ -1123,6 +1138,7 @@ mod tests {
             swap_ctrl_cmd: true,
             video_codec: VideoCodecPref::Hevc,
             media_transport: MediaTransportPref::Tcp,
+            stream_quality: StreamQuality::Native,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();
         assert_eq!(store.load_host_prefs("a:1"), prefs);

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use iris_proto::protocol::StreamQuality;
 #[cfg(any(target_os = "windows", test))]
 use parking_lot::Mutex;
 
@@ -115,6 +116,8 @@ struct Picture {
 pub struct ScreenCapturer {
     /// `None` after a failed switch.
     source: Option<platform::Source>,
+    display_id: String,
+    quality: StreamQuality,
     show_cursor: bool,
     started: Instant,
 }
@@ -122,8 +125,11 @@ pub struct ScreenCapturer {
 impl ScreenCapturer {
     /// `display_id` is one that [`list_displays`](crate::displays::list_displays) returned.
     pub fn new(display_id: &str) -> Result<Self, String> {
+        let quality = StreamQuality::default();
         Ok(Self {
-            source: Some(platform::Source::open(display_id)?),
+            source: Some(platform::Source::open(display_id, quality)?),
+            display_id: display_id.into(),
+            quality,
             show_cursor: false,
             started: Instant::now(),
         })
@@ -134,11 +140,25 @@ impl ScreenCapturer {
     pub fn switch_display(&mut self, display_id: &str) -> Result<(), String> {
         // First, because Windows doesn't let one process capture a display twice.
         self.source = None;
-        let source = self.source.insert(platform::Source::open(display_id)?);
+        self.display_id = display_id.into();
+        let source = platform::Source::open(display_id, self.quality)?;
+        let source = self.source.insert(source);
         if self.show_cursor {
             source.set_show_cursor(true);
         }
         Ok(())
+    }
+
+    /// How much of the resolution pictures keep, on this display and later ones. After a change, the
+    /// next frame shows all of the display, even if nothing on it changes.
+    pub fn set_quality(&mut self, quality: StreamQuality) -> Result<(), String> {
+        if std::mem::replace(&mut self.quality, quality) == quality {
+            return Ok(());
+        }
+        // Capturing goes on from scratch, because a still display may send nothing after a mere
+        // change of size.
+        let display_id = self.display_id.clone();
+        self.switch_display(&display_id)
     }
 
     /// Whether pictures include the machine's own cursor, on this display and later ones. They
@@ -173,16 +193,36 @@ pub(crate) use platform::measure;
 /// pixels a side and as many in total as 4096x2304.
 #[cfg(any(target_os = "windows", test))]
 fn fit(width: usize, height: usize) -> (usize, usize) {
-    fit_within(width, height, 4096.0 * 2304.0)
+    fit_within(width, height, MOST_PIXELS)
 }
 
-/// The size to capture a macOS display of `width`x`height` points at. Apple's encoders need 20 to
-/// 50 ms for all the pixels of a Retina display, so it is one for each point, and at most as many
-/// as 2560x1600 has. Both sides are even.
+/// What H.264 can hold.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+const MOST_PIXELS: f64 = 4096.0 * 2304.0;
+
+/// The size for pictures of a `width`x`height` display that a Windows GPU scales.
+#[cfg(any(target_os = "windows", test))]
+fn fit_windows(width: usize, height: usize, quality: StreamQuality) -> (usize, usize) {
+    let pixels = match quality {
+        StreamQuality::Balanced => 2560.0 * 1440.0,
+        StreamQuality::Sharp => 3200.0 * 1800.0,
+        StreamQuality::Native => MOST_PIXELS,
+    };
+    fit_within(width, height, pixels)
+}
+
+/// The size to capture a macOS display of `width`x`height` points at, which has `density` pixels
+/// for each point on a side. Apple's encoders need 20 to 50 ms for all the pixels of a Retina
+/// display, so only `Native` takes them. Both sides are even.
 #[cfg(any(target_os = "macos", test))]
-fn fit_mac(width: f64, height: f64) -> (usize, usize) {
-    let even = |side: f64| side.round() as usize & !1;
-    fit_within(even(width), even(height), 2560.0 * 1600.0)
+fn fit_mac(width: f64, height: f64, density: f64, quality: StreamQuality) -> (usize, usize) {
+    let (scale, pixels) = match quality {
+        StreamQuality::Balanced => (1.0, 2560.0 * 1600.0),
+        StreamQuality::Sharp => (density.min(1.5), 2560.0 * 1600.0),
+        StreamQuality::Native => (density, MOST_PIXELS),
+    };
+    let even = |side: f64| (side * scale).round() as usize & !1;
+    fit_within(even(width), even(height), pixels)
 }
 
 /// Up to 4096 pixels a side and `pixels` in total.
@@ -252,7 +292,7 @@ fn copy_turned(from: &[u8], pitch: usize, turns: usize, width: usize, out: &mut 
 mod platform {
     use std::time::{Duration, Instant};
 
-    use iris_proto::protocol::DisplayInfo;
+    use iris_proto::protocol::{DisplayInfo, StreamQuality};
     use windows::Win32::Foundation::E_UNEXPECTED;
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
@@ -272,7 +312,7 @@ mod platform {
         HICON, ICONINFO,
     };
 
-    use super::{copy_turned, fit, inside, Image, Picture, Pixels, Pool, WAIT};
+    use super::{copy_turned, fit, fit_windows, inside, Image, Picture, Pixels, Pool, WAIT};
     use crate::displays::{list_displays, PhysicalPixels};
     use crate::hw_encoder::encodes_on;
     use crate::win::capture::{duplicate, open_dup, Dup};
@@ -322,6 +362,9 @@ mod platform {
 
     pub struct Source {
         display: DisplayInfo,
+        /// Only for pictures on the GPU. Scaling in main memory would take longer than encoding all
+        /// the pixels.
+        quality: StreamQuality,
         dup: Option<Duplication>,
         /// The GPU has no encoder, or failed.
         in_memory: bool,
@@ -503,13 +546,14 @@ mod platform {
     }
 
     impl Source {
-        pub fn open(display_id: &str) -> Result<Self, String> {
+        pub fn open(display_id: &str, quality: StreamQuality) -> Result<Self, String> {
             let mut displays = list_displays()?.into_iter();
             let display = displays
                 .find(|d| d.id == display_id)
                 .ok_or_else(|| format!("no display {display_id}"))?;
             let mut source = Self {
                 display,
+                quality,
                 dup: None,
                 in_memory: false,
                 first: true,
@@ -545,7 +589,7 @@ mod platform {
             let on_gpu = if self.in_memory {
                 Err("not on the GPU".into())
             } else {
-                duplicate_on_gpu(&output, turns)
+                duplicate_on_gpu(&output, turns, self.quality)
             };
             let (dup, place) = match on_gpu {
                 Ok(dup) => (dup, "on the GPU"),
@@ -554,12 +598,18 @@ mod platform {
                     (duplicate_to_memory(&output, turns)?, "in main memory")
                 }
             };
+            let (width, height) = match &dup {
+                Duplication::Gpu(_, screen) => screen.picture_size(),
+                Duplication::Memory(..) => (self.display.width, self.display.height),
+            };
+            log::info!(
+                "capturing {} ({}x{}) at {width}x{height} with Desktop Duplication, {place}",
+                self.display.id,
+                self.display.width,
+                self.display.height
+            );
             self.dup = Some(dup);
             self.first = true;
-            log::info!(
-                "capturing {} with Desktop Duplication, {place}",
-                self.display.id
-            );
             Ok(())
         }
 
@@ -716,20 +766,28 @@ mod platform {
         }
     }
 
-    fn duplicate_on_gpu(output: &Output, turns: usize) -> Result<Duplication, String> {
+    fn duplicate_on_gpu(
+        output: &Output,
+        turns: usize,
+        quality: StreamQuality,
+    ) -> Result<Duplication, String> {
         let gpu = Gpu::on(&output.adapter)?;
         // Others would have to read every picture back.
         if !encodes_on(gpu.luid) {
             return Err("its GPU has no encoder".into());
         }
         let (dup, width, height) = duplicate(output, &gpu.device)?;
+        let (w, h) = fit_windows(width as usize, height as usize, quality);
         // Images come unturned, while this is the size of the desktop.
         let size = if turns % 2 == 0 {
             (width, height)
         } else {
             (height, width)
         };
-        Ok(Duplication::Gpu(dup, Screen::new(gpu, size, turns)?))
+        Ok(Duplication::Gpu(
+            dup,
+            Screen::new(gpu, size, turns, (w as u32, h as u32))?,
+        ))
     }
 
     fn duplicate_to_memory(output: &Output, turns: usize) -> Result<Duplication, String> {
@@ -974,7 +1032,8 @@ mod platform {
         fn the_cursor_comes_and_goes_on_a_still_picture() {
             let displays = list_displays().unwrap();
             let display = displays.iter().find(|d| Cursor::on(d).is_some());
-            let mut source = Source::open(&display.expect("a cursor").id).unwrap();
+            let mut source =
+                Source::open(&display.expect("a cursor").id, StreamQuality::Native).unwrap();
             let mut next = |show| {
                 source.set_show_cursor(show);
                 let picture = (0..40).find_map(|_| source.next().unwrap());
@@ -1019,8 +1078,13 @@ mod platform {
             for output in outputs() {
                 for turns in 0..4 {
                     let size = (WIDTH as u32, HEIGHT as u32);
-                    let screen =
-                        Gpu::on(&output.adapter).and_then(|gpu| Screen::new(gpu, size, turns));
+                    let shown = if turns % 2 == 0 {
+                        size
+                    } else {
+                        (size.1, size.0)
+                    };
+                    let screen = Gpu::on(&output.adapter)
+                        .and_then(|gpu| Screen::new(gpu, size, turns, shown));
                     let mut screen = match screen {
                         Ok(screen) => screen,
                         Err(e) => {
@@ -1068,6 +1132,50 @@ mod platform {
             }
         }
 
+        /// Also of displays on their side.
+        #[test]
+        fn gpus_scale_whole_pictures_down() {
+            let gradient = |width: usize, height: usize| -> Vec<u8> {
+                (0..width * height)
+                    .flat_map(|i| {
+                        let (x, y) = (i % width, i / width);
+                        [(x * 255 / width) as u8, (y * 255 / height) as u8, 90, 255]
+                    })
+                    .collect()
+            };
+            let image = gradient(960, 540);
+            for output in outputs() {
+                for turns in 0..4 {
+                    let (width, height) = if turns % 2 == 0 {
+                        (640, 360)
+                    } else {
+                        (360, 640)
+                    };
+                    let small = (width as u32, height as u32);
+                    let screen = Gpu::on(&output.adapter)
+                        .and_then(|gpu| Screen::new(gpu, (960, 540), turns, small));
+                    let mut screen = match screen {
+                        Ok(screen) => screen,
+                        Err(e) => {
+                            println!("skipped a GPU: {e}");
+                            break;
+                        }
+                    };
+                    screen.load(&screen.texture_of(&image, (960, 540))).unwrap();
+                    let picture = screen.picture(None).unwrap().unwrap();
+                    assert_eq!(picture.size(), small);
+                    let mut upright = vec![0; width * height * 4];
+                    copy_turned(&gradient(640, 360), 640 * 4, turns, width, &mut upright);
+                    let mut expected = vec![0; width * height * 3 / 2];
+                    bgra_to_nv12(&upright, width * 4, width, height, &mut expected).unwrap();
+                    let mut got = vec![0; expected.len()];
+                    picture.read(&mut got).unwrap();
+                    let off = got.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(off <= Some(6), "turned by {turns}: {off:?}");
+                }
+            }
+        }
+
         #[test]
         #[ignore = "needs a desktop that is not locked, on which something moves"]
         fn duplication_and_gdi_see_the_same() {
@@ -1077,7 +1185,7 @@ mod platform {
                 .flat_map(|d| [(d.clone(), false), (d, true)])
             {
                 let id = &display.id;
-                let mut source = Source::open(id).unwrap();
+                let mut source = Source::open(id, StreamQuality::Native).unwrap();
                 if in_memory {
                     source.in_memory = true;
                     source.dup = None;
@@ -1375,7 +1483,7 @@ mod platform {
                             }
                             (took, encoder.name().to_string())
                         });
-                        let mut source = Source::open(&display.id).unwrap();
+                        let mut source = Source::open(&display.id, StreamQuality::Native).unwrap();
                         // Lets everything get up to speed.
                         let began = Instant::now() + WARM;
                         let end = began + LENGTH;
@@ -1448,6 +1556,7 @@ mod platform {
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
+    use iris_proto::protocol::StreamQuality;
     use objc2_core_foundation::CFString;
     use objc2_core_media::{CMTime, CMTimeFlags};
     use objc2_screen_capture_kit::{SCCaptureResolutionType, SCStreamFrameInfoStatus};
@@ -1468,15 +1577,15 @@ mod platform {
     }
 
     impl Source {
-        pub fn open(display_id: &str) -> Result<Self, String> {
+        pub fn open(display_id: &str, quality: StreamQuality) -> Result<Self, String> {
             let id: u32 = display_id
                 .parse()
                 .map_err(|_| format!("no display {display_id}"))?;
             let points = unsafe { CGDisplayBounds(id) }.size;
             let scale = native_scale(id);
-            let (width, height) = fit_mac(points.width, points.height);
+            let (width, height) = fit_mac(points.width, points.height, scale, quality);
             log::info!(
-                "capturing {width}x{height} of a display with {}x{} points at {scale}x",
+                "capturing {width}x{height} of a display with {}x{} points at {scale}x, {quality:?}",
                 points.width,
                 points.height
             );
@@ -1573,10 +1682,12 @@ mod platform {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
+    use iris_proto::protocol::StreamQuality;
+
     pub struct Source;
 
     impl Source {
-        pub fn open(_: &str) -> Result<Self, String> {
+        pub fn open(_: &str, _: StreamQuality) -> Result<Self, String> {
             Err("screen capture is not supported on this OS".into())
         }
 
@@ -1616,7 +1727,69 @@ mod tests {
             ((2160.0, 3840.0), (1516, 2698)),
             ((3440.0, 1440.0), (3128, 1308)),
         ] {
-            assert_eq!(fit_mac(points.0, points.1), want, "{points:?}");
+            for density in [1.0, 2.0] {
+                let got = fit_mac(points.0, points.1, density, StreamQuality::Balanced);
+                assert_eq!(got, want, "{points:?}");
+            }
+        }
+    }
+
+    const QUALITIES: [StreamQuality; 3] = [
+        StreamQuality::Balanced,
+        StreamQuality::Sharp,
+        StreamQuality::Native,
+    ];
+
+    #[test]
+    fn sharper_macs_get_more_pixels_but_never_more_than_they_have() {
+        for (width, height, density, want) in [
+            (
+                1710.0,
+                1112.0,
+                2.0,
+                [(1710, 1112), (2508, 1632), (3420, 2224)],
+            ),
+            (
+                1512.0,
+                982.0,
+                2.0,
+                [(1512, 982), (2268, 1472), (3024, 1964)],
+            ),
+            (1920.0, 1080.0, 1.0, [(1920, 1080); 3]),
+            (2560.0, 1440.0, 1.0, [(2560, 1440); 3]),
+            (
+                3840.0,
+                2160.0,
+                1.0,
+                [(2698, 1516), (2698, 1516), (3840, 2160)],
+            ),
+            // More than H.264 can hold.
+            (
+                2560.0,
+                1440.0,
+                2.0,
+                [(2560, 1440), (2698, 1516), (4096, 2304)],
+            ),
+        ] {
+            let got = QUALITIES.map(|quality| fit_mac(width, height, density, quality));
+            assert_eq!(got, want, "{width}x{height} at {density}x");
+        }
+    }
+
+    #[test]
+    fn only_big_windows_displays_are_scaled_down() {
+        for (width, height, want) in [
+            (1920, 1080, [(1920, 1080); 3]),
+            (1920, 1200, [(1920, 1200); 3]),
+            (2560, 1440, [(2560, 1440); 3]),
+            (3840, 2160, [(2560, 1440), (3200, 1800), (3840, 2160)]),
+            (2160, 3840, [(1440, 2560), (1800, 3200), (2160, 3840)]),
+            // Those of Retina Macs, under Windows.
+            (3420, 2224, [(2380, 1548), (2976, 1934), (3420, 2224)]),
+            (3024, 1964, [(2382, 1546), (2978, 1934), (3024, 1964)]),
+        ] {
+            let got = QUALITIES.map(|quality| fit_windows(width, height, quality));
+            assert_eq!(got, want, "{width}x{height}");
         }
     }
 
@@ -1708,6 +1881,13 @@ mod tests {
                     assert_eq!(picture.size(), (frame.width, frame.height))
                 }
             }
+        }
+        for quality in QUALITIES {
+            capturer.set_quality(quality).unwrap();
+            let frame = (0..40)
+                .find_map(|_| capturer.next_frame().unwrap())
+                .expect("a frame in the new size");
+            println!("{quality:?}: {}x{}", frame.width, frame.height);
         }
         assert!(capturer.switch_display("nowhere").is_err());
         assert!(capturer.next_frame().is_err());

@@ -110,6 +110,7 @@ Unknown bits are ignored.
 | 12 | `CURSOR_SHAPE` (see [Cursor shape](#cursor-shape)) |
 | 13 | `HEVC` (see [Video codec](#video-codec)) |
 | 14 | `QUIC_MEDIA` (see [QUIC media](#quic-media)) |
+| 15 | `STREAM_QUALITY` (see [Stream quality](#stream-quality)) |
 
 ## Binary frames
 
@@ -252,6 +253,26 @@ A new choice starts a new generation. If the host can't encode HEVC after all, i
 by itself, which may also happen in the middle of a generation, and stays there until the client
 chooses again. The codec changes only at a keyframe. Clients go by bit 1 of each video frame's
 flags, not by what they asked for.
+
+### Stream quality
+
+`set_stream_quality` has a `quality`: how much of the display's resolution the video keeps from now
+on. Sessions start with `balanced`. Older hosts don't know the message and hang up, so clients send
+it only to hosts that set `STREAM_QUALITY`. It applies only to the session that sent it, and stays on
+across display switches.
+
+| `quality` | macOS | Windows |
+| --- | --- | --- |
+| `balanced` | One pixel for each point, up to 2560x1600 | Up to 2560x1440 |
+| `sharp` | 1.5 pixels for each point, up to 2560x1600 | Up to 3200x1800 |
+| `native` | Every pixel, up to 4096x2304 | Every pixel, up to 4096x2304 |
+
+The limits are for the number of pixels, so the shape of the display stays, and no side is longer than
+4096. The video is never scaled up. Windows hosts scale only on a GPU that also encodes. Others always
+stream as with `native`.
+
+A new choice starts a new generation. `display_changed` still has the size of the display, so clients
+take the size of the video from the video itself.
 
 ### Host cursor
 

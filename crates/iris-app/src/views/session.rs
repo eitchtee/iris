@@ -19,7 +19,7 @@ use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
 use iris_proto::protocol::{
-    Capabilities, FollowMode, InputEvent, MediaTransport, MouseButton, VideoCodec,
+    Capabilities, FollowMode, InputEvent, MediaTransport, MouseButton, StreamQuality, VideoCodec,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
@@ -35,8 +35,9 @@ use crate::integration::{
 use crate::keys::KeyForwarder;
 use crate::native_cursor::RemoteCursor;
 use crate::state::{
-    codec_label, display_label, follow_mode_label, transport_label, HostSessionPrefs,
-    MediaTransportPref, Rect, SessionHudState, Store, ToolbarMenu, VideoCodecPref,
+    codec_label, display_label, follow_mode_label, quality_label, transport_label,
+    HostSessionPrefs, MediaTransportPref, Rect, SessionHudState, Store, ToolbarMenu,
+    VideoCodecPref,
 };
 use crate::toolbar_prefs::{
     fraction, snap_to_border, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore,
@@ -437,6 +438,12 @@ impl SessionView {
         let codec = prefs.video_codec.resolve(capabilities);
         if codec != VideoCodec::H264 {
             self.client.send(ClientCommand::SetVideoCodec(codec));
+        }
+        self.hud.stream_quality = prefs.stream_quality;
+        // A session starts with this.
+        if prefs.stream_quality != StreamQuality::Balanced && has(Capabilities::STREAM_QUALITY) {
+            self.client
+                .send(ClientCommand::SetStreamQuality(prefs.stream_quality));
         }
         // Only to mute: other clients share the host's speakers and may have muted them.
         if prefs.host_audio_muted && has(Capabilities::HOST_AUDIO_MUTE) {
@@ -978,6 +985,13 @@ impl SessionView {
         cx.notify();
     }
 
+    fn set_stream_quality(&mut self, quality: StreamQuality, cx: &mut Context<Self>) {
+        self.hud.stream_quality = quality;
+        self.client.send(ClientCommand::SetStreamQuality(quality));
+        self.change_prefs(|prefs| prefs.stream_quality = quality);
+        cx.notify();
+    }
+
     fn send_sas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.client.send(ClientCommand::SendSas);
         self.hud.open_menu = None;
@@ -1250,6 +1264,10 @@ impl SessionView {
     /// Everything known about the stream.
     fn stream_details(&self) -> String {
         let mut parts = vec![self.target.name.clone()];
+        if let Some(picture) = &self.picture {
+            let (width, height) = picture.surface.size();
+            parts.push(format!("{width}×{height}"));
+        }
         if let Some(stats) = self.hud.stats {
             parts.push(format!("{:.0} fps", stats.fps));
             parts.push(format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0));
@@ -1786,6 +1804,9 @@ impl SessionView {
         }
         items.push(self.codec_row(cx).into_any_element());
         items.push(self.transport_row(cx).into_any_element());
+        if has(Capabilities::STREAM_QUALITY) {
+            items.push(self.quality_row(cx).into_any_element());
+        }
         if has(Capabilities::FULL_HOTKEY_CAPTURE) {
             items.push(
                 check_row("hotkeys", "Capture all hotkeys", hud.capture_hotkeys)
@@ -1910,6 +1931,22 @@ impl SessionView {
             }
         });
         pill_row("Transport", pills)
+    }
+
+    fn quality_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let qualities = [
+            StreamQuality::Balanced,
+            StreamQuality::Sharp,
+            StreamQuality::Native,
+        ];
+        let pills = qualities.map(|quality| {
+            let label = quality_label(quality);
+            pill(label, self.hud.stream_quality == quality, true)
+                .debug_selector(|| format!("quality-{label}"))
+                .aria_label(format!("Sharpness: {label}"))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_stream_quality(quality, cx)))
+        });
+        pill_row("Sharpness", pills)
     }
 
     fn audio_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -3206,6 +3243,7 @@ mod tests {
             view.toggle_mute(cx);
             view.set_video_codec(VideoCodecPref::Hevc, cx);
             view.set_media_transport(MediaTransportPref::Tcp, cx);
+            view.set_stream_quality(StreamQuality::Sharp, cx);
             view.hud.collapsed = false;
         });
         click("audio-menu", &mut window);
@@ -3228,6 +3266,7 @@ mod tests {
             swap_ctrl_cmd: true,
             video_codec: VideoCodecPref::Hevc,
             media_transport: MediaTransportPref::Tcp,
+            stream_quality: StreamQuality::Sharp,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
         // The escape chord is not a choice for the next session.
@@ -3243,6 +3282,7 @@ mod tests {
             mute,
             cursor,
             hevc,
+            ClientCommand::SetStreamQuality(StreamQuality::Sharp),
             second,
         ] {
             assert!(sent.contains(&command), "{command:?} is not in {sent:?}");
@@ -3250,6 +3290,7 @@ mod tests {
         view.read_with(&window, |view, _| {
             assert_eq!(view.hud.follow_mode, FollowMode::Cursor);
             assert_eq!(view.hud.media_transport, MediaTransportPref::Tcp);
+            assert_eq!(view.hud.stream_quality, StreamQuality::Sharp);
             assert_eq!(view.hud.capture_mode(), CaptureMode::HotkeysOnly);
             assert!(!view.hud.auto_game_mode && view.hud.host_audio_muted);
             assert!(view.hud.show_host_cursor && view.keys.swap_ctrl_cmd);
@@ -3659,6 +3700,11 @@ mod tests {
                 .apply(&ClientEvent::MediaTransport(MediaTransport::Quic));
             assert!(view.stream_details().contains(" · Transport: QUIC · "));
         });
+        view.update_in(cx, |view, window, cx| {
+            view.show_picture(picture(1), window, cx);
+            let details = view.stream_details();
+            assert!(details.starts_with("Desk · 1600×900 · 60 fps"), "{details}");
+        });
     }
 
     #[gpui::test]
@@ -3935,6 +3981,15 @@ mod tests {
             let choose = ClientCommand::SetMediaTransport(pref);
             assert_eq!(commands(&mut receiver), [choose], "{item}");
         }
+        for (item, quality) in [
+            ("quality-Sharp", StreamQuality::Sharp),
+            ("quality-Native", StreamQuality::Native),
+            ("quality-Balanced", StreamQuality::Balanced),
+        ] {
+            click(item, cx);
+            let choose = ClientCommand::SetStreamQuality(quality);
+            assert_eq!(commands(&mut receiver), [choose], "{item}");
+        }
         click("audio-menu", cx);
         for item in ["mute", "host-mute"] {
             click(item, cx);
@@ -3957,6 +4012,7 @@ mod tests {
         click("input-menu", cx);
         for item in [
             "follow-Off",
+            "quality-Balanced",
             "hotkeys",
             "game-mode",
             "host-cursor",

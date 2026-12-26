@@ -1712,7 +1712,7 @@ mod tests {
         };
         for output in crate::win::outputs() {
             let screen = Gpu::on(&output.adapter)
-                .and_then(|gpu| Ok((gpu.clone(), Screen::new(gpu, (1280, 720), 0)?)));
+                .and_then(|gpu| Ok((gpu.clone(), Screen::new(gpu, (1280, 720), 0, (1280, 720))?)));
             let (gpu, mut screen) = match screen {
                 Ok(screen) => screen,
                 Err(e) => {
