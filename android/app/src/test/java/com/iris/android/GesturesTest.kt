@@ -100,49 +100,49 @@ class GesturesTest {
     }
 
     @Test
-    fun `two fingers scroll and the one that stays does nothing`() {
+    fun `three fingers on the trackpad scroll and those that stay do nothing`() {
         trackpad.touch(DOWN, 0, 100 to 100)
         trackpad.touch(DOWN, 10, 100 to 100, 200 to 100)
-        trackpad.touch(MOVE, 20, 100 to 110, 200 to 110)
-        trackpad.touch(MOVE, 30, 100 to 150, 200 to 150)
-        trackpad.touch(MOVE, 40, 140 to 150, 240 to 150)
+        trackpad.touch(DOWN, 15, 100 to 100, 200 to 100, 300 to 100)
+        trackpad.touch(MOVE, 20, 100 to 110, 200 to 110, 300 to 110)
+        trackpad.touch(MOVE, 30, 100 to 150, 200 to 150, 300 to 150)
+        trackpad.touch(MOVE, 40, 140 to 150, 240 to 150, 340 to 150)
         // The picture follows the fingers: down is wheel up, and right is wheel left.
         assertEquals(listOf("scroll 0.00 1.00", "scroll -1.00 0.00"), out.take().map { it.replace("-0.00", "0.00") })
-        trackpad.touch(UP, 50, 140 to 150)
-        trackpad.touch(MOVE, 60, 300 to 300)
-        trackpad.touch(UP, 70)
+        trackpad.touch(UP, 50, 140 to 150, 240 to 150)
+        trackpad.touch(MOVE, 60, 140 to 150, 440 to 350)
+        trackpad.touch(UP, 70, 140 to 150)
+        trackpad.touch(MOVE, 80, 300 to 300)
+        trackpad.touch(UP, 90)
         assertEquals(emptyList<String>(), out.take())
+        assertEquals(1f, viewport.zoom)
+        assertEquals(0, zooms)
     }
 
     @Test
-    fun `two fingers on the trackpad zoom and pan when they spread, and still scroll afterwards`() {
+    fun `two fingers on the trackpad zoom and pan, and never scroll`() {
         trackpad.touch(DOWN, 0, 400 to 250)
-        // Fingers seldom land together, and the first one may have moved the pointer already.
-        trackpad.touch(MOVE, 5, 420 to 250)
         trackpad.touch(DOWN, 10, 400 to 250, 600 to 250)
         trackpad.touch(MOVE, 20, 390 to 250, 610 to 250)
         trackpad.touch(MOVE, 30, 280 to 250, 720 to 250)
         assertEquals(2f, viewport.zoom, 0.01f)
         assertEquals(-500f, viewport.left, 0.01f)
-        // The same gesture moves the picture, without becoming a scroll.
         trackpad.touch(MOVE, 40, 380 to 250, 820 to 250)
         assertEquals(-400f, viewport.left, 0.01f)
-        assertEquals(2, zooms)
         trackpad.touch(UP, 50, 380 to 250)
         trackpad.touch(MOVE, 60, 100 to 100)
         trackpad.touch(UP, 70)
-        assertEquals(emptyList<String>(), out.take())
 
+        // Without spreading, they only pan.
         trackpad.touch(DOWN, 1000, 400 to 250)
         trackpad.touch(DOWN, 1010, 400 to 250, 600 to 250)
-        trackpad.touch(MOVE, 1020, 400 to 270, 600 to 270)
-        // Fingers that scroll may drift apart.
-        trackpad.touch(MOVE, 1030, 380 to 310, 620 to 310)
-        trackpad.touch(UP, 1040, 380 to 310)
+        trackpad.touch(MOVE, 1020, 410 to 250, 610 to 250)
+        trackpad.touch(MOVE, 1030, 510 to 250, 710 to 250)
+        trackpad.touch(UP, 1040, 510 to 250)
         trackpad.touch(UP, 1050)
-        assertEquals(listOf("scroll 0.00 1.00"), out.take().map { it.replace("-0.00", "0.00") })
+        assertEquals(-300f, viewport.left, 0.01f)
         assertEquals(2f, viewport.zoom, 0.01f)
-        assertEquals(2, zooms)
+        assertEquals(emptyList<String>(), out.take())
 
         // Zoomed in, taps click as before.
         trackpad.tap(2000, 10 to 10, 60 to 10)
@@ -189,14 +189,19 @@ class GesturesTest {
     }
 
     @Test
-    fun `two fingers scroll or zoom, but never both`() {
+    fun `three fingers scroll and two zoom and pan under direct touch`() {
         direct.touch(DOWN, 0, 400 to 250)
         direct.touch(DOWN, 10, 400 to 250, 600 to 250)
-        direct.touch(MOVE, 20, 400 to 270, 600 to 270)
-        direct.touch(MOVE, 30, 400 to 310, 600 to 310)
-        direct.touch(MOVE, 40, 300 to 310, 700 to 310)
-        direct.touch(UP, 50, 300 to 310)
-        direct.touch(UP, 60)
+        // The third finger lands after the others have moved.
+        direct.touch(MOVE, 12, 400 to 262, 600 to 262)
+        direct.touch(DOWN, 15, 400 to 250, 500 to 250, 600 to 250)
+        direct.touch(MOVE, 20, 400 to 270, 500 to 270, 600 to 270)
+        direct.touch(MOVE, 30, 400 to 310, 500 to 310, 600 to 310)
+        direct.touch(MOVE, 40, 300 to 310, 500 to 310, 700 to 310)
+        direct.touch(UP, 50, 300 to 310, 500 to 310)
+        direct.touch(MOVE, 55, 100 to 310, 700 to 310)
+        direct.touch(UP, 60, 300 to 310)
+        direct.touch(UP, 70)
         val scrolled = out.take().map { it.replace("-0.00", "0.00") }
         assertEquals(listOf("move 0.50 0.50", "scroll 0.00 1.00", "scroll 0.00 0.00"), scrolled)
         assertEquals(1f, viewport.zoom)
@@ -212,6 +217,17 @@ class GesturesTest {
         // Zoomed around the middle, so that stays, and the rest moves away from it.
         direct.tap(2000, 0 to 250)
         assertEquals("move 0.25 0.50", out.take().first())
+
+        // Without spreading, two fingers only pan.
+        direct.touch(DOWN, 3000, 400 to 250)
+        direct.touch(DOWN, 3010, 400 to 250, 600 to 250)
+        direct.touch(MOVE, 3020, 410 to 250, 610 to 250)
+        direct.touch(MOVE, 3030, 510 to 250, 710 to 250)
+        direct.touch(UP, 3040, 510 to 250)
+        direct.touch(UP, 3050)
+        assertEquals(-400f, viewport.left, 0.01f)
+        assertEquals(2f, viewport.zoom, 0.01f)
+        assertEquals(emptyList<String>(), out.take())
     }
 
     private fun touchpad(
@@ -229,7 +245,7 @@ class GesturesTest {
     )
 
     @Test
-    fun `two fingers on a hardware touchpad scroll as on the screen, without a click`() {
+    fun `two fingers on a hardware touchpad scroll without a click`() {
         assertTrue(touchpad(DOWN, SCROLL))
         // Android reports the distance against the movement of the fingers.
         assertTrue(touchpad(MOVE, SCROLL, at = 500 to 290, scrolled = 0 to -40))

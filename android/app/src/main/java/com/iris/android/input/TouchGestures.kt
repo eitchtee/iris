@@ -58,11 +58,7 @@ class TrackpadGestures(
     private var start = Finger(0f, 0f)
     private var last = Finger(0f, 0f)
     private var lastTime = 0L
-    private var startSpan = 0f
     private var lastSpan = 0f
-
-    /** Whether two fingers zoom or scroll. Null until they have moved enough to tell. */
-    private var zooming: Boolean? = null
     private var moved = false
     private var lastTapAt: Long? = null
 
@@ -97,17 +93,16 @@ class TrackpadGestures(
         start = frame.fingers.center
         last = start
         lastTime = frame.time
-        zooming = null
-        if (frame.fingers.size == 2) startSpan = frame.fingers.span
+        if (frame.fingers.size == 2) lastSpan = frame.fingers.span
     }
 
     private fun move(frame: TouchFrame) {
         // What the fingers do that stay after others have left belongs to no gesture.
         if (frame.fingers.size != mostFingers && !dragging) return
-        if (mostFingers == 2 && !dragging) return moveTwo(frame.fingers)
         val now = frame.fingers.center
+        val span = if (frame.fingers.size == 2) frame.fingers.span else lastSpan
         if (!moved) {
-            if (distance(start, now) <= SLOP) return
+            if (max(distance(start, now), abs(span - lastSpan)) <= SLOP) return
             moved = true
             if (followsTap && mostFingers == 1) {
                 dragging = true
@@ -115,38 +110,26 @@ class TrackpadGestures(
             }
             // From here on, so that the pointer doesn't leap over the tolerance.
             last = now
+            lastSpan = span
             lastTime = frame.time
             return
         }
-        if (mostFingers == 1 || dragging) {
-            val (dx, dy) = now.x - last.x to now.y - last.y
-            val speed = hypot(dx, dy) / max(1L, frame.time - lastTime)
-            val gain = PIXELS_PER_DP * (SLOWEST + ACCELERATION * speed).coerceAtMost(FASTEST)
-            pointer.moveBy(dx * gain, dy * gain)
-        }
-        last = now
-        lastTime = frame.time
-    }
-
-    private fun moveTwo(fingers: List<Finger>) {
-        val now = fingers.center
-        val span = fingers.span
-        when (zooming) {
-            null -> {
-                val stretched = abs(span - startSpan)
-                val travelled = distance(start, now)
-                if (max(stretched, travelled) <= SLOP) return
-                moved = true
-                zooming = stretched > travelled
+        when {
+            mostFingers == 1 || dragging -> {
+                val (dx, dy) = now.x - last.x to now.y - last.y
+                val speed = hypot(dx, dy) / max(1L, frame.time - lastTime)
+                val gain = PIXELS_PER_DP * (SLOWEST + ACCELERATION * speed).coerceAtMost(FASTEST)
+                pointer.moveBy(dx * gain, dy * gain)
             }
-            true -> {
+            mostFingers == 2 -> {
                 viewport.pinchWith(last, now, lastSpan, span)
                 onZoom()
             }
-            false -> out.scrollWith(last, now)
+            mostFingers == 3 -> out.scrollWith(last, now)
         }
         last = now
         lastSpan = span
+        lastTime = frame.time
     }
 
     private fun lifted(time: Long) {
@@ -234,7 +217,7 @@ class DirectGestures(
     private val schedule: Scheduler,
     private val onZoom: () -> Unit,
 ) : TouchGestures {
-    private enum class State { IDLE, PRESSED, DRAGGING, TWO_FINGERS, SCROLLING, ZOOMING, DONE }
+    private enum class State { IDLE, PRESSED, DRAGGING, SEVERAL_FINGERS, SCROLLING, ZOOMING, DONE }
 
     private var state = State.IDLE
     private var start = Finger(0f, 0f)
@@ -268,9 +251,10 @@ class DirectGestures(
                     out.click(Buttons.RIGHT)
                 }
             }
-        } else if (state == State.PRESSED) {
+        } else if (state != State.DRAGGING && state != State.DONE) {
             cancelLongPress()
-            state = State.TWO_FINGERS
+            // Also when they zoomed already: the third finger can land late.
+            state = State.SEVERAL_FINGERS
             start = frame.fingers.center
             startSpan = frame.fingers.span
         }
@@ -287,11 +271,11 @@ class DirectGestures(
                 point(now)
             }
             State.DRAGGING -> point(frame.fingers[0])
-            State.TWO_FINGERS -> if (frame.fingers.size >= 2) {
-                val stretched = abs(frame.fingers.span - startSpan)
-                val travelled = distance(start, now)
-                if (max(stretched, travelled) > SLOP) {
-                    state = if (stretched > travelled) State.ZOOMING else State.SCROLLING
+            State.SEVERAL_FINGERS -> if (frame.fingers.size >= 2) {
+                val zooms = frame.fingers.size == 2
+                val stretched = if (zooms) abs(frame.fingers.span - startSpan) else 0f
+                if (max(stretched, distance(start, now)) > SLOP) {
+                    state = if (zooms) State.ZOOMING else State.SCROLLING
                     // The wheel turns what is under the pointer.
                     if (state == State.SCROLLING) point(start)
                 }
@@ -317,7 +301,7 @@ class DirectGestures(
         if (frame.fingers.isNotEmpty()) {
             when (state) {
                 // The finger that stays would make the picture jump.
-                State.TWO_FINGERS, State.SCROLLING, State.ZOOMING -> state = State.DONE
+                State.SEVERAL_FINGERS, State.SCROLLING, State.ZOOMING -> state = State.DONE
                 State.DRAGGING -> {
                     out.mouseButton(Buttons.LEFT, false)
                     state = State.DONE
