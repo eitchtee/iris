@@ -1,93 +1,129 @@
+<div align="center">
+
+<img src="docs/assets/logo.png" width="96" alt="">
+
 # Iris
 
-Iris is a native remote desktop for macOS and Windows: an alternative to RustDesk for work and to
-Moonlight for games, in one app. It is written in Rust, with a [`gpui`](https://www.gpui.rs)
-interface and a capture and encoding engine vendored from
-[`tembo/voxl`](https://github.com/tembo/voxl). Devices connect directly to each other, without an
-account or a relay server.
+Native remote desktop for macOS and Windows — work and gaming in one Rust app.
+
+[![Latest release](https://img.shields.io/github/v/release/eitchtee/iris)](https://github.com/eitchtee/iris/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/eitchtee/iris/ci.yml?branch=main&label=CI)](https://github.com/eitchtee/iris/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![macOS Apple silicon and Windows x64](https://img.shields.io/badge/platforms-macOS%20Apple%20silicon%20%7C%20Windows%20x64-lightgrey)](#download-and-install)
+
+</div>
+
+Iris lets you use one computer from another, over your LAN or
+[Tailscale](https://tailscale.com). The two connect directly: there is no account and no relay
+server. The same app shares a computer and connects to others.
+
+The interface is built with [`gpui`](https://www.gpui.rs), and video goes through each system's own
+GPU pipeline: DXGI Desktop Duplication and Media Foundation on Windows, ScreenCaptureKit and
+VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C libraries.
+
+## Screenshots
+
+![The Devices page, with saved devices and others found on the network](docs/assets/screenshot-devices.png)
+
+![The Share this device page, with trusted clients and Remote Unlock](docs/assets/screenshot-share.png)
 
 ## Features
 
+### Video and network
+
 | | |
 | --- | --- |
-| **Multiple monitors** | Switch between the host's displays without reconnecting |
-| **Follow mode** | The stream moves to the display with the cursor, the active window, or whichever changed last |
-| **Game mode** | Pointer lock, raw mouse movement and physical keys (HID scancodes). Starts and ends by itself when a game on the host takes or releases the mouse |
-| **Hotkey capture** | Alt+Tab, Cmd+Space and other OS shortcuts go to the host; Ctrl+Alt+Shift+G gives them back |
-| **Swap Ctrl & Cmd/Win** | For each host: Ctrl+C on Windows copies on a Mac as Cmd+C, and the other way round |
-| **Sound** | Plays the host's sound, and can mute its speakers meanwhile |
+| **Hardware video** | H.264 and HEVC (H.265). Hosts keep pictures on the GPU from capture to encoder, using NVENC, AMF or Quick Sync through Media Foundation on Windows, and VideoToolbox on macOS |
+| **Codec** | `Auto`, `H.264` or `HEVC` for each host. HEVC needs hardware for it on both computers |
+| **Sharpness** | `Balanced`, `Sharp` or `Native` for each host, from fastest to full resolution |
+| **Transport** | Video, sound and mouse movement use QUIC (UDP) where the network allows it, and fall back to TCP. Both use the same port number, 7890 by default. Choose `Auto`, `QUIC` or `TCP` for each host |
+| **Multiple monitors** | Switch between the host's displays during a session, or let the stream follow the cursor or the active window |
+
+### Input
+
+| | |
+| --- | --- |
+| **Game Mode** | Pointer lock, raw mouse movement and physical key codes (HID). It turns on and off by itself as games on the host take and release the mouse |
+| **Hotkey capture** | Alt+Tab, Cmd+Space and other system shortcuts go to the host. Ctrl+Alt+Shift+G gives them back |
+| **Swap Ctrl & Cmd/Win** | For each host, so that Ctrl+C on Windows copies on a Mac, and the other way round |
+| **Local cursor** | Your own cursor takes the shape of the host's, so it moves without waiting for the network |
+
+### Sound, clipboard and files
+
+| | |
+| --- | --- |
+| **Sound** | Hear the host, mute its speakers meanwhile, or mute it on your side |
 | **Clipboard** | Text and images, in both directions |
-| **File transfer** | Browse all drives and folders of the host, and upload and download anywhere on it |
-| **Remote unlock** | Connecting wakes the display; unlock [Windows](docs/WINDOWS_UNLOCK.md) and [macOS](docs/MACOS_UNLOCK.md) hosts. One click on **Enable Remote Unlock** sets it up |
-| **Discovery and pairing** | Finds hosts on the LAN over mDNS; each device proves an Ed25519 identity that the host approves once |
-| **Hardware video** | H.264 and HEVC (H.265), encoded and decoded through Media Foundation on Windows and VideoToolbox on macOS. HEVC is used where both computers have the hardware for it, or choose the codec for each host |
-| **QUIC transport** | Video, sound and mouse movement go over QUIC (UDP) where the network lets it through, and over TCP where it doesn't. Choose Auto, QUIC or TCP for each host |
+| **File transfer** | Browse the host's drives and folders, and upload and download |
 
-Connections use TLS, and clients pin the host's certificate the first time they connect.
+### Security
 
-## Install on Windows
+| | |
+| --- | --- |
+| **Encryption** | TLS. Clients pin the host's certificate the first time they connect |
+| **Pairing** | Each device has an Ed25519 identity, which someone at the host approves once. **Revoke** removes a device; **Block** also refuses it from then on, until you **Unblock** it |
+| **Session monitor** | A window on the host shows who is connected and controls what they may do. Remote input cannot reach it, and it minimizes when it loses focus |
+| **Remote Unlock** | An optional service that reaches the lock screen, and UAC prompts on [Windows](docs/WINDOWS_UNLOCK.md). It accepts connections only while Iris is open. On [macOS](docs/MACOS_UNLOCK.md) it is still experimental |
 
-From the [releases](../../releases), get either:
+### Everyday use
 
-- `Iris-windows-x86_64.msi`, which installs Iris for all users and adds it to the Start menu. A
-  newer one replaces it.
-- `Iris-windows-x86_64.exe`, which runs from anywhere without installing.
+| | |
+| --- | --- |
+| **Discovery** | Finds hosts over mDNS and Tailscale, and tries a host's other addresses when one stops answering |
+| **Start on login** | Starts in the system tray or the menu bar |
+| **Keep screen awake** | For each host, on your computer, the host or both |
+| **Updates** | Installs new versions from GitHub Releases, after checking their SHA-256 |
 
-Neither is signed, so SmartScreen may warn: choose **More info** > **Run anyway**.
+## Download and install
 
-Uninstalling keeps your settings and pairings in `%APPDATA%\Iris`. It also keeps the service for
-remote unlock, so click **Disable Remote Unlock** first if you want that gone too.
+Get the [latest release](https://github.com/eitchtee/iris/releases/latest):
 
-## Install on macOS
+| System | File | |
+| --- | --- | --- |
+| Windows x64 | `Iris-windows-x86_64.msi` | Installs for all users and adds Iris to the Start menu |
+| Windows x64 | `Iris-windows-x86_64.exe` | Portable: runs from anywhere |
+| macOS 13 or newer, Apple silicon | `Iris-macos-arm64.dmg` | Open it and drag Iris to Applications |
 
-Open `Iris-macos-arm64.dmg` from the [releases](../../releases) and drag Iris to Applications. It
-needs a Mac with Apple silicon and macOS 13 or newer. Iris is not notarized, so macOS blocks it the
-first time: allow it in System Settings > Privacy & Security.
+**Windows:** the files are not signed, so SmartScreen may warn. Choose **More info** > **Run anyway**.
 
-## Updates
+**macOS:** Iris is not notarized, so Gatekeeper blocks it the first time. Allow it in
+**System Settings** > **Privacy & Security**.
 
-Iris looks for a newer release when it starts, and **Settings > Updates** installs it. Turn off
+### Automatic updates
+
+Iris looks for a newer release when it starts, and **Settings** > **Updates** installs it. Turn off
 **Check for updates automatically** there to look only when you ask.
 
-## Build and run
+### Uninstalling on Windows
 
-Iris needs Rust 1.101 or newer.
+Click **Disable Remote Unlock** first if you enabled it, because uninstalling Iris leaves that
+service behind. Your settings and pairings stay in `%APPDATA%\Iris`.
 
-**Windows:** install the Visual Studio Build Tools with "Desktop development with C++". GPU H.264
-and HEVC need no other C libraries: no vcpkg, LLVM or x264.
+## Quick start
 
-**macOS:** install Xcode, and open it once so that it can finish setting up.
+1. **Share.** On the computer to control, open **Share this device** and click **Start sharing**. On
+   macOS, first allow Iris under Screen Recording and Accessibility; the page shows what is missing.
+2. **Connect.** On the other computer, pick it from the list or enter its address.
+3. **Approve.** Compare the device ID, then approve the request on the first computer.
 
-Then, on either:
+Closing the main window leaves Iris, and sharing, running in the system tray or the menu bar. Quit
+from the menu of that icon. **Stop sharing** ends sharing; otherwise it resumes the next time Iris
+opens.
+
+To also reach the lock screen, approve your devices, then click **Enable Remote Unlock** under
+**Readiness** on the same page. Read the guide for [Windows](docs/WINDOWS_UNLOCK.md) or
+[macOS](docs/MACOS_UNLOCK.md) first: the service gives paired devices more access.
+
+## Build from source
+
+You need Rust 1.101 or newer, and:
+
+- **Windows:** the Visual Studio Build Tools with "Desktop development with C++"
+- **macOS:** Xcode, opened once so that it can finish setting up
 
 ```sh
 cargo run --release -p iris-app
 ```
-
-1. On the computer to control, open **Share this device** and click **Start sharing**. On
-   macOS, allow Iris under Screen Recording and Accessibility first; the page shows what is missing.
-2. On the other one, pick it from the list, or enter its address. The default port is 7890, TCP and, for
-   QUIC, also UDP.
-3. Compare the device ID, then approve the request on the first computer.
-
-While sharing is on, opening Iris again resumes it. **Stop sharing** ends that.
-
-Closing the main window leaves Iris, and sharing, running in the system tray or the menu bar. Quit
-from the menu of that icon, or turn off **Close to system tray** in the settings.
-
-To also reach the lock screen, approve your devices and then click **Enable Remote Unlock** under
-**Readiness** on the same page. Iris asks for an administrator and installs the service itself.
-
-## Crates
-
-| Crate | What it does |
-| --- | --- |
-| [`iris-app`](crates/iris-app) | The desktop app: connect to devices and share this one |
-| [`iris-host`](crates/iris-host) | Pairing, discovery, and the session and file server. Also a program without a window |
-| [`iris-voxl`](crates/iris-voxl) | Screen capture, input injection, clipboard and encoding |
-| [`iris-decode`](crates/iris-decode) | Video and audio decoding |
-| [`iris-input-capture`](crates/iris-input-capture) | Pointer lock, raw input and hotkey capture on the client |
-| [`iris-proto`](crates/iris-proto) | Messages, binary frames, device identity and key codes |
 
 Before sending a change:
 
@@ -97,8 +133,27 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-## Documentation
+## Workspace architecture
+
+| Crate | What it does |
+| --- | --- |
+| [`iris-app`](crates/iris-app) | The desktop app: connects to devices, shares this one, and updates itself |
+| [`iris-host`](crates/iris-host) | Pairing, discovery, and the session and file server. Also a program without a window, for Remote Unlock |
+| [`iris-voxl`](crates/iris-voxl) | Screen and sound capture, input injection, clipboard and encoding |
+| [`iris-decode`](crates/iris-decode) | Video decoding and sound output |
+| [`iris-input-capture`](crates/iris-input-capture) | Pointer lock, raw input and hotkey capture on the client |
+| [`iris-proto`](crates/iris-proto) | Messages, binary frames, device identity and key codes |
+
+## Documentation and credits
 
 - [Protocol](docs/PROTOCOL.md)
-- [Remote unlock on Windows](docs/WINDOWS_UNLOCK.md)
-- [Remote unlock on macOS](docs/MACOS_UNLOCK.md)
+- [Remote Unlock on Windows](docs/WINDOWS_UNLOCK.md)
+- [Remote Unlock on macOS](docs/MACOS_UNLOCK.md)
+
+The capture and encoding engine started as [`tembo/voxl`](https://github.com/tembo/voxl);
+[`UPSTREAM.md`](crates/iris-voxl/UPSTREAM.md) lists what Iris changed. The interface uses
+[`gpui`](https://www.gpui.rs), from the makers of [Zed](https://zed.dev).
+
+## License
+
+[MIT](LICENSE). The code from voxl keeps [its own MIT license](crates/iris-voxl/LICENSE).

@@ -820,7 +820,7 @@ mod tests {
     #[test]
     fn remote_paths_follow_the_style_of_the_host() {
         for (folder, joined) in [
-            (r"C:\Users\Trotta", r"C:\Users\Trotta\pic.png"),
+            (r"C:\Users\Alice", r"C:\Users\Alice\pic.png"),
             (r"C:\", r"C:\pic.png"),
             (r"\\nas\share\", r"\\nas\share\pic.png"),
             ("/Users/foo", "/Users/foo/pic.png"),
