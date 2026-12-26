@@ -1,4 +1,4 @@
-//! H.264 decoding with Windows' Media Foundation decoder, on the GPU where there is one.
+//! H.264 and HEVC decoding with Windows' Media Foundation decoders, on the GPU where there is one.
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -10,21 +10,24 @@ use windows::core::{Interface, Result as WinResult};
 use windows::Win32::Foundation::{E_UNEXPECTED, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoDevice,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoDecrementMTAUsage, CoIncrementMTAUsage, CLSCTX_INPROC_SERVER,
-    CO_MTA_USAGE_COOKIE,
+    CoCreateInstance, CoDecrementMTAUsage, CoIncrementMTAUsage, CoTaskMemFree,
+    CLSCTX_INPROC_SERVER, CO_MTA_USAGE_COOKIE,
 };
 
 use yuv::{yuv_nv12_to_bgra, YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix};
 
 use crate::h264::{nal_units, NalUnitType};
-use crate::video::{DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
+use crate::hevc;
+use crate::video::{Codec, DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
 
 /// How long to wait for a picture that is still being decoded. Only damaged frames take this long.
 const PICTURE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -84,6 +87,7 @@ struct OutputLayout {
 }
 
 pub struct MfDecoder {
+    codec: Codec,
     transform: IMFTransform,
     hardware: bool,
     layout: OutputLayout,
@@ -103,36 +107,54 @@ pub struct MfDecoder {
 unsafe impl Send for MfDecoder {}
 
 impl MfDecoder {
-    /// Decodes on the GPU, or in software if there is no usable one.
-    pub fn new() -> Result<Self, DecodeError> {
-        Self::open(true).or_else(|error| {
+    /// Decodes on the GPU. Without a usable one, H.264 is decoded in software and HEVC not at all:
+    /// its software decoder holds a picture back, in spite of `MF_LOW_LATENCY`.
+    ///
+    /// [`DecodeError::NoDecoder`] if Windows has none for HEVC, which is an optional extension.
+    pub fn new(codec: Codec) -> Result<Self, DecodeError> {
+        let decoder = Self::open(codec, true);
+        if codec == Codec::Hevc {
+            return decoder;
+        }
+        decoder.or_else(|error| {
             tracing::warn!(%error, "no GPU H.264 decoding, using software");
-            Self::open(false)
+            Self::open(codec, false)
         })
     }
 
-    fn open(hardware: bool) -> Result<Self, DecodeError> {
+    fn open(codec: Codec, hardware: bool) -> Result<Self, DecodeError> {
         let session = MfSession::start()?;
         unsafe {
-            let transform: IMFTransform =
-                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
-                    .context("creating the H.264 decoder")?;
+            let (transform, subtype): (IMFTransform, _) = match codec {
+                Codec::H264 => (
+                    CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+                        .context("creating the H.264 decoder")?,
+                    MFVideoFormat_H264,
+                ),
+                Codec::Hevc => (hevc_transform()?, MFVideoFormat_HEVC),
+            };
             transform
                 .GetAttributes()
                 .and_then(|a| a.SetUINT32(&MF_LOW_LATENCY, 1))
                 .context("enabling low latency")?;
             if hardware {
-                attach_gpu(&transform).context("attaching the GPU")?;
+                attach_gpu(&transform, codec).context("attaching the GPU")?;
             }
 
             let input = MFCreateMediaType().context("MFCreateMediaType")?;
             input
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .and_then(|()| input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264))
+                .and_then(|()| input.SetGUID(&MF_MT_SUBTYPE, &subtype))
+                .and_then(|()| match codec {
+                    Codec::H264 => Ok(()),
+                    // It offers no usable output without a size. The stream's own replaces it.
+                    Codec::Hevc => input.SetUINT64(&MF_MT_FRAME_SIZE, 1920 << 32 | 1080),
+                })
                 .and_then(|()| transform.SetInputType(0, &input, 0))
                 .context("setting the input type")?;
 
             let mut decoder = Self {
+                codec,
                 transform,
                 hardware,
                 layout: OutputLayout::default(),
@@ -191,8 +213,11 @@ impl MfDecoder {
         }
         // The decoder works on threads of its own, and also asks for more input while they are busy
         // with this one. Draining it would wait for them, but drops the reference frames.
-        let has_picture = nal_units(annex_b)
-            .any(|nal| matches!(nal.unit_type, NalUnitType::Slice | NalUnitType::Idr));
+        let has_picture = match self.codec {
+            Codec::H264 => nal_units(annex_b)
+                .any(|nal| matches!(nal.unit_type, NalUnitType::Slice | NalUnitType::Idr)),
+            Codec::Hevc => hevc::nal_units(annex_b).any(|nal| nal.unit_type.is_vcl()),
+        };
         let deadline = Instant::now() + PICTURE_TIMEOUT;
         let (mut newest, mut done) = (None, !has_picture);
         loop {
@@ -374,7 +399,10 @@ impl VideoDecoder for MfDecoder {
             return Err(self.fail(DecodeError::InvalidData("no NAL units")));
         }
         self.awaiting_keyframe = false;
-        let annex_b = &*without_reordering(annex_b);
+        let annex_b = &*match self.codec {
+            Codec::H264 => without_reordering(annex_b),
+            Codec::Hevc => Cow::Borrowed(annex_b),
+        };
         self.pending
             .push_back((self.next_id, timestamp_us, display_gen));
         let result = self
@@ -518,9 +546,39 @@ fn push_golomb(bits: &mut Vec<bool>, value: u32) {
     bits.extend((0..=len).rev().map(|i| value >> i & 1 == 1));
 }
 
+/// The HEVC decoder that Windows ranks first. Only synchronous ones, as `MfDecoder` drives them;
+/// those still decode on the GPU.
+unsafe fn hevc_transform() -> Result<IMFTransform, DecodeError> {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_HEVC,
+    };
+    let (mut found, mut count) = (std::ptr::null_mut(), 0);
+    MFTEnumEx(
+        MFT_CATEGORY_VIDEO_DECODER,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        Some(&input),
+        None,
+        &mut found,
+        &mut count,
+    )
+    .context("looking for an HEVC decoder")?;
+    // Takes every entry, so that all are released, and then frees the array itself.
+    let decoders: Vec<Option<IMFActivate>> =
+        (0..count as usize).map(|i| found.add(i).read()).collect();
+    CoTaskMemFree(Some(found.cast_const().cast()));
+    decoders
+        .into_iter()
+        .flatten()
+        .next()
+        .ok_or(DecodeError::NoDecoder)?
+        .ActivateObject()
+        .context("creating the HEVC decoder")
+}
+
 /// Lets the decoder use a GPU's video engine: the discrete one's, which has more memory of its own
 /// and is several times faster, if there is one.
-unsafe fn attach_gpu(transform: &IMFTransform) -> WinResult<()> {
+unsafe fn attach_gpu(transform: &IMFTransform, codec: Codec) -> WinResult<()> {
     let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
     let memory = |a: &IDXGIAdapter1| a.GetDesc1().map_or(0, |d| d.DedicatedVideoMemory);
     // The first of those with the most, so the default one if they are equal.
@@ -541,6 +599,15 @@ unsafe fn attach_gpu(transform: &IMFTransform) -> WinResult<()> {
         None,
     )?;
     let device = device.ok_or(E_UNEXPECTED)?;
+    // With a GPU that can't, the decoder would quietly use software.
+    if codec == Codec::Hevc
+        && !device
+            .cast::<ID3D11VideoDevice>()?
+            .CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12)?
+            .as_bool()
+    {
+        return Err(MF_E_UNSUPPORTED_D3D_TYPE.into());
+    }
     // The decoder calls it from its own threads.
     let _ = device
         .cast::<ID3D11Multithread>()?
@@ -734,7 +801,7 @@ mod tests {
 
     #[test]
     fn software_fallback_decodes() {
-        let mut decoder = MfDecoder::open(false).expect("Windows ships this decoder");
+        let mut decoder = MfDecoder::open(Codec::H264, false).expect("Windows ships this decoder");
         let unit = include_bytes!("../tests/fixtures/320x180.h264");
         // The whole clip as one unit: only its newest picture comes back.
         let frame = decoder.decode(unit, 7, 1, true).expect("decodes");
@@ -758,7 +825,7 @@ mod tests {
         assert_eq!(units.len(), 6);
         for hardware in [true, false] {
             // Not every machine that runs this has a GPU.
-            let Ok(mut decoder) = MfDecoder::open(hardware) else {
+            let Ok(mut decoder) = MfDecoder::open(Codec::H264, hardware) else {
                 assert!(hardware, "Windows ships this decoder");
                 continue;
             };
@@ -830,7 +897,7 @@ mod tests {
         };
 
         let _one_core = OneCore::pin();
-        let mut decoder = MfDecoder::open(false).expect("Windows ships this decoder");
+        let mut decoder = MfDecoder::open(Codec::H264, false).expect("Windows ships this decoder");
         awaits_keyframe(&mut decoder);
         play(&mut decoder, "at the start");
         decoder.flush().expect("flushes");

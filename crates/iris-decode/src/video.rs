@@ -3,6 +3,12 @@
 use bytes::Bytes;
 use thiserror::Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
     pub width: u32,
@@ -46,9 +52,9 @@ pub enum DecodeError {
     /// Nothing can be decoded until a keyframe arrives, so request one from the host.
     #[error("waiting for a keyframe")]
     AwaitingKeyframe,
-    #[error("no H.264 decoder is available")]
+    #[error("no video decoder is available")]
     NoDecoder,
-    #[error("malformed H.264: {0}")]
+    #[error("malformed video: {0}")]
     InvalidData(&'static str),
     #[error("{operation} failed with status {status:#010x}")]
     Platform {
@@ -63,7 +69,8 @@ pub enum DecodeError {
 pub trait VideoDecoder: Send {
     fn backend_name(&self) -> &'static str;
 
-    /// Decodes one access unit: Annex B, with SPS and PPS before each keyframe.
+    /// Decodes one access unit: Annex B, with the parameter sets (SPS and PPS, and VPS for
+    /// HEVC) before each keyframe.
     ///
     /// `None` means that no picture is ready. If the decoder has fallen behind and several are,
     /// only the newest is returned.
@@ -104,16 +111,35 @@ impl VideoDecoder for StubDecoder {
     }
 }
 
-/// The platform's native decoder, or [`StubDecoder`] if it has none that starts.
-pub fn create_default_decoder() -> Box<dyn VideoDecoder> {
+/// The platform's native decoder for `codec`.
+pub fn create_decoder(codec: Codec) -> Result<Box<dyn VideoDecoder>, DecodeError> {
     #[cfg(target_os = "windows")]
-    match crate::win_mf::MfDecoder::new() {
-        Ok(decoder) => return Box::new(decoder),
-        Err(error) => tracing::warn!(%error, "Media Foundation H.264 decoder unavailable"),
-    }
+    return Ok(Box::new(crate::win_mf::MfDecoder::new(codec)?));
     // Its session starts at the first keyframe, so creating it cannot fail.
     #[cfg(target_os = "macos")]
-    return Box::new(crate::mac_vt::VtDecoder::default());
-    #[cfg(not(target_os = "macos"))]
-    Box::new(StubDecoder)
+    return Ok(Box::new(crate::mac_vt::VtDecoder::new(codec)));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = codec;
+        Err(DecodeError::NoDecoder)
+    }
+}
+
+/// The platform's native H.264 decoder, or [`StubDecoder`] if it has none that starts.
+pub fn create_default_decoder() -> Box<dyn VideoDecoder> {
+    create_decoder(Codec::H264).unwrap_or_else(|error| {
+        tracing::warn!(%error, "H.264 decoder unavailable");
+        Box::new(StubDecoder)
+    })
+}
+
+/// Whether this computer decodes HEVC in hardware. On Windows it starts a decoder to find out, so keep the
+/// answer.
+pub fn hevc_decode_available() -> bool {
+    #[cfg(target_os = "windows")]
+    return crate::win_mf::MfDecoder::new(Codec::Hevc).is_ok();
+    #[cfg(target_os = "macos")]
+    return crate::mac_vt::hevc_decode_available();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    false
 }

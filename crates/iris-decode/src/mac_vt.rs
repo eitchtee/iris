@@ -1,13 +1,14 @@
-//! H.264 decoding with VideoToolbox. Pictures stay on the GPU as IOSurfaces.
+//! H.264 and HEVC decoding with VideoToolbox. Pictures stay on the GPU as IOSurfaces.
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut, NonNull};
 
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, Type};
 use objc2_core_media::{
-    kCMBlockBufferAssureMemoryNowFlag, kCMTimeInvalid, CMBlockBuffer, CMFormatDescription,
-    CMSampleBuffer, CMSampleTimingInfo, CMTime,
+    kCMBlockBufferAssureMemoryNowFlag, kCMTimeInvalid, kCMVideoCodecType_HEVC, CMBlockBuffer,
+    CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime,
     CMVideoFormatDescriptionCreateFromH264ParameterSets,
+    CMVideoFormatDescriptionCreateFromHEVCParameterSets,
 };
 use objc2_core_video::{
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
@@ -19,12 +20,13 @@ use objc2_core_video::{
 };
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord,
-    VTDecompressionSession,
+    VTDecompressionSession, VTIsHardwareDecodeSupported,
 };
 use yuv::{yuv_nv12_to_bgra, YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix};
 
 use crate::h264::{annex_b_to_avcc, extract_sps_pps};
-use crate::video::{DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
+use crate::hevc::{annex_b_to_hvcc, extract_vps_sps_pps};
+use crate::video::{Codec, DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
 
 /// A reference to a `CVPixelBuffer`, released on drop. (`CFRelease`, which `CFRetained` calls, is
 /// what `CVPixelBufferRelease` does.)
@@ -99,8 +101,8 @@ impl RetainedCvPixelBuffer {
     }
 }
 
-#[derive(Default)]
 pub struct VtDecoder {
+    codec: Codec,
     /// Starts at the first keyframe and is replaced when the parameter sets change.
     session: Option<Session>,
     /// Set by a flush: the session is fine, but the next frame must be a keyframe.
@@ -110,8 +112,7 @@ pub struct VtDecoder {
 struct Session {
     session: CFRetained<VTDecompressionSession>,
     format: CFRetained<CMFormatDescription>,
-    sps: Vec<u8>,
-    pps: Vec<u8>,
+    parameter_sets: Vec<Vec<u8>>,
 }
 
 // SAFETY: VideoToolbox sessions and format descriptions may be used from any thread, and
@@ -173,20 +174,27 @@ unsafe fn take<T: Type>(
 }
 
 impl Session {
-    fn new(sps: &[u8], pps: &[u8]) -> Result<Self, DecodeError> {
+    fn new(codec: Codec, parameter_sets: &[&[u8]]) -> Result<Self, DecodeError> {
         let format = unsafe {
-            let mut pointers = [NonNull::from(sps).cast::<u8>(), NonNull::from(pps).cast()];
-            let mut sizes = [sps.len(), pps.len()];
+            let mut pointers: Vec<NonNull<u8>> = parameter_sets
+                .iter()
+                .map(|&set| NonNull::from(set).cast())
+                .collect();
+            let mut sizes: Vec<usize> = parameter_sets.iter().map(|set| set.len()).collect();
+            let count = parameter_sets.len();
+            let pointers = NonNull::from(&mut *pointers).cast();
+            let sizes = NonNull::from(&mut *sizes).cast();
             let mut format = null();
-            let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                None,
-                pointers.len(),
-                NonNull::from(&mut pointers).cast(),
-                NonNull::from(&mut sizes).cast(),
-                4,
-                NonNull::from(&mut format),
-            );
-            take("reading SPS and PPS", status, format.cast_mut())?
+            let out = NonNull::from(&mut format);
+            let status = match codec {
+                Codec::H264 => CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    None, count, pointers, sizes, 4, out,
+                ),
+                Codec::Hevc => CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    None, count, pointers, sizes, 4, None, out,
+                ),
+            };
+            take("reading the parameter sets", status, format.cast_mut())?
         };
 
         let session = unsafe {
@@ -221,17 +229,16 @@ impl Session {
         Ok(Self {
             session,
             format,
-            sps: sps.to_vec(),
-            pps: pps.to_vec(),
+            parameter_sets: parameter_sets.iter().map(|set| set.to_vec()).collect(),
         })
     }
 
     fn decode(
         &self,
-        avcc: &[u8],
+        units: &[u8],
         timestamp_us: u64,
     ) -> Result<Option<RetainedCvPixelBuffer>, DecodeError> {
-        let sample = self.sample(avcc, timestamp_us)?;
+        let sample = self.sample(units, timestamp_us)?;
         let mut output = Output::default();
         let status = unsafe {
             let status = self.session.decode_frame(
@@ -252,29 +259,29 @@ impl Session {
 
     fn sample(
         &self,
-        avcc: &[u8],
+        units: &[u8],
         timestamp_us: u64,
     ) -> Result<CFRetained<CMSampleBuffer>, DecodeError> {
         unsafe {
-            // Core Media allocates the memory, so the sample does not borrow `avcc`.
+            // Core Media allocates the memory, so the sample does not borrow `units`.
             let mut block = null_mut();
             let status = CMBlockBuffer::create_with_memory_block(
                 None,
                 null_mut(),
-                avcc.len(),
+                units.len(),
                 None,
                 null(),
                 0,
-                avcc.len(),
+                units.len(),
                 kCMBlockBufferAssureMemoryNowFlag,
                 NonNull::from(&mut block),
             );
             let block = take("CMBlockBufferCreateWithMemoryBlock", status, block)?;
             let status = CMBlockBuffer::replace_data_bytes(
-                NonNull::from(avcc).cast(),
+                NonNull::from(units).cast(),
                 &block,
                 0,
-                avcc.len(),
+                units.len(),
             );
             check("CMBlockBufferReplaceDataBytes", status)?;
 
@@ -292,7 +299,7 @@ impl Session {
                 1,
                 &timing,
                 1,
-                &avcc.len(),
+                &units.len(),
                 NonNull::from(&mut sample),
             );
             take("CMSampleBufferCreateReady", status, sample)
@@ -300,7 +307,21 @@ impl Session {
     }
 }
 
+/// Whether this Mac has a video engine that decodes HEVC.
+pub(crate) fn hevc_decode_available() -> bool {
+    // SAFETY: it only takes a codec type.
+    unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
+}
+
 impl VtDecoder {
+    pub fn new(codec: Codec) -> Self {
+        Self {
+            codec,
+            session: None,
+            flushed: false,
+        }
+    }
+
     fn decode_unit(
         &mut self,
         annex_b: &[u8],
@@ -308,22 +329,29 @@ impl VtDecoder {
         is_keyframe: bool,
     ) -> Result<Option<RetainedCvPixelBuffer>, DecodeError> {
         if is_keyframe {
-            if let Some((sps, pps)) = extract_sps_pps(annex_b) {
+            let parameter_sets = match self.codec {
+                Codec::H264 => extract_sps_pps(annex_b).map(|(sps, pps)| vec![sps, pps]),
+                Codec::Hevc => extract_vps_sps_pps(annex_b).map(Vec::from),
+            };
+            if let Some(sets) = parameter_sets {
                 let current = self.session.as_ref();
-                if !current.is_some_and(|s| s.sps == sps && s.pps == pps) {
-                    self.session = Some(Session::new(sps, pps)?);
+                if !current.is_some_and(|s| s.parameter_sets == sets) {
+                    self.session = Some(Session::new(self.codec, &sets)?);
                 }
             }
         }
         let session = self
             .session
             .as_ref()
-            .ok_or(DecodeError::InvalidData("keyframe without SPS and PPS"))?;
-        let avcc = annex_b_to_avcc(annex_b);
-        if avcc.is_empty() {
+            .ok_or(DecodeError::InvalidData("keyframe without parameter sets"))?;
+        let units = match self.codec {
+            Codec::H264 => annex_b_to_avcc(annex_b),
+            Codec::Hevc => annex_b_to_hvcc(annex_b),
+        };
+        if units.is_empty() {
             return Err(DecodeError::InvalidData("no picture data"));
         }
-        session.decode(&avcc, timestamp_us)
+        session.decode(&units, timestamp_us)
     }
 }
 

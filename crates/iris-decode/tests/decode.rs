@@ -1,22 +1,30 @@
-//! Decodes real H.264 with the platform's decoder.
+//! Decodes real H.264 and HEVC with the platform's decoder.
 //!
 //! Each clip holds a keyframe and two delta frames. The left half is blue, red, then blue, and the
-//! right half is the other colour. 180 and 360 are not multiples of 16, so the pictures are also
-//! cropped. Made with ffmpeg and x264 (`-tune zerolatency`, `aud=1`, BT.601 limited range).
+//! right half is the other colour. 180, 360 and 1080 are not multiples of 16, so the pictures are
+//! also cropped. Made with ffmpeg, x264 and x265 (`-tune zerolatency`, `aud=1`, BT.601 limited range).
 #![cfg(any(target_os = "windows", target_os = "macos"))]
 
-use iris_decode::{create_default_decoder, DecodeError, DecodedFrame, VideoDecoder};
+use iris_decode::{
+    create_decoder, create_default_decoder, hevc_decode_available, Codec, DecodeError,
+    DecodedFrame, VideoDecoder,
+};
 
 const SMALL: &[u8] = include_bytes!("fixtures/320x180.h264");
 const LARGE: &[u8] = include_bytes!("fixtures/640x360.h264");
+const SMALL_HEVC: &[u8] = include_bytes!("fixtures/320x180.hevc");
+const LARGE_HEVC: &[u8] = include_bytes!("fixtures/640x360.hevc");
+/// Also the size that the Windows decoder starts out with.
+const FULL_HD_HEVC: &[u8] = include_bytes!("fixtures/1920x1080.hevc");
 const RED: [u8; 3] = [0, 0, 255];
 const BLUE: [u8; 3] = [255, 0, 0];
 
 /// Splits a clip into frames at its access unit delimiters.
 fn frames(clip: &[u8]) -> Vec<&[u8]> {
-    let delimiter = [0, 0, 0, 1, 9];
+    // Every clip starts with one: a start code, and a header that differs between the codecs.
+    let delimiter = &clip[..5];
     let mut starts: Vec<_> = (0..clip.len())
-        .filter(|&i| clip[i..].starts_with(&delimiter))
+        .filter(|&i| clip[i..].starts_with(delimiter))
         .collect();
     starts.push(clip.len());
     starts.windows(2).map(|w| &clip[w[0]..w[1]]).collect()
@@ -90,4 +98,37 @@ fn moves_between_threads() {
         .join()
         .expect("decodes on another thread");
     play(&mut *create_default_decoder(), SMALL, (320, 180), 2);
+}
+
+#[test]
+fn hevc_decodes_wherever_it_is_available() {
+    let available = hevc_decode_available();
+    println!("HEVC available: {available}");
+    if !available {
+        // A Mac without the video engine still decodes in software.
+        #[cfg(target_os = "windows")]
+        assert!(matches!(
+            create_decoder(Codec::Hevc),
+            Err(DecodeError::NoDecoder
+                | DecodeError::Platform {
+                    operation: "attaching the GPU",
+                    ..
+                })
+        ));
+        return;
+    }
+    let mut decoder = create_decoder(Codec::Hevc).expect("available");
+    println!("decoding with {}", decoder.backend_name());
+    play(&mut *decoder, SMALL_HEVC, (320, 180), 1);
+    play(&mut *decoder, LARGE_HEVC, (640, 360), 2);
+    play(
+        &mut *create_decoder(Codec::Hevc).expect("available"),
+        FULL_HD_HEVC,
+        (1920, 1080),
+        0,
+    );
+    decoder.flush().expect("flushes");
+    let delta = decoder.decode(frames(SMALL_HEVC)[1], 0, 0, false);
+    assert!(matches!(delta, Err(DecodeError::AwaitingKeyframe)));
+    play(&mut *decoder, SMALL_HEVC, (320, 180), 3);
 }
