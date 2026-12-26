@@ -42,7 +42,10 @@ if [[ -n $p12 ]]; then
     # xargs takes off the quotes around the paths in the list.
     security list-keychains -d user | xargs security list-keychains -d user -s "$keychain"
 
-    printf %s "$p12" | tr -d '[:space:]' | base64 --decode >"$work/cert.p12"
+    # The base64 program of macOS has refused a valid certificate.
+    printf %s "$p12" | "$work/venv/bin/python" -c 'import base64, sys
+sys.stdout.buffer.write(base64.b64decode("".join(sys.stdin.read().split()), validate=True))' \
+        >"$work/cert.p12"
     security import "$work/cert.p12" -k "$keychain" -A -t cert -f pkcs12 -P "$p12_password"
     rm "$work/cert.p12"
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" \
