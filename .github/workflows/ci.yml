@@ -26,7 +26,19 @@ jobs:
         with:
           targets: ${{ matrix.target }}
           components: rustfmt, clippy
+      - name: Keep Windows Defender out of the build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ErrorAction Stop -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:TEMP"
+          } catch { Write-Host "Not excluded: $_" }
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ matrix.target }}
+          cache-on-failure: true
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Ignored by default, because Windows asks people about the firewall when it runs.
+      - run: cargo test --workspace -- --ignored --exact an_unspecified_address_covers_ipv4_and_ipv6

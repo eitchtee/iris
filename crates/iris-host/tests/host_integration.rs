@@ -1006,36 +1006,52 @@ async fn clipboard_goes_both_ways_without_echo() {
     assert_eq!(b.control().await, update(3, "more from the host"));
 }
 
-#[tokio::test]
-async fn an_unspecified_address_covers_ipv4_and_ipv6() {
+async fn start_at(dir: &Path, ip: Ipv4Addr, port: u16) -> Result<HostHandle, HostError> {
+    let mut config = HostConfig::new(dir.into(), mpsc::channel(1).0);
+    config.bind_addr = (ip, port).into();
+    config.advertise = false;
+    config.backend = Arc::new(TestBackend::default());
+    HostServer::start(config).await
+}
+
+/// Starts a host at `ip`, and checks who can have its port during and after its life.
+async fn check_port_is_exclusive_until_shutdown(ip: Ipv4Addr) {
     let dir = tempfile::tempdir().unwrap();
-    let start = async |port| {
-        let mut config = HostConfig::new(dir.path().into(), mpsc::channel(1).0);
-        config.bind_addr = (Ipv4Addr::UNSPECIFIED, port).into();
-        config.advertise = false;
-        config.backend = Arc::new(TestBackend::default());
-        HostServer::start(config).await
-    };
-    let host = start(0).await.unwrap();
+    let host = start_at(dir.path(), ip, 0).await.unwrap();
     let port = host.status().bind_addr.port();
     let client = connect_to(&host, (Ipv4Addr::LOCALHOST, port).into()).await;
-    if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+    if ip.is_unspecified() && std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
         connect_to(&host, (Ipv6Addr::LOCALHOST, port).into()).await;
     }
 
-    let taken = start(port).await.err().expect("the port is taken");
+    let taken = start_at(dir.path(), ip, port).await.err();
+    let taken = taken.expect("the port is taken");
     assert!(matches!(taken, HostError::Bind { .. }), "{taken}");
     // Sharing can resume at once, even if a client has not hung up yet.
     host.shutdown().await;
-    start(port).await.unwrap().shutdown().await;
+    let again = start_at(dir.path(), ip, port).await.unwrap();
+    again.shutdown().await;
     drop(client);
+}
+
+#[tokio::test]
+async fn a_port_is_exclusive_until_shutdown() {
+    check_port_is_exclusive_until_shutdown(Ipv4Addr::LOCALHOST).await;
+}
+
+#[tokio::test]
+#[ignore = "binds unspecified address; triggers Windows Firewall locally"]
+async fn an_unspecified_address_covers_ipv4_and_ipv6() {
+    check_port_is_exclusive_until_shutdown(Ipv4Addr::UNSPECIFIED).await;
 
     // As a program that only knows IPv4 does.
     #[cfg(windows)]
     {
         let other = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         let port = other.local_addr().unwrap().port();
-        assert!(start(port).await.is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_at(dir.path(), Ipv4Addr::UNSPECIFIED, port).await;
+        assert!(host.is_err());
     }
 }
 
