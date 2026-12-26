@@ -375,6 +375,8 @@ struct Show {
     generation: u32,
     /// The host's own cursor.
     cursor: bool,
+    /// As the client asked.
+    codec: VideoCodec,
 }
 
 /// The threads that capture and encode. They end when this is dropped.
@@ -400,6 +402,8 @@ struct Session {
     active: Option<DisplayInfo>,
     stream: Option<Stream>,
     show_cursor: bool,
+    /// What the client asked for.
+    codec: VideoCodec,
     follow: FollowController,
     mouse_grab: MouseGrabDetector,
     cursor_shape: CursorShapeTracker,
@@ -472,6 +476,7 @@ impl Session {
             active: None,
             stream: None,
             show_cursor: false,
+            codec: VideoCodec::H264,
             follow: FollowController::default(),
             mouse_grab: MouseGrabDetector::default(),
             cursor_shape: CursorShapeTracker::default(),
@@ -626,6 +631,7 @@ impl Session {
             display,
             generation,
             cursor: self.show_cursor,
+            codec: self.codec,
         };
         if let Some(stream) = &mut self.stream {
             match stream.show.send(show) {
@@ -723,6 +729,14 @@ impl Session {
             ControlMessage::SetFollowMode { mode } => self.follow.set_mode(mode),
             // Every stream starts with a keyframe, even if the picture never changes again.
             ControlMessage::RequestKeyframe => self.restart_stream()?,
+            ControlMessage::SetVideoCodec { codec } => match codec {
+                VideoCodec::Av1 => log::debug!("ignored a request for AV1"),
+                _ if codec != self.codec => {
+                    self.codec = codec;
+                    self.restart_stream()?;
+                }
+                _ => {}
+            },
             ControlMessage::SetInputMode { mode } => {
                 if mode != self.mode {
                     self.release_all();
@@ -763,6 +777,7 @@ impl Session {
                         display: display.clone(),
                         generation: self.generation.load(Ordering::Relaxed),
                         cursor: show,
+                        codec: self.codec,
                     });
                 }
             }
@@ -831,7 +846,7 @@ impl Stats {
         }
     }
 
-    fn report(&mut self, out: &mpsc::WeakSender<String>) {
+    fn report(&mut self, codec: VideoCodec, out: &mpsc::WeakSender<String>) {
         let elapsed = self.since.elapsed();
         if elapsed < STATS_INTERVAL {
             return;
@@ -840,7 +855,7 @@ impl Stats {
             fps: self.frames as f32 / elapsed.as_secs_f32(),
             bitrate_kbps: (self.bytes as f32 / 125.0 / elapsed.as_secs_f32()) as u32,
             encode_ms: self.encoding.as_secs_f32() * 1000.0 / self.frames.max(1) as f32,
-            codec: VideoCodec::H264,
+            codec,
         };
         *self = Self::new();
         // Clients that read too slowly can do without.
@@ -850,24 +865,35 @@ impl Stats {
     }
 }
 
-/// The newest picture that nobody has encoded yet, and the generation it belongs to. A picture that
-/// is still here when the next one comes is dropped, so delay can't build up.
+/// The newest picture that nobody has encoded yet, and what it is for. A picture that is still here
+/// when the next one comes is dropped, so delay can't build up.
 #[derive(Default)]
 struct Mailbox {
     slot: Mutex<Slot>,
     changed: Condvar,
 }
 
+struct Picture {
+    generation: u32,
+    codec: VideoCodec,
+    frame: CapturedFrame,
+}
+
 #[derive(Default)]
 struct Slot {
-    newest: Option<(u32, CapturedFrame)>,
+    newest: Option<Picture>,
     closed: bool,
 }
 
 impl Mailbox {
-    fn put(&self, generation: u32, frame: CapturedFrame) {
+    fn put(&self, show: &Show, frame: CapturedFrame) {
+        let picture = Picture {
+            generation: show.generation,
+            codec: show.codec,
+            frame,
+        };
         // The stale picture is dropped after the lock.
-        let _stale = self.slot.lock().newest.replace((generation, frame));
+        let _stale = self.slot.lock().newest.replace(picture);
         self.changed.notify_one();
     }
 
@@ -909,7 +935,7 @@ fn stream(
             .name("iris-capture".into())
             .spawn_scoped(scope, || capture(backend, show, shows, &mailbox))
             .map_err(|e| format!("cannot start capturing: {e}"))?;
-        let encoded = encode(&mailbox, video, out);
+        let encoded = encode(&mailbox, video, out, create_encoder);
         let captured = capture
             .join()
             .unwrap_or_else(|_| Err("capturing panicked".into()));
@@ -949,7 +975,7 @@ fn capture(
             show = next;
             // Its keyframe can't wait for a picture that may never change again.
             if let Some(last) = &last {
-                mailbox.put(show.generation, last.clone());
+                mailbox.put(&show, last.clone());
             }
         }
 
@@ -957,7 +983,7 @@ fn capture(
             continue;
         };
         last = Some(frame.clone());
-        mailbox.put(show.generation, frame);
+        mailbox.put(&show, frame);
         // Counts from when this picture was due, so that waiting for one now and then doesn't
         // lower the rate.
         let now = Instant::now();
@@ -1047,24 +1073,30 @@ impl Bitrate {
     }
 }
 
+type NewEncoder = fn(&EncoderConfig) -> Result<Box<dyn VideoEncoder>, String>;
+
 /// Encodes and sends the pictures from the mailbox until it is closed.
 fn encode(
     mailbox: &Mailbox,
     video: &mpsc::Sender<BinaryFrame>,
     out: &mpsc::WeakSender<String>,
+    new_encoder: NewEncoder,
 ) -> Result<(), String> {
     let _close = Close(mailbox);
     let runtime = Handle::current();
     let mut encoder: Option<(Box<dyn VideoEncoder>, EncoderConfig)> = None;
     let mut bitrate: Option<Bitrate> = None;
     // Until its packet is there. Not longer, because captures have few pictures to draw on.
-    let mut current: Option<(u32, CapturedFrame)> = None;
+    let mut current: Option<Picture> = None;
     let mut last_generation = None;
+    // As asked for, and as encoded: H.264 also stands in for HEVC that failed.
+    let mut wanted = VideoCodec::H264;
+    let mut codec = wanted;
     // This generation still needs its keyframe.
     let mut starting = true;
     let mut stats = Stats::new();
     loop {
-        stats.report(out);
+        stats.report(codec, out);
         // Before taking a picture, so that a slow connection skips pictures that aren't encoded
         // yet. Without one that is, the client couldn't decode those after it.
         let waiting = Instant::now();
@@ -1078,18 +1110,25 @@ fn encode(
         }
         if let Some(newest) = slot.newest {
             if last_generation
-                .replace(newest.0)
-                .is_some_and(|old| old != newest.0)
+                .replace(newest.generation)
+                .is_some_and(|old| old != newest.generation)
             {
                 if let Some((encoder, _)) = &mut encoder {
                     encoder.request_keyframe();
                 }
                 starting = true;
             }
+            if newest.codec != wanted {
+                wanted = newest.codec;
+                codec = wanted;
+            }
             current = Some(newest);
         }
         // Without a new one, `current` goes again if the encoder dropped it or owes the keyframe.
-        let Some((generation, frame)) = &current else {
+        let Some(Picture {
+            generation, frame, ..
+        }) = &current
+        else {
             continue;
         };
 
@@ -1099,21 +1138,12 @@ fn encode(
         // Only with a picture to send: an idle connection says nothing about what it can carry.
         bitrate.waited(waited, now);
         let config = EncoderConfig {
+            codec,
             width: frame.width,
             height: frame.height,
             fps: FPS,
             max_kbps: bitrate.kbps,
             min_kbps: MIN_KBPS,
-        };
-        let encoder = match &mut encoder {
-            Some((encoder, old)) => {
-                if *old != config {
-                    encoder.reconfigure(&config)?;
-                    *old = config;
-                }
-                encoder
-            }
-            none => &mut none.insert((create_encoder(&config)?, config)).0,
         };
         let planes: Vec<Plane> = frame
             .planes
@@ -1123,13 +1153,28 @@ fn encode(
                 stride: p.stride,
             })
             .collect();
-        let encoding = Instant::now();
-        let packet = encoder.encode(&Frame {
+        let frame = Frame {
             format: frame.format.clone(),
             planes: &planes,
             timestamp_us: frame.timestamp_us,
-        })?;
-        stats.encoding += encoding.elapsed();
+        };
+        let encoded = prepare(&mut encoder, new_encoder, config).and_then(|encoder| {
+            let encoding = Instant::now();
+            let packet = encoder.encode(&frame);
+            stats.encoding += encoding.elapsed();
+            packet
+        });
+        let packet = match encoded {
+            Err(e) if codec == VideoCodec::Hevc => {
+                log::warn!("cannot encode HEVC, so H.264 it is: {e}");
+                codec = VideoCodec::H264;
+                encoder = None;
+                // This picture goes again, as a keyframe.
+                starting = true;
+                continue;
+            }
+            packet => packet?,
+        };
         // While starting, a packet that isn't a keyframe belongs to the display before.
         if let Some(packet) = packet.filter(|p| p.is_keyframe || !starting) {
             starting = false;
@@ -1137,6 +1182,7 @@ fn encode(
             stats.bytes += packet.data.len();
             room.send(BinaryFrame::Video {
                 keyframe: packet.is_keyframe,
+                codec,
                 timestamp_us: packet.timestamp_us,
                 display_gen: *generation,
                 data: packet.data,
@@ -1146,11 +1192,30 @@ fn encode(
     }
 }
 
+/// The encoder, set up for `config`. It is made or changed first if need be.
+fn prepare(
+    encoder: &mut Option<(Box<dyn VideoEncoder>, EncoderConfig)>,
+    new_encoder: NewEncoder,
+    config: EncoderConfig,
+) -> Result<&mut Box<dyn VideoEncoder>, String> {
+    Ok(match encoder {
+        Some((encoder, old)) => {
+            if *old != config {
+                encoder.reconfigure(&config)?;
+                *old = config;
+            }
+            encoder
+        }
+        none => &mut none.insert((new_encoder(&config)?, config)).0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use iris_voxl::encoder_trait::FrameFormat;
+    use iris_voxl::encoder_trait::{EncodedPacket, FrameFormat, StubEncoder};
 
     use super::*;
+    use crate::CapturedPlane;
 
     /// Counts `waits` of `ms` each, a frame apart, and returns the bitrates they led to.
     fn after(bitrate: &mut Bitrate, now: &mut Instant, waits: u32, ms: u64) -> Vec<u32> {
@@ -1215,6 +1280,98 @@ mod tests {
         assert_eq!(bitrate.kbps, 18_000);
     }
 
+    fn show(generation: u32, codec: VideoCodec) -> Show {
+        let display = DisplayInfo {
+            id: String::new(),
+            name: String::new(),
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        Show {
+            display,
+            generation,
+            cursor: false,
+            codec,
+        }
+    }
+
+    /// Opens for HEVC, and then fails for each picture.
+    struct BrokenHevc;
+
+    impl VideoEncoder for BrokenHevc {
+        fn encode(&mut self, _: &Frame) -> Result<Option<EncodedPacket>, String> {
+            Err("broken".into())
+        }
+
+        fn request_keyframe(&mut self) {}
+
+        fn reconfigure(&mut self, _: &EncoderConfig) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// What is sent for two pictures: one in H.264, and one after the client asked for HEVC.
+    fn sent_with(new_encoder: NewEncoder, codecs: [VideoCodec; 2]) -> Vec<(bool, VideoCodec, u32)> {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mailbox = Mailbox::default();
+        let (video, mut frames) = mpsc::channel(2);
+        let out = mpsc::channel(1).0.downgrade();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _entered = runtime.enter();
+                encode(&mailbox, &video, &out, new_encoder).unwrap();
+            });
+            let _close = Close(&mailbox);
+            let mut sent = Vec::new();
+            for (generation, codec) in (1..).zip(codecs) {
+                let plane = |stride| CapturedPlane {
+                    data: vec![128; stride * stride].into(),
+                    stride,
+                };
+                let frame = CapturedFrame {
+                    format: FrameFormat::I420,
+                    width: 2,
+                    height: 2,
+                    planes: vec![plane(2), plane(1), plane(1)],
+                    timestamp_us: 1,
+                };
+                mailbox.put(&show(generation, codec), frame);
+                let Some(BinaryFrame::Video {
+                    keyframe,
+                    codec,
+                    display_gen,
+                    ..
+                }) = frames.blocking_recv()
+                else {
+                    panic!("no video");
+                };
+                sent.push((keyframe, codec, display_gen));
+            }
+            sent
+        })
+    }
+
+    #[test]
+    fn h264_stands_in_for_hevc_that_fails() {
+        let (h264, hevc) = (VideoCodec::H264, VideoCodec::Hevc);
+        let stub: NewEncoder = |config| Ok(Box::new(StubEncoder::new(config)?));
+        // The stub refuses HEVC when it is opened, and when it is reconfigured.
+        assert_eq!(sent_with(stub, [hevc, hevc])[0], (true, h264, 1));
+        let sent = sent_with(stub, [h264, hevc]);
+        assert_eq!(sent, [(true, h264, 1), (true, h264, 2)]);
+
+        let breaks: NewEncoder = |config| match config.codec {
+            VideoCodec::Hevc => Ok(Box::new(BrokenHevc)),
+            _ => Ok(Box::new(StubEncoder::new(config)?)),
+        };
+        let sent = sent_with(breaks, [hevc, hevc]);
+        assert_eq!(sent, [(true, h264, 1), (true, h264, 2)]);
+    }
+
     #[test]
     fn mailbox_keeps_only_the_newest_picture() {
         let mailbox = Mailbox::default();
@@ -1227,10 +1384,10 @@ mod tests {
                 planes: Vec::new(),
                 timestamp_us,
             };
-            mailbox.put(7, frame);
+            mailbox.put(&show(7, VideoCodec::H264), frame);
         }
-        let (generation, frame) = mailbox.take(long).newest.unwrap();
-        assert_eq!((generation, frame.timestamp_us), (7, 3));
+        let newest = mailbox.take(long).newest.unwrap();
+        assert_eq!((newest.generation, newest.frame.timestamp_us), (7, 3));
         assert!(mailbox.take(Duration::ZERO).newest.is_none());
         // Wakes a thread that waits.
         thread::scope(|scope| {
@@ -1317,6 +1474,7 @@ mod live_tests {
                     display: display.clone(),
                     generation: 1,
                     cursor: false,
+                    codec: VideoCodec::H264,
                 };
                 let (backend, out) = (&backend, out.downgrade());
                 let runtime = runtime.handle();

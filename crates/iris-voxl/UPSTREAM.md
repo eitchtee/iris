@@ -23,7 +23,7 @@ Added:
 
 - `src/encoder_trait.rs`: the `VideoEncoder` trait, `StubEncoder`, `X264Encoder` and
   `create_encoder`. voxl's own pipeline (`src/video.rs`) still calls `src/encoder.rs` directly.
-- `src/hw_encoder.rs`: Media Foundation and VideoToolbox H.264.
+- `src/hw_encoder.rs`: Media Foundation and VideoToolbox, for H.264 and HEVC.
 - `src/displays.rs`: `list_displays` for Windows and macOS.
 - `src/live_capture.rs`: captures any one display and switches between them.
 - `src/win/gpu.rs`: keeps Windows pictures on the GPU, from capture to encoder.

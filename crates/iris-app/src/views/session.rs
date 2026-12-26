@@ -2432,6 +2432,7 @@ mod tests {
     fn video(keyframe: bool, display_gen: u32, data: &'static [u8]) -> ClientEvent {
         ClientEvent::VideoFrame(BinaryFrame::Video {
             keyframe,
+            codec: VideoCodec::H264,
             timestamp_us: 0,
             display_gen,
             data: bytes::Bytes::from_static(data),

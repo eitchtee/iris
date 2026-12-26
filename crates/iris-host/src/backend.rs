@@ -15,7 +15,7 @@ use iris_proto::{
 };
 use iris_voxl::{
     clipboard, cursor_shape,
-    encoder_trait::FrameFormat,
+    encoder_trait::{hevc_encode_available, FrameFormat},
     follow::{sample_focus_displays, FocusSample},
     hw_encoder,
     live_audio::{self, HostSpeakerMuteGuard},
@@ -200,6 +200,9 @@ impl HostBackend for LiveHostBackend {
         }
         if *self.hardware.get_or_init(hw_encoder::hardware_available) {
             all = all | Capabilities::HW_ENCODE;
+        }
+        if hevc_encode_available() {
+            all = all | Capabilities::HEVC;
         }
         if cfg!(any(windows, target_os = "macos")) {
             all = all | Capabilities::CURSOR_SHAPE;

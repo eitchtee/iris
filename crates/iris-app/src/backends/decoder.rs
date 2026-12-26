@@ -25,6 +25,7 @@ impl PlatformDecoder {
             timestamp_us,
             display_gen,
             data,
+            ..
         } = frame
         else {
             return Ok(None);
@@ -75,6 +76,8 @@ impl FrameReceiver for PlatformDecoder {
 
 #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
 mod tests {
+    use iris_proto::protocol::VideoCodec;
+
     use super::*;
 
     /// A keyframe and two delta frames; see the decoder's own tests.
@@ -88,6 +91,7 @@ mod tests {
         starts.push(CLIP.len());
         let video = |unit: usize, keyframe| BinaryFrame::Video {
             keyframe,
+            codec: VideoCodec::H264,
             timestamp_us: 0,
             display_gen: 4,
             data: CLIP[starts[unit]..starts[unit + 1]].into(),
@@ -120,6 +124,7 @@ mod tests {
 
         let broken = |keyframe| BinaryFrame::Video {
             keyframe,
+            codec: VideoCodec::H264,
             timestamp_us: 0,
             display_gen: 4,
             data: b"not H.264"[..].into(),

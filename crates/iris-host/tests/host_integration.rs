@@ -28,7 +28,7 @@ use iris_proto::{
     },
 };
 use iris_voxl::{
-    encoder_trait::FrameFormat,
+    encoder_trait::{hevc_encode_available, FrameFormat},
     follow::FocusSample,
     live_input::{Injected, KeyAction, MockInputInjector},
     mouse_grab::GrabSample,
@@ -59,6 +59,8 @@ use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 struct TestBackend {
     done: Mutex<Vec<String>>,
     unplugged: Mutex<bool>,
+    /// A third display, big enough for every hardware encoder.
+    big: Mutex<bool>,
     locked: Mutex<bool>,
     focus: Mutex<FocusSample>,
     mouse_grab: Mutex<GrabSample>,
@@ -91,6 +93,12 @@ impl HostBackend for TestBackend {
     fn displays(&self) -> Result<Vec<DisplayInfo>, String> {
         let mut displays = vec![display("one", 64), display("two", 128)];
         displays.truncate(if *self.unplugged.lock() { 1 } else { 2 });
+        if *self.big.lock() {
+            displays.push(DisplayInfo {
+                height: 360,
+                ..display("big", 640)
+            });
+        }
         Ok(displays)
     }
 
@@ -444,14 +452,29 @@ impl Client {
 
     /// Skips to the next video frame.
     async fn video(&mut self) -> (bool, u32) {
+        let (keyframe, display_gen, _) = self.video_in().await;
+        (keyframe, display_gen)
+    }
+
+    /// Like [`video`](Self::video), with the codec, which is checked to be that of the data.
+    async fn video_in(&mut self) -> (bool, u32, VideoCodec) {
         loop {
             if let Message::Binary(data) = self.next().await.expect("the host hung up") {
                 match BinaryFrame::decode(data).unwrap() {
                     BinaryFrame::Video {
                         keyframe,
+                        codec,
                         display_gen,
+                        data,
                         ..
-                    } => return (keyframe, display_gen),
+                    } => {
+                        if keyframe {
+                            // The header of a VPS, which only HEVC has.
+                            let vps = data.windows(4).any(|w| w == [0, 0, 1, 0x40]);
+                            assert_eq!(vps, codec == VideoCodec::Hevc);
+                        }
+                        return (keyframe, display_gen, codec);
+                    }
                     other => panic!("{other:?}"),
                 }
             }
@@ -1033,6 +1056,42 @@ async fn statistics_arrive_every_second() {
 }
 
 #[tokio::test]
+async fn clients_choose_the_codec() {
+    let f = start().await;
+    *f.backend.big.lock() = true;
+    let (mut client, _) = Client::paired(&f).await;
+    let display_id = "big".into();
+    client
+        .send(ControlMessage::SelectDisplay { display_id })
+        .await;
+    while client.video_in().await != (true, 2, VideoCodec::H264) {}
+
+    // H.264 stands in where there is no HEVC. AV1 and a repeated choice change nothing, or the
+    // generation would be another.
+    let hevc = if hevc_encode_available() {
+        VideoCodec::Hevc
+    } else {
+        VideoCodec::H264
+    };
+    for (choice, display_gen, codec) in [
+        (VideoCodec::Hevc, 3, hevc),
+        (VideoCodec::H264, 4, VideoCodec::H264),
+        (VideoCodec::Hevc, 5, hevc),
+    ] {
+        for codec in [VideoCodec::Av1, choice, choice] {
+            client.send(ControlMessage::SetVideoCodec { codec }).await;
+        }
+        assert_eq!(client.video_in().await, (true, display_gen, codec));
+    }
+    // The first may be from before the last switch.
+    client.stats().await;
+    let ControlMessage::StreamStats { codec, .. } = client.stats().await else {
+        unreachable!()
+    };
+    assert_eq!(codec, hevc);
+}
+
+#[tokio::test]
 async fn clipboard_goes_both_ways_without_echo() {
     let f = start().await;
     let old = ClipboardContent::Text("copied before anyone connected".into());
@@ -1175,6 +1234,7 @@ async fn live_backend_streams_every_display() {
                 data,
                 display_gen,
                 timestamp_us,
+                codec: VideoCodec::H264,
             } = BinaryFrame::decode(data).unwrap()
             else {
                 panic!("not video");
