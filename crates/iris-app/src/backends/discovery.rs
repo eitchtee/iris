@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::{sleep, timeout};
 
 use crate::integration::DiscoveredHostInfo;
-use crate::state::HostOs;
+use crate::state::{HostOs, TAILSCALE_SUFFIX};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const TAILSCALE_INTERVAL: Duration = Duration::from_secs(10);
@@ -97,7 +97,7 @@ fn merge(lan: &BTreeMap<String, LanHost>, tailnet: &[DiscoveredHost]) -> Vec<Dis
     for host in tailnet {
         if let Some(address) = addresses(host).next() {
             let mut info = describe(host.clone(), address);
-            info.name.push_str(" (Tailscale)");
+            info.name.push_str(TAILSCALE_SUFFIX);
             hosts.insert(&host.device_id, info);
         }
     }

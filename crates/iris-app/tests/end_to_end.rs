@@ -56,7 +56,7 @@ macro_rules! until {
 fn connect(port: u16, identity: &DeviceIdentity) -> (IrisClient, mpsc::Receiver<ClientEvent>) {
     let (sender, events) = mpsc::channel(64);
     let options = ConnectOptions {
-        address: format!("127.0.0.1:{port}"),
+        addresses: vec![format!("127.0.0.1:{port}")],
         identity: identity.clone(),
         device_name: "laptop".into(),
         pinned_cert: None,

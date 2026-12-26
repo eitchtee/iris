@@ -18,7 +18,10 @@ use iris_proto::protocol::Capabilities;
 #[derive(Debug, Clone)]
 pub struct SessionTarget {
     pub name: String,
+    /// Identifies the saved device, if there is one.
     pub address: String,
+    /// Where to try to reach the host, in this order.
+    pub candidates: Vec<String>,
     pub pinned_cert: Option<[u8; 32]>,
 }
 
@@ -153,11 +156,11 @@ impl DevicesView {
         }
     }
 
-    /// Remembers a host that accepted this device.
+    /// Remembers a host that accepted this device, and where it answered.
     pub fn remember(&mut self, address: String, host: &ConnectedHost, cx: &mut Context<Self>) {
         let discovered = self.discovered.iter().flatten();
         let os = discovered
-            .filter(|found| found.address == address)
+            .filter(|found| [&address, &host.address].contains(&&found.address))
             .find_map(|found| found.os)
             // Only Windows hosts can raise Ctrl+Alt+Del.
             .or_else(|| {
@@ -168,6 +171,9 @@ impl DevicesView {
         let device = SavedDevice {
             name: host.name.clone(),
             os,
+            alternate_addresses: Vec::from_iter(
+                Some(host.address.clone()).filter(|reached| *reached != address),
+            ),
             address,
             cert_sha256: host.cert_sha256,
             prefs: HostSessionPrefs::default(),
@@ -231,14 +237,23 @@ impl DevicesView {
         match normalize_address(address) {
             Ok(address) => {
                 self.error = None;
-                let known = self.saved.iter().find(|device| device.address == address);
+                let mut saved = self.saved.iter();
+                let known = saved
+                    .clone()
+                    .find(|device| device.address == address)
+                    .or_else(|| saved.find(|device| device.has_address(&address)));
+                let discovered = self.discovered.as_deref().unwrap_or_default();
                 cx.emit(ConnectRequested(SessionTarget {
                     name: known
                         .map(|device| device.name.clone())
                         .or(name)
                         .unwrap_or_else(|| address.clone()),
                     pinned_cert: known.map(|device| device.cert_sha256),
-                    address,
+                    candidates: known.map_or_else(
+                        || vec![address.clone()],
+                        |device| device.candidates(discovered),
+                    ),
+                    address: known.map_or(address, |device| device.address.clone()),
                 }));
             }
             Err(error) => self.error = Some(error.to_string()),
@@ -252,7 +267,7 @@ impl DevicesView {
         }
         let visible = |device: &SavedDevice| {
             let mut discovered = self.discovered.iter().flatten();
-            discovered.any(|found| found.address == device.address)
+            discovered.any(|found| device.matches(found))
         };
         card().children(self.saved.iter().enumerate().map(|(index, device)| {
             let address = device.address.clone();
@@ -312,7 +327,8 @@ impl DevicesView {
         };
         let new: Vec<_> = discovered
             .iter()
-            .filter(|found| self.saved.iter().all(|d| d.address != found.address))
+            // One that only shares its name with a saved host may be another.
+            .filter(|found| self.saved.iter().all(|d| !d.has_address(&found.address)))
             .collect();
         if new.is_empty() {
             return ui::empty("Looking for other hosts on this network…");
@@ -381,6 +397,7 @@ mod tests {
         let store = Store::at(folder.path().into());
         let host = |name: &str, cert| ConnectedHost {
             name: name.into(),
+            address: "a:1".into(),
             device_id: DeviceIdentity::generate().device_id(),
             capabilities: Capabilities::default(),
             cert_sha256: [cert; 32],
@@ -436,5 +453,56 @@ mod tests {
         let device = saved();
         assert_eq!((device.name.as_str(), device.prefs), ("Studio", prefs));
         assert_eq!(device.cert_sha256, [2; 32]);
+    }
+
+    #[gpui::test]
+    fn a_saved_host_is_reached_wherever_it_is_seen(cx: &mut TestAppContext) {
+        let (lan, tailnet) = ("192.168.1.50:7890", "100.64.0.2:7890");
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let (hosts, discovery) = tokio::sync::mpsc::unbounded_channel();
+        let view = cx.new(|cx| DevicesView::new(store.clone(), Some(discovery), cx));
+        let host = |address: &str| ConnectedHost {
+            name: "Desk".into(),
+            address: address.into(),
+            device_id: DeviceIdentity::generate().device_id(),
+            capabilities: Capabilities::default(),
+            cert_sha256: [1; 32],
+            session_token: None,
+        };
+        view.update(cx, |view, cx| view.remember(lan.into(), &host(lan), cx));
+        assert!(store.load_devices().unwrap()[0]
+            .alternate_addresses
+            .is_empty());
+        let found = DiscoveredHostInfo {
+            name: "desk (Tailscale)".into(),
+            os: None,
+            address: tailnet.into(),
+        };
+        hosts.send(vec![found]).unwrap();
+        cx.run_until_parked();
+
+        let targets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let requested = targets.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&view, move |_, ConnectRequested(target), _| {
+                requested.borrow_mut().push(target.clone());
+            })
+        });
+        view.update(cx, |view, cx| {
+            view.connect(lan, None, cx);
+            view.remember(lan.into(), &host(tailnet), cx);
+            view.connect(tailnet, None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(targets.borrow().len(), 2);
+        for target in targets.borrow().iter() {
+            assert_eq!(target.address, lan);
+            assert_eq!(target.candidates, [tailnet, lan]);
+            assert_eq!(target.pinned_cert, Some([1; 32]));
+        }
+        let saved = store.load_devices().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].alternate_addresses, [tailnet]);
     }
 }

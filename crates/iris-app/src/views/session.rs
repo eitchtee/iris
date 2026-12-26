@@ -362,17 +362,30 @@ impl SessionView {
         window.set_window_title(&session_title(&host.name));
         // A later reconnect must reach this same host.
         self.target.pinned_cert = Some(host.cert_sha256);
+        // After a lost link the session goes on as it was.
+        let first = self.prefs.is_none();
+        if first {
+            let (store, address) = (&self.env.store, &self.target.address);
+            // A saved host at an address that was new.
+            if let Some(saved) = store
+                .saved_address(address, &host.cert_sha256)
+                .filter(|saved| saved != address)
+            {
+                let transport = store.load_host_prefs(&saved).media_transport;
+                self.client
+                    .send(ClientCommand::SetMediaTransport(transport));
+                self.target.address = saved;
+            }
+        }
         self.file_session = host
             .session_token
             .clone()
             .filter(|_| host.capabilities.contains(Capabilities::FILE_TRANSFER))
             .map(|token| FileSession {
-                address: self.target.address.clone(),
+                address: host.address.clone(),
                 cert_sha256: host.cert_sha256,
                 token,
             });
-        // After a lost link the session goes on as it was.
-        let first = self.prefs.is_none();
         if first {
             self.restore_prefs();
         }
@@ -2135,7 +2148,7 @@ fn connect(
     let (updates, mut pending_updates) = mpsc::unbounded_channel();
     let (pictures, mut latest) = watch::channel(None);
     let options = ConnectOptions {
-        address: target.address.clone(),
+        addresses: target.candidates.clone(),
         identity: env.identity.clone(),
         device_name: env.device_name.clone(),
         pinned_cert: target.pinned_cert,
@@ -2719,6 +2732,7 @@ mod tests {
             let target = SessionTarget {
                 name: "desk".into(),
                 address: "desk:7890".into(),
+                candidates: Vec::new(),
                 pinned_cert: None,
             };
             SessionView::with_connection(env, target, Arc::default(), connection, window, cx)
@@ -3080,6 +3094,7 @@ mod tests {
     fn connected_again() -> ClientEvent {
         ClientEvent::Connected(ConnectedHost {
             name: "desk".into(),
+            address: "desk:7890".into(),
             device_id: DeviceIdentity::generate().device_id(),
             // Without the clipboard, which would be this machine's.
             capabilities: Capabilities::GAME_MODE
@@ -3149,6 +3164,7 @@ mod tests {
             name: "desk".into(),
             os: None,
             address: "desk:7890".into(),
+            alternate_addresses: Vec::new(),
             cert_sha256: [0; 32],
             prefs: HostSessionPrefs::default(),
             custom_name: false,

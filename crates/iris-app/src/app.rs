@@ -821,6 +821,7 @@ mod tests {
             name: name.into(),
             os: None,
             address: format!("{name}:7890"),
+            alternate_addresses: Vec::new(),
             cert_sha256: [0; 32],
             prefs: HostSessionPrefs {
                 fullscreen,
@@ -1149,6 +1150,7 @@ mod tests {
             let target = SessionTarget {
                 name: name.into(),
                 address: format!("{name}:7890"),
+                candidates: Vec::new(),
                 pinned_cert: None,
             };
             let devices = app.read_with(cx, |app, _| app.devices.clone());
@@ -1227,6 +1229,7 @@ mod tests {
             let target = SessionTarget {
                 name: name.into(),
                 address: format!("{name}:7890"),
+                candidates: Vec::new(),
                 pinned_cert: None,
             };
             app.update(cx, |app, cx| app.open_session(target, cx));
