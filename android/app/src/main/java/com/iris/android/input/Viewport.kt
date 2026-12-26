@@ -39,6 +39,22 @@ class Viewport {
         keepInside()
     }
 
+    /**
+     * Pans until the pointer, from 0 to 1 on the remote display, is off the edge of the view by
+     * [marginDp]. Returns whether that moved the picture.
+     */
+    fun followPointer(remoteX: Float, remoteY: Float, marginDp: Float = 24f): Boolean {
+        if (zoom <= 1f || width <= 0f || height <= 0f) return false
+        val (oldLeft, oldTop) = left to top
+        val margin = min(marginDp, min(viewWidth, viewHeight) / 4f)
+        val x = left + remoteX * width
+        val y = top + remoteY * height
+        left += x.coerceIn(margin, viewWidth - margin) - x
+        top += y.coerceIn(margin, viewHeight - margin) - y
+        keepInside()
+        return left != oldLeft || top != oldTop
+    }
+
     /** From the view to 0 to 1 on the remote display. Outside of the picture it is beyond that. */
     fun remoteX(x: Float) = if (width > 0) (x - left) / width else 0f
     fun remoteY(y: Float) = if (height > 0) (y - top) / height else 0f

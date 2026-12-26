@@ -157,6 +157,14 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         pointerView.moveTo(x * density, y * density)
     }
 
+    /** Only when [move] moves the pointer, or two fingers could not pan away from it. Game mode never moves it. */
+    private inline fun followingPointer(move: () -> Unit) {
+        val pointer = session.pointer
+        val (x, y) = pointer.x to pointer.y
+        move()
+        if (pointer.x != x || pointer.y != y) viewport.followPointer(pointer.x, pointer.y)
+    }
+
     // Pointers
 
     override fun onInterceptTouchEvent(event: MotionEvent) = true
@@ -289,7 +297,8 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         fun send(phase: TouchPhase, except: Int = -1) {
             val fingers = (0 until event.pointerCount).filter { it != except }
                 .map { Finger(event.getX(it) / density, event.getY(it) / density) }
-            gestures.onTouch(TouchFrame(phase, event.eventTime, fingers))
+            val frame = TouchFrame(phase, event.eventTime, fingers)
+            if (gestures === direct) gestures.onTouch(frame) else followingPointer { gestures.onTouch(frame) }
         }
         when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> send(TouchPhase.DOWN)
@@ -333,7 +342,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
             dx += event.getHistoricalX(index)
             dy += event.getHistoricalY(index)
         }
-        session.pointer.moveBy(dx, dy)
+        followingPointer { session.pointer.moveBy(dx, dy) }
         mouse.update(event.buttonState)
         place()
         return true

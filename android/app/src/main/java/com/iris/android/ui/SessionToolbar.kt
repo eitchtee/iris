@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,21 +13,26 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconToggleButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -38,8 +44,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -47,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import com.iris.android.R
 import com.iris.android.core.Capabilities
 import com.iris.android.core.DesktopState
+import com.iris.android.core.DisplayInfo
 import com.iris.android.data.TouchMode
 import com.iris.android.input.SoftKeyboard
 import com.iris.android.session.SessionController
@@ -74,6 +83,18 @@ fun SessionToolbar(
     val roomX = (constraints.maxWidth - size.width).coerceAtLeast(1)
     val roomY = (constraints.maxHeight - size.height).coerceAtLeast(1)
 
+    val files = state.has(Capabilities.FILE_TRANSFER)
+    val density = LocalDensity.current
+    // Whole pixels, or rounding up could cut into the last button.
+    val room = constraints.maxWidth - with(density) { PADDING.roundToPx() } * 2
+    val fullSlot = with(density) { 48.dp.roundToPx() }
+    // Keyboard, touch mode, options, collapse and disconnect are always there.
+    val buttons = if (files) 6 else 5
+    val displaysFit = (buttons + state.displays.size) * fullSlot <= room
+    val slots = if (state.displays.size > 1) buttons + 1 else buttons
+    // Seven full buttons are wider than most phones.
+    val slot = with(density) { (if (displaysFit) fullSlot else (room / slots).coerceIn(0, fullSlot)).toDp() }
+
     Surface(
         Modifier
             .offset { IntOffset((x * roomX).roundToInt(), (y * roomY).roundToInt()) }
@@ -95,37 +116,73 @@ fun SessionToolbar(
             }
             return@Surface
         }
-        Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                if (state.displays.size > 1) {
-                    state.displays.forEachIndexed { index, display ->
-                        IconToggleButton(
-                            checked = display.id == state.streamed?.id,
-                            onCheckedChange = { onDisplay(display.id) },
-                            modifier = Modifier.semantics { contentDescription = display.name },
-                            colors = toggleColors(),
-                        ) { Text("${index + 1}") }
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides slot) {
+            Row(Modifier.padding(horizontal = PADDING), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                    if (state.displays.size > 1 && !displaysFit) {
+                        DisplayMenu(state.displays, state.streamed, onDisplay)
+                    } else if (state.displays.size > 1) {
+                        state.displays.forEachIndexed { index, display ->
+                            IconToggleButton(
+                                checked = display.id == state.streamed?.id,
+                                onCheckedChange = { onDisplay(display.id) },
+                                modifier = Modifier.semantics { contentDescription = display.name },
+                                colors = toggleColors(),
+                            ) { Text("${index + 1}") }
+                        }
                     }
-                }
-                Toggle(R.drawable.ic_keyboard, "Keyboard", keyboard, onKeyboard)
-                val direct = touchMode == TouchMode.DIRECT
-                IconButton({ onTouchMode(if (direct) TouchMode.TRACKPAD else TouchMode.DIRECT) }) {
-                    if (direct) {
-                        Icon(painterResource(R.drawable.ic_touch), "Direct Touch. Change to Trackpad")
-                    } else {
-                        Icon(painterResource(R.drawable.ic_trackpad), "Trackpad. Change to Direct Touch")
+                    Toggle(R.drawable.ic_keyboard, "Keyboard", keyboard, onKeyboard)
+                    val direct = touchMode == TouchMode.DIRECT
+                    IconButton({ onTouchMode(if (direct) TouchMode.TRACKPAD else TouchMode.DIRECT) }) {
+                        if (direct) {
+                            Icon(painterResource(R.drawable.ic_touch), "Direct Touch. Change to Trackpad")
+                        } else {
+                            Icon(painterResource(R.drawable.ic_trackpad), "Trackpad. Change to Direct Touch")
+                        }
                     }
+                    Locked(state.desktop)
                 }
-                Locked(state.desktop)
+                if (files) {
+                    IconButton(onFiles) { Icon(painterResource(R.drawable.ic_folder), "Files") }
+                }
+                IconButton(onOptions) { Icon(painterResource(R.drawable.ic_sliders), "Options") }
+                IconButton({ collapsed = true }) { Icon(painterResource(R.drawable.ic_collapse), "Collapse the toolbar") }
+                IconButton(onDisconnect) {
+                    Icon(painterResource(R.drawable.ic_power), "Disconnect", tint = Palette.Danger)
+                }
             }
-            if (state.has(Capabilities.FILE_TRANSFER)) {
-                IconButton(onFiles) { Icon(painterResource(R.drawable.ic_folder), "Files") }
-            }
-            IconButton(onOptions) { Icon(painterResource(R.drawable.ic_sliders), "Options") }
-            IconButton({ collapsed = true }) { Icon(painterResource(R.drawable.ic_collapse), "Collapse the toolbar") }
-            IconButton(onDisconnect) {
-                Icon(painterResource(R.drawable.ic_power), "Disconnect", tint = Palette.Danger)
-            }
+        }
+    }
+}
+
+private val PADDING = 6.dp
+
+/** All displays in the room of one button. */
+@Composable
+private fun DisplayMenu(displays: List<DisplayInfo>, streamed: DisplayInfo?, onDisplay: (String) -> Unit) = Box {
+    var open by remember { mutableStateOf(false) }
+    val current = displays.indexOfFirst { it.id == streamed?.id }
+    IconButton({ open = true }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(painterResource(R.drawable.ic_monitor), "Displays", Modifier.size(20.dp))
+            if (current >= 0) Text("${current + 1}", color = Palette.Text, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+    DropdownMenu(open, onDismissRequest = { open = false }) {
+        displays.forEachIndexed { index, display ->
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        "${index + 1} · ${display.name}",
+                        color = if (index == current) MaterialTheme.colorScheme.primary else Color.Unspecified,
+                    )
+                },
+                onClick = {
+                    open = false
+                    onDisplay(display.id)
+                },
+                modifier = Modifier.semantics { selected = index == current },
+            )
         }
     }
 }

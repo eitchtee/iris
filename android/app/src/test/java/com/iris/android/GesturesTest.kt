@@ -347,4 +347,39 @@ class GesturesTest {
         viewport.pinch(0.01f, 0f, 0f, 0f, 0f)
         assertEquals(287.5f, viewport.top, 0.01f)
     }
+
+    @Test
+    fun `the picture stays while the pointer is in view`() {
+        assertFalse(viewport.followPointer(1f, 1f))
+        assertEquals(0f, viewport.left)
+
+        // Shows the middle half of the display, from 0.25 to 0.75.
+        viewport.pinch(2f, 500f, 250f, 0f, 0f)
+        assertFalse(viewport.followPointer(0.5f, 0.5f))
+        assertFalse(viewport.followPointer(0.73f, 0.72f))
+        assertEquals(-500f, viewport.left, 0.01f)
+        assertEquals(-250f, viewport.top, 0.01f)
+    }
+
+    @Test
+    fun `the zoomed picture follows the pointer up to the edges of the display`() {
+        viewport.pinch(2f, 500f, 250f, 0f, 0f)
+        assertTrue(viewport.followPointer(0.8f, 0.5f))
+        assertEquals(-624f, viewport.left, 0.01f)
+        assertEquals(-250f, viewport.top, 0.01f)
+        assertTrue(viewport.followPointer(0.2f, 0.5f))
+        assertEquals(-376f, viewport.left, 0.01f)
+        assertTrue(viewport.followPointer(0.5f, 0.8f))
+        assertEquals(-324f, viewport.top, 0.01f)
+        assertTrue(viewport.followPointer(0.5f, 0.2f))
+        assertEquals(-176f, viewport.top, 0.01f)
+
+        assertTrue(viewport.followPointer(1f, 1f))
+        assertEquals(-1000f, viewport.left, 0.01f)
+        assertEquals(-500f, viewport.top, 0.01f)
+        assertFalse(viewport.followPointer(1f, 1f))
+        assertTrue(viewport.followPointer(0f, 0f))
+        assertEquals(0f, viewport.left, 0.01f)
+        assertEquals(0f, viewport.top, 0.01f)
+    }
 }
