@@ -88,6 +88,9 @@ impl<I: InputInjector> HeldInput<I> {
 
     /// `display` is the one absolute positions refer to; without it they are ignored.
     pub fn apply(&mut self, event: InputEvent, display: Option<&DisplayInfo>) {
+        if crate::protected_windows::blocks(&event, display) {
+            return;
+        }
         match event {
             InputEvent::MouseMoveAbs { x, y, .. } => {
                 if let Some(display) = display {
