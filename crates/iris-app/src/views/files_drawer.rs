@@ -4,17 +4,21 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    div, ease_out_quint, prelude::*, px, relative, rgb, Animation, AnimationExt, Context, Div,
-    ExternalPaths, PathPromptOptions, Role, Task, Window,
+    deferred, div, ease_out_quint, prelude::*, px, relative, rgb, Animation, AnimationExt, App,
+    ClickEvent, Context, Div, Entity, EntityInputHandler, EventEmitter, ExternalPaths, Focusable,
+    KeyDownEvent, PathPromptOptions, Role, Stateful, Subscription, Task, Window,
 };
 use tokio::sync::mpsc;
 
+use crate::icons;
 use crate::integration::{FileRequests, FileSession, FileTransferBridge};
-use crate::ui::{self, banner, button, row, theme, ButtonKind};
+use crate::text_input::{Submitted, TextInput};
+use crate::ui::{self, banner, button, icon_button, row, theme, ButtonKind};
 
 pub const WIDTH: f32 = 380.;
 /// How long good news stays. Errors stay until dismissed.
 const TOAST_TIME: Duration = Duration::from_secs(5);
+const MAX_SUGGESTIONS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
@@ -161,8 +165,6 @@ struct DrawerState {
     started: bool,
     /// `None` while loading.
     entries: Option<Result<Vec<FileEntry>, String>>,
-    /// The chosen file in the current folder.
-    selected: Option<FileEntry>,
     transfers: Vec<Transfer>,
     toast: Option<Toast>,
 }
@@ -173,7 +175,31 @@ impl DrawerState {
             self.parent = Some(std::mem::replace(&mut self.path, path));
         }
         self.entries = None;
-        self.selected = None;
+    }
+
+    /// Folders in the open one, and shortcuts, that `typed` may be about to name.
+    fn suggestions(&self, typed: &str) -> Vec<Shortcut> {
+        let typed = typed.trim().to_lowercase();
+        let entries = self.entries.iter().flatten().flatten();
+        let folders = entries.filter(|entry| entry.is_dir).map(|entry| Shortcut {
+            label: entry.name.clone(),
+            path: entry.path.clone(),
+        });
+        let mut found: Vec<Shortcut> = Vec::new();
+        for place in folders.chain(self.shortcuts.iter().cloned()) {
+            let known = found.iter().any(|other| other.path == place.path);
+            let matches = place.label.to_lowercase().contains(&typed)
+                || place.path.to_lowercase().starts_with(&typed);
+            if matches && !known && place.path != self.path {
+                found.push(place);
+            }
+        }
+        found.sort_by_key(|place| {
+            let starts = |text: &str| text.to_lowercase().starts_with(&typed);
+            !(starts(&place.label) || starts(&place.path))
+        });
+        found.truncate(MAX_SUGGESTIONS);
+        found
     }
 
     /// Returns whether the open folder should be listed again.
@@ -244,31 +270,58 @@ impl DrawerState {
     }
 }
 
+/// The user closed the drawer with its own button.
+pub struct Closed;
+
+impl EventEmitter<Closed> for FilesDrawer {}
+
 pub struct FilesDrawer {
     state: DrawerState,
+    /// Shows the open folder until the user types another.
+    path_input: Entity<TextInput>,
     /// `None` when this build or the host has no file transfer.
     requests: Option<FileRequests>,
     /// Hides the toast unless it is about a failure.
     toast_timer: Task<()>,
     _events: Task<()>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl FilesDrawer {
     pub fn new(
         bridge: Option<(&dyn FileTransferBridge, FileSession)>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let path_input = cx.new(|cx| TextInput::new("Folder", folder_label(""), "", cx));
         let (sender, mut events) = mpsc::unbounded_channel();
         let drawer = Self {
             state: DrawerState::default(),
             requests: bridge.map(|(bridge, session)| bridge.open(session, sender)),
             toast_timer: Task::ready(()),
-            _events: cx.spawn(async move |this, cx| {
+            _subscriptions: [
+                // The suggestions follow the text.
+                cx.observe(&path_input, |_, _, cx| cx.notify()),
+                cx.subscribe_in(
+                    &path_input,
+                    window,
+                    |this, input, _: &Submitted, window, cx| {
+                        let path = input.read(cx).text().trim().to_owned();
+                        this.open_folder(path, window, cx);
+                    },
+                ),
+            ],
+            path_input,
+            _events: cx.spawn_in(window, async move |this, cx| {
                 while let Some(event) = events.recv().await {
-                    let update = this.update(cx, |this, cx| {
+                    let update = this.update_in(cx, |this, window, cx| {
+                        let untouched = !this.path_edited(cx);
                         let ended = matches!(event, FileTransferEvent::Ended { .. });
                         if this.state.apply(event) {
                             this.request(FileTransferRequest::List(this.state.path.clone()));
+                        }
+                        if untouched && this.path_edited(cx) {
+                            this.show_path(window, cx);
                         }
                         if ended {
                             this.start_toast_timer(cx);
@@ -291,10 +344,44 @@ impl FilesDrawer {
         }
     }
 
-    fn open_folder(&mut self, path: String, cx: &mut Context<Self>) {
+    fn open_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         self.state.go_to(path.clone());
         self.request(FileTransferRequest::List(path));
+        self.show_path(window, cx);
         cx.notify();
+    }
+
+    /// Whether the path field holds something else than the open folder.
+    fn path_edited(&self, cx: &App) -> bool {
+        self.path_input.read(cx).text() != self.state.path
+    }
+
+    fn show_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = &self.state.path;
+        self.path_input.update(cx, |input, cx| {
+            let all = 0..input.text().encode_utf16().count();
+            input.replace_text_in_range(Some(all), path, window, cx);
+        });
+    }
+
+    fn suggestions(&self, window: &Window, cx: &App) -> Vec<Shortcut> {
+        let input = self.path_input.read(cx);
+        if self.path_edited(cx) && input.focus_handle(cx).is_focused(window) {
+            self.state.suggestions(input.text())
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Tab takes the first suggestion. Without one it moves the focus, as anywhere else.
+    fn complete_path(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key != "tab" || event.keystroke.modifiers.modified() {
+            return;
+        }
+        if let Some(place) = self.suggestions(window, cx).into_iter().next() {
+            self.open_folder(place.path, window, cx);
+            cx.stop_propagation();
+        }
     }
 
     fn start_toast_timer(&mut self, cx: &mut Context<Self>) {
@@ -327,6 +414,10 @@ impl FilesDrawer {
     /// Whether files can be uploaded.
     pub fn available(&self) -> bool {
         self.requests.is_some()
+    }
+
+    fn can_upload(&self) -> bool {
+        self.available() && !self.state.path.is_empty()
     }
 
     /// Uploads files dropped on the window to the open folder.
@@ -379,8 +470,56 @@ impl FilesDrawer {
     }
 
     /// Where the drawer is, and the ways out of there.
-    fn places(&self, cx: &mut Context<Self>) -> Div {
+    fn header(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let state = &self.state;
+        let available = self.available();
+        let up = state.parent.clone();
+        let close = icon_button(
+            "close-files",
+            icons::CLOSE,
+            "Close files",
+            ButtonKind::Secondary,
+        )
+        .on_click(cx.listener(|_, _, _, cx| cx.emit(Closed)));
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(available, |bar| {
+                bar.child(
+                    tool("up", icons::ARROW_UP, "Up one folder", up.is_some()).when_some(
+                        up,
+                        |button, path| {
+                            button.on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_folder(path.clone(), window, cx);
+                            }))
+                        },
+                    ),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "path".into())
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .on_key_down(cx.listener(Self::complete_path))
+                        .child(self.path_input.clone())
+                        .children(self.suggestion_list(window, cx)),
+                )
+                .child(
+                    tool(
+                        "upload",
+                        icons::UPLOAD,
+                        "Upload files to this folder",
+                        self.can_upload(),
+                    )
+                    .when(self.can_upload(), |button| {
+                        button.on_click(cx.listener(|this, _, _, cx| this.upload(cx)))
+                    }),
+                )
+            })
+            .when(!available, |bar| bar.justify_end())
+            .child(close);
         let shortcuts = state.shortcuts.iter().enumerate().map(|(index, place)| {
             let kind = if place.path == state.path {
                 ButtonKind::On
@@ -392,52 +531,82 @@ impl FilesDrawer {
                 .h(px(24.))
                 .px_2()
                 .text_size(px(12.))
-                .on_click(cx.listener(move |this, _, _, cx| this.open_folder(path.clone(), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_folder(path.clone(), window, cx);
+                }))
         });
-        let up = state.parent.clone();
         div()
             .flex()
             .flex_col()
             .gap_2()
             .p_3()
-            .child(div().flex().flex_wrap().gap_1().children(shortcuts))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        button("up", "Up (..)", ButtonKind::Secondary, up.is_some()).when_some(
-                            up,
-                            |button, path| {
-                                button.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_folder(path.clone(), cx);
-                                }))
-                            },
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(folder_label(&state.path).to_owned()),
-                    ),
-            )
+            .child(bar)
+            .when(!state.shortcuts.is_empty(), |header| {
+                header.child(div().flex().flex_wrap().gap_1().children(shortcuts))
+            })
+    }
+
+    fn suggestion_list(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let suggestions = self.suggestions(window, cx);
+        if suggestions.is_empty() {
+            return None;
+        }
+        let items = suggestions.into_iter().enumerate().map(|(index, place)| {
+            // Not focusable, because the list is there only while the field has the focus.
+            div()
+                .id(("suggestion", index))
+                .debug_selector(|| format!("suggestion-{index}"))
+                .role(Role::ListItem)
+                .aria_label(place.path.clone())
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::BORDER)))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(140.))
+                        .truncate()
+                        .child(place.label),
+                )
+                .child(ui::muted(place.path.clone()).flex_1().min_w_0().truncate())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_folder(place.path.clone(), window, cx);
+                }))
+        });
+        let list = div()
+            .absolute()
+            .top(px(40.))
+            .left_0()
+            .right_0()
+            .occlude()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::RAISED))
+            .shadow_lg()
+            .text_size(px(13.))
+            .children(items);
+        // Above the files, which come later.
+        Some(deferred(list))
     }
 
     fn entries(&self, entries: &[FileEntry], cx: &mut Context<Self>) -> Div {
         div().children(entries.iter().enumerate().map(|(index, entry)| {
-            let selected = self.state.selected.as_ref() == Some(entry);
-            let clicked = entry.clone();
-            row(index == 0)
+            let base = row(index == 0)
                 .id(("entry", index))
+                .debug_selector(|| format!("entry-{index}"))
+                .group("entry")
                 .role(Role::ListItem)
                 .aria_label(entry.name.clone())
-                .aria_selected(selected)
                 .tab_index(0)
-                .cursor_pointer()
-                .py_2()
-                .when(selected, |row| row.bg(rgb(0x2A2450)))
+                .h(px(40.))
+                .py_0()
                 .hover(|style| style.bg(rgb(theme::RAISED)))
                 .focus_visible(|style| style.bg(rgb(theme::BORDER)))
                 .child(
@@ -446,18 +615,35 @@ impl FilesDrawer {
                         .min_w_0()
                         .truncate()
                         .child(entry.name.clone()),
+                );
+            let clicked = entry.clone();
+            if entry.is_dir {
+                return base
+                    .cursor_pointer()
+                    .child(ui::muted("Folder"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_folder(clicked.path.clone(), window, cx)
+                    }));
+            }
+            let from_keyboard = entry.clone();
+            base.child(ui::muted(format_bytes(entry.size)))
+                .child(
+                    icon_button(
+                        ("download", index),
+                        icons::DOWNLOAD,
+                        format!("Download {}", entry.name),
+                        ButtonKind::Secondary,
+                    )
+                    .invisible()
+                    .group_hover("entry", |style| style.visible())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.download(clicked.clone(), cx);
+                    })),
                 )
-                .child(ui::muted(if entry.is_dir {
-                    "Folder".into()
-                } else {
-                    format_bytes(entry.size)
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if clicked.is_dir {
-                        this.open_folder(clicked.path.clone(), cx);
-                    } else {
-                        this.state.selected = Some(clicked.clone());
-                        cx.notify();
+                // The keyboard cannot reach the button, which is hidden without a pointer.
+                .on_click(cx.listener(move |this, event, _, cx| {
+                    if matches!(event, ClickEvent::Keyboard(_)) {
+                        this.download(from_keyboard.clone(), cx);
                     }
                 }))
         }))
@@ -513,16 +699,15 @@ impl FilesDrawer {
 }
 
 impl Render for FilesDrawer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let available = self.available();
-        let can_upload = available && !self.state.path.is_empty();
+        let can_upload = self.can_upload();
         let hint = if can_upload {
             let folder = folder_label(&self.state.path);
-            format!("Drop files here or click Upload → {folder}")
+            format!("Drop files here to upload them to {folder}")
         } else {
             "Open a drive or folder to upload files to it.".into()
         };
-        let selected = self.state.selected.clone();
         let list = match &self.state.entries {
             _ if !available => ui::muted("File transfer is not available with this host.").p_4(),
             None => ui::muted("Loading…").p_4(),
@@ -534,7 +719,9 @@ impl Render for FilesDrawer {
                 .p_4()
                 .child(
                     button("retry", "Try again", ButtonKind::Secondary, true).on_click(
-                        cx.listener(|this, _, _, cx| this.open_folder(this.state.path.clone(), cx)),
+                        cx.listener(|this, _, window, cx| {
+                            this.open_folder(this.state.path.clone(), window, cx);
+                        }),
                     ),
                 ),
             Some(Ok(entries)) if entries.is_empty() => ui::muted("This folder is empty.").p_4(),
@@ -559,10 +746,9 @@ impl Render for FilesDrawer {
                 })
             })
             .when(available, |drawer| {
-                drawer
-                    .on_drop(cx.listener(|this, dropped, _, cx| this.drop_files(dropped, cx)))
-                    .child(self.places(cx))
+                drawer.on_drop(cx.listener(|this, dropped, _, cx| this.drop_files(dropped, cx)))
             })
+            .child(self.header(window, cx))
             .child(
                 div()
                     .id("entries")
@@ -581,39 +767,21 @@ impl Render for FilesDrawer {
                     .overflow_y_scroll()
                     .child(self.transfers()),
             )
-            .when(available, |drawer| drawer.child(ui::muted(hint).px_3()))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .p_3()
-                    .child(
-                        button(
-                            "download",
-                            "Download",
-                            ButtonKind::Secondary,
-                            selected.is_some(),
-                        )
-                        .when_some(selected, |button, file| {
-                            button.on_click(cx.listener(move |this, _, _, cx| {
-                                this.download(file.clone(), cx);
-                            }))
-                        }),
-                    )
-                    .child(
-                        button("upload", "Upload", ButtonKind::Primary, can_upload)
-                            .when(can_upload, |button| {
-                                button.on_click(cx.listener(|this, _, _, cx| this.upload(cx)))
-                            }),
-                    ),
-            )
+            .when(available, |drawer| {
+                drawer.child(ui::muted(hint).px_3().py_2())
+            })
             .with_animation(
                 "slide-in",
                 Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
                 |drawer, progress| drawer.right(px(-WIDTH * (1. - progress))),
             )
     }
+}
+
+/// A button of the header. As with `button`, a disabled one must not get a click handler.
+fn tool(id: &'static str, path: &'static str, name: &'static str, enabled: bool) -> Stateful<Div> {
+    icon_button(id, path, name, ButtonKind::Secondary)
+        .when(!enabled, |button| button.opacity(0.45).cursor_default())
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -632,7 +800,7 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
-    use gpui::TestAppContext;
+    use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
 
     use super::*;
 
@@ -702,53 +870,222 @@ mod tests {
         }
     }
 
+    const HOME: &str = r"C:\Users\me";
+
+    impl FakeHost {
+        fn asked(&self) -> Vec<FileTransferRequest> {
+            self.requests.take()
+        }
+
+        /// Checks what was asked for, and answers.
+        fn answer(&self, path: &str, listing: Result<Listing, String>, cx: &mut VisualTestContext) {
+            assert_eq!(self.asked(), [FileTransferRequest::List(path.into())]);
+            let path = path.into();
+            let event = FileTransferEvent::Listed { path, listing };
+            self.events.borrow().as_ref().unwrap().send(event).unwrap();
+            cx.run_until_parked();
+        }
+
+        /// Opens a drawer at the home folder, with a folder "Downloads" and a file "notes.txt".
+        fn drawer<'a>(
+            &self,
+            cx: &'a mut TestAppContext,
+        ) -> (Entity<FilesDrawer>, &'a mut VisualTestContext) {
+            cx.update(crate::text_input::bind_keys);
+            let session = FileSession {
+                address: "desk:7890".into(),
+                cert_sha256: [0; 32],
+                token: "t0k".into(),
+            };
+            let (drawer, cx) = cx.add_window_view(|window, cx| {
+                window.activate_window();
+                FilesDrawer::new(Some((self, session)), window, cx)
+            });
+            self.answer("", Ok(listing("", None)), cx);
+            let mut home = listing(HOME, Some(r"C:\Users"));
+            home.entries = ["Downloads", "notes.txt"].map(entry).into();
+            self.answer(HOME, Ok(home), cx);
+            // The drawer slides in.
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            (drawer, cx)
+        }
+    }
+
+    fn entry(name: &str) -> FileEntry {
+        FileEntry {
+            name: name.into(),
+            path: format!(r"{HOME}\{name}"),
+            is_dir: !name.contains('.'),
+            size: 1,
+        }
+    }
+
+    fn bounds(selector: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("no {selector}"))
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let position = bounds(selector, cx).center();
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.simulate_click(position, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn path_text(drawer: &Entity<FilesDrawer>, cx: &VisualTestContext) -> String {
+        drawer.read_with(cx, |drawer, cx| drawer.path_input.read(cx).text().into())
+    }
+
+    /// Replaces what the path field holds.
+    fn type_path(path: &str, drawer: &Entity<FilesDrawer>, cx: &mut VisualTestContext) {
+        drawer.update_in(cx, |drawer, window, cx| {
+            drawer.path_input.focus_handle(cx).focus(window, cx);
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        cx.simulate_input(path);
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
     fn browsing_starts_at_home_and_goes_up_to_the_drives(cx: &mut TestAppContext) {
         let host = FakeHost::default();
-        let session = FileSession {
-            address: "desk:7890".into(),
-            cert_sha256: [0; 32],
-            token: "t0k".into(),
-        };
-        let drawer = cx.new(|cx| FilesDrawer::new(Some((&host, session)), cx));
-        // Checks what was asked for, and answers.
-        let answer = |cx: &mut TestAppContext, path: &str, listing: Result<Listing, String>| {
-            let asked = std::mem::take(&mut *host.requests.borrow_mut());
-            assert_eq!(asked, [FileTransferRequest::List(path.into())]);
-            let path = path.into();
-            let event = FileTransferEvent::Listed { path, listing };
-            host.events.borrow().as_ref().unwrap().send(event).unwrap();
-            cx.run_until_parked();
-        };
-        let up = |cx: &mut TestAppContext| {
-            drawer.update(cx, |drawer, cx| {
-                let parent = drawer.state.parent.clone().expect("a way up");
-                drawer.open_folder(parent, cx);
-            });
-        };
-
-        let home = r"C:\Users\me";
-        answer(cx, "", Ok(listing("", None)));
-        answer(cx, home, Ok(listing(home, Some(r"C:\Users"))));
-        up(cx);
-        answer(cx, r"C:\Users", Ok(listing(r"C:\Users", Some(r"C:\"))));
-        up(cx);
-        answer(cx, r"C:\", Ok(listing(r"C:\", Some(""))));
-        up(cx);
-        answer(cx, "", Ok(listing("", None)));
-        drawer.read_with(cx, |drawer, _| {
-            assert_eq!(drawer.state.parent, None);
-            assert_eq!(folder_label(&drawer.state.path), "Drives");
-        });
+        let (drawer, cx) = host.drawer(cx);
+        assert_eq!(path_text(&drawer, cx), HOME);
+        click("up", cx);
+        host.answer(r"C:\Users", Ok(listing(r"C:\Users", Some(r"C:\"))), cx);
+        click("up", cx);
+        host.answer(r"C:\", Ok(listing(r"C:\", Some(""))), cx);
+        click("up", cx);
+        host.answer("", Ok(listing("", None)), cx);
+        assert_eq!(path_text(&drawer, cx), "");
+        // There is nothing above.
+        click("up", cx);
+        assert_eq!(host.asked(), []);
 
         // A folder that cannot be read leads back.
-        drawer.update(cx, |drawer, cx| {
-            let home = drawer.state.shortcuts[1].path.clone();
-            drawer.open_folder(home, cx);
+        type_path(HOME, &drawer, cx);
+        cx.simulate_keystrokes("enter");
+        host.answer(HOME, Err("access denied".into()), cx);
+        click("up", cx);
+        host.answer("", Ok(listing("", None)), cx);
+    }
+
+    #[gpui::test]
+    fn typed_paths_open_and_follow_the_host(cx: &mut TestAppContext) {
+        let host = FakeHost::default();
+        let (drawer, cx) = host.drawer(cx);
+        type_path(" c:/windows ", &drawer, cx);
+        cx.simulate_keystrokes("enter");
+        // The host has its own spelling.
+        let windows = listing(r"C:\Windows", Some(r"C:\"));
+        host.answer("c:/windows", Ok(windows.clone()), cx);
+        assert_eq!(path_text(&drawer, cx), r"C:\Windows");
+
+        // An answer leaves alone what the user is typing meanwhile.
+        type_path("d:", &drawer, cx);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("x");
+        host.answer("d:", Ok(windows), cx);
+        assert_eq!(path_text(&drawer, cx), "d:x");
+    }
+
+    #[gpui::test]
+    fn suggestions_open_with_tab_or_a_click(cx: &mut TestAppContext) {
+        let host = FakeHost::default();
+        let (drawer, cx) = host.drawer(cx);
+        let downloads = format!(r"{HOME}\Downloads");
+        type_path(HOME, &drawer, cx);
+        assert!(cx.debug_bounds("suggestion-0").is_none());
+        for accept in ["click", "tab"] {
+            drawer.update(cx, |drawer, _| {
+                drawer.state.path = HOME.into();
+                drawer.state.entries = Some(Ok(vec![entry("Downloads")]));
+            });
+            type_path("down", &drawer, cx);
+            if accept == "tab" {
+                cx.simulate_keystrokes("tab");
+            } else {
+                click("suggestion-0", cx);
+            }
+            assert_eq!(path_text(&drawer, cx), downloads);
+            host.answer(&downloads, Ok(listing(&downloads, Some(HOME))), cx);
+            assert!(cx.debug_bounds("suggestion-0").is_none());
+        }
+        // Typing goes on in the field.
+        assert!(drawer.update_in(cx, |drawer, window, cx| {
+            drawer.path_input.focus_handle(cx).is_focused(window)
+        }));
+    }
+
+    #[test]
+    fn suggestions_match_folders_and_shortcuts() {
+        let mut state = DrawerState {
+            path: HOME.into(),
+            shortcuts: listing("", None).shortcuts,
+            ..Default::default()
+        };
+        // While the folder is loading there are the shortcuts.
+        let labels = |state: &DrawerState, typed: &str| -> Vec<String> {
+            let found = state.suggestions(typed).into_iter();
+            found.map(|place| place.label).collect()
+        };
+        assert_eq!(labels(&state, "D"), ["Drives"]);
+        let names = ["My Downloads", "Downloads", "down.txt"];
+        state.entries = Some(Ok(names.map(entry).into()));
+        assert_eq!(labels(&state, "DOWN"), ["Downloads", "My Downloads"]);
+        assert_eq!(labels(&state, r"c:\users\ME\d"), ["Downloads"]);
+        // The open folder is no suggestion, and neither is a place twice.
+        assert_eq!(labels(&state, "home"), [""; 0]);
+        state.shortcuts.push(Shortcut {
+            label: "Downloads".into(),
+            path: entry("Downloads").path,
         });
-        answer(cx, home, Err("access denied".into()));
-        up(cx);
-        answer(cx, "", Ok(listing("", None)));
+        assert_eq!(labels(&state, "downloads"), ["Downloads", "My Downloads"]);
+    }
+
+    #[gpui::test]
+    fn files_download_from_their_row(cx: &mut TestAppContext) {
+        let host = FakeHost::default();
+        let (_drawer, cx) = host.drawer(cx);
+        let downloads = |host: &FakeHost| {
+            let asked = host.asked().into_iter();
+            let names = asked.map(|request| match request {
+                FileTransferRequest::Download { from, .. } => from.name,
+                other => panic!("{other:?}"),
+            });
+            names.collect::<Vec<_>>()
+        };
+        // Folders have no such button, and a click on the row itself is none on it.
+        assert!(cx.debug_bounds("download-0").is_none());
+        click("entry-1", cx);
+        assert_eq!(downloads(&host), [""; 0]);
+        // The button is hidden, and so dead, until the pointer is on the row.
+        let button = bounds("download-1", cx).center();
+        let elsewhere = bounds("up", cx).center();
+        cx.simulate_mouse_move(elsewhere, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(downloads(&host), [""; 0]);
+        click("download-1", cx);
+        assert_eq!(downloads(&host), ["notes.txt"]);
+
+        // From the keyboard. The click only moves the focus.
+        click("entry-1", cx);
+        assert_eq!(downloads(&host), [""; 0]);
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        assert_eq!(downloads(&host), ["notes.txt"]);
     }
 
     #[test]

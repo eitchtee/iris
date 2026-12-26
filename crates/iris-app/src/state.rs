@@ -65,6 +65,12 @@ pub struct HostSessionPrefs {
     pub audio_muted: bool,
     /// Silences the host's own speakers.
     pub host_audio_muted: bool,
+    /// Whether the session's window was fullscreen.
+    #[serde(default)]
+    pub fullscreen: bool,
+    /// Shows the host's own cursor in the picture instead of this device's.
+    #[serde(default)]
+    pub show_host_cursor: bool,
 }
 
 impl Default for HostSessionPrefs {
@@ -77,6 +83,8 @@ impl Default for HostSessionPrefs {
             auto_game_mode: true,
             audio_muted: false,
             host_audio_muted: false,
+            fullscreen: false,
+            show_host_cursor: false,
         }
     }
 }
@@ -270,11 +278,19 @@ impl Store {
     }
 }
 
+/// A menu that a button of the session toolbar opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarMenu {
+    Displays,
+    Input,
+    Audio,
+}
+
 /// What the session toolbar shows and which input mode it asks for.
 #[derive(Debug, Clone)]
 pub struct SessionHudState {
     pub collapsed: bool,
-    pub monitor_menu_open: bool,
+    pub open_menu: Option<ToolbarMenu>,
     pub files_open: bool,
     pub displays: Vec<DisplayInfo>,
     /// Set by `DisplayChanged`; until then the host streams its primary display.
@@ -283,6 +299,7 @@ pub struct SessionHudState {
     pub capture_hotkeys: bool,
     pub game_mode: bool,
     pub host_audio_muted: bool,
+    pub show_host_cursor: bool,
     /// Whether game mode follows `host_mouse_grabbed`.
     pub auto_game_mode: bool,
     /// Whether a game on the host has taken the mouse for itself.
@@ -308,7 +325,7 @@ impl Default for SessionHudState {
     fn default() -> Self {
         Self {
             collapsed: false,
-            monitor_menu_open: false,
+            open_menu: None,
             files_open: false,
             displays: Vec::new(),
             streamed_display: None,
@@ -316,6 +333,7 @@ impl Default for SessionHudState {
             capture_hotkeys: false,
             game_mode: false,
             host_audio_muted: false,
+            show_host_cursor: false,
             auto_game_mode: true,
             host_mouse_grabbed: false,
             auto_grab_suppressed: false,
@@ -370,21 +388,11 @@ impl SessionHudState {
         }
     }
 
-    pub fn cycle_follow_mode(&mut self) -> FollowMode {
-        self.follow_mode = match self.follow_mode {
-            FollowMode::Off => FollowMode::Cursor,
-            FollowMode::Cursor => FollowMode::ActiveWindow,
-            FollowMode::ActiveWindow => FollowMode::Both,
-            FollowMode::Both => FollowMode::Off,
-        };
-        self.follow_mode
-    }
-
     /// The pointer is locked in game mode, so nothing clickable stays open.
     pub fn enter_game_mode(&mut self) {
         self.game_mode = true;
         self.auto_grab_suppressed = false;
-        self.monitor_menu_open = false;
+        self.open_menu = None;
         self.files_open = false;
     }
 
@@ -716,6 +724,20 @@ mod tests {
     }
 
     #[test]
+    fn prefs_from_before_fullscreen_and_the_host_cursor_load() {
+        let old = r#"{"audio_muted":true}"#;
+        let expected = HostSessionPrefs {
+            audio_muted: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::from_str::<HostSessionPrefs>(old).unwrap(),
+            expected
+        );
+        assert!(!expected.fullscreen && !expected.show_host_cursor);
+    }
+
+    #[test]
     fn prefs_are_kept_for_each_host() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().into());
@@ -729,6 +751,8 @@ mod tests {
             auto_game_mode: false,
             audio_muted: true,
             host_audio_muted: true,
+            fullscreen: true,
+            show_host_cursor: true,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();
         assert_eq!(store.load_host_prefs("a:1"), prefs);
@@ -811,21 +835,6 @@ mod tests {
         hud.release_capture();
         assert_eq!(hud.capture_mode(), CaptureMode::Disabled);
         assert_eq!(hud.input_mode(), InputMode::Desktop);
-    }
-
-    #[test]
-    fn follow_mode_cycles_through_every_mode() {
-        let mut hud = SessionHudState::default();
-        let seen: Vec<_> = (0..4).map(|_| hud.cycle_follow_mode()).collect();
-        assert_eq!(
-            seen,
-            [
-                FollowMode::Cursor,
-                FollowMode::ActiveWindow,
-                FollowMode::Both,
-                FollowMode::Off
-            ]
-        );
     }
 
     #[test]

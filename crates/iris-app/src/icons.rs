@@ -13,12 +13,14 @@ macro_rules! icons {
 }
 
 icons! {
+    ARROW_UP = "arrow-up.svg";
+    CHECK = "check.svg";
     CHEVRON_DOWN = "chevron-down.svg";
     CHEVRON_LEFT = "chevron-left.svg";
     CHEVRON_RIGHT = "chevron-right.svg";
     CHEVRON_UP = "chevron-up.svg";
-    CLIPBOARD = "clipboard.svg";
-    CROSSHAIR = "crosshair.svg";
+    CLOSE = "x.svg";
+    DOWNLOAD = "download.svg";
     FOLDER = "folder.svg";
     GAMEPAD = "gamepad.svg";
     GRIP = "grip.svg";
@@ -30,10 +32,10 @@ icons! {
     SETTINGS = "settings.svg";
     SHARE = "share.svg";
     SHIELD_ALERT = "shield-alert.svg";
-    SPEAKER = "speaker.svg";
+    SLIDERS = "sliders.svg";
+    UPLOAD = "upload.svg";
     VOLUME = "volume-2.svg";
     VOLUME_MUTED = "volume-x.svg";
-    ZAP = "zap.svg";
 }
 
 pub struct IrisAssets;
