@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement,
     Bounds, Context, CursorStyle, Div, DragMoveEvent, ElementInputHandler, Empty, Entity,
-    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, FontWeight, HitboxBehavior,
-    HoverListenerMode, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, Role, ScrollDelta,
-    ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled, UTF16Selection, Window,
+    EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle, FontFeatures, FontWeight,
+    HitboxBehavior, HoverListenerMode, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, Role,
+    ScrollDelta, ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled, UTF16Selection,
+    Window,
 };
 use iris_host::KeepAwakeGuard;
 use iris_input_capture::{CaptureMode, CapturedEvent};
@@ -504,6 +505,15 @@ impl SessionView {
             }
             Ok(()) => {}
         }
+    }
+
+    fn shows_stats(&self) -> bool {
+        self.prefs.as_ref().is_some_and(|prefs| prefs.show_stats)
+    }
+
+    fn toggle_stats(&mut self, cx: &mut Context<Self>) {
+        self.change_prefs(|prefs| prefs.show_stats = !prefs.show_stats);
+        cx.notify();
     }
 
     fn save_fullscreen(&mut self) {
@@ -1299,64 +1309,46 @@ impl SessionView {
             .child(surface)
     }
 
-    /// Everything known about the stream.
+    /// What is known about the stream so far.
     fn stream_details(&self) -> String {
-        let mut parts = vec![self.target.name.clone()];
+        let mut parts = Vec::new();
+        if let Some(stats) = self.hud.stats {
+            parts.push(format!("{:.0} fps", stats.fps));
+            parts.push(format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0));
+            parts.push(codec_label(stats.codec).into());
+        }
+        parts.push(transport_label(self.hud.active_transport).into());
         if let Some(picture) = &self.picture {
             let (width, height) = picture.surface.size();
             parts.push(format!("{width}×{height}"));
         }
-        if let Some(stats) = self.hud.stats {
-            parts.push(format!("{:.0} fps", stats.fps));
-            parts.push(format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0));
-            parts.push(format!("Codec: {}", codec_label(stats.codec)));
-            let transport = transport_label(self.hud.active_transport);
-            parts.push(format!("Transport: {transport}"));
-            parts.push(format!("Encode: {:.1} ms", stats.encode_ms));
+        // Zero until the host has encoded a picture.
+        if let Some(stats) = self.hud.stats.filter(|stats| stats.encode_ms > 0.) {
+            parts.push(format!("Enc {:.1} ms", stats.encode_ms));
         }
-        if let Some(rtt) = self.hud.rtt_ms {
-            parts.push(format!("RTT: {rtt:.0} ms"));
+        match self.hud.rtt_ms {
+            Some(rtt) if rtt >= 0.5 => parts.push(format!("RTT {rtt:.0} ms")),
+            Some(_) => parts.push("RTT <1 ms".into()),
+            None => {}
         }
         parts.join(" · ")
     }
 
-    fn stats(&self, vertical: bool, compact: bool) -> Stateful<Div> {
-        let fps = self.hud.stats.map(|stats| format!("{:.0} fps", stats.fps));
-        let rtt = self.hud.rtt_ms.map(|rtt| format!("{rtt:.0} ms"));
-        let parts: Vec<_> = fps.into_iter().chain(rtt).collect();
-        let stats = div()
-            .id("stats")
-            .debug_selector(|| "stats".into())
-            .flex()
+    /// Without `occlude`, an ID or listeners, so that the pointer reaches the picture below.
+    fn stats_hud(&self) -> Div {
+        glass_look()
+            .debug_selector(|| "stats-hud".into())
             .flex_none()
-            .items_center()
+            .self_start()
+            .max_w_full()
+            .h(px(26.))
+            .px_3()
+            .rounded(px(13.))
+            .text_size(px(12.))
+            // Digits of one width, so that changing numbers do not shake the bar.
+            .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
             .text_color(rgb(theme::MUTED))
-            .whitespace_nowrap()
-            .child(dot(theme::ONLINE).when(compact, |dot| dot.size(px(6.))));
-        let stats = if vertical {
-            stats
-                .flex_col()
-                .gap_0p5()
-                .py_1()
-                .text_size(px(10.))
-                .children(parts)
-        } else {
-            let text = match parts.join(" · ") {
-                text if text.is_empty() && !compact => "Connected".into(),
-                text => text,
-            };
-            stats
-                .gap_2()
-                .px_1()
-                .text_size(px(if compact { 11. } else { 12. }))
-                // Changing numbers must not move the buttons.
-                .when(!text.is_empty(), |stats| {
-                    stats
-                        .w(px(if compact { 112. } else { 124. }))
-                        .child(div().min_w_0().truncate().child(text))
-                })
-        };
-        with_tooltip(stats, self.stream_details())
+            .child(div().min_w_0().truncate().child(self.stream_details()))
     }
 
     fn desktop_badge(&self, vertical: bool) -> Option<AnyElement> {
@@ -1499,7 +1491,6 @@ impl SessionView {
             .text_color(rgb(theme::MUTED))
             .child(self.grip(vertical, cx))
             .children(monitors.into_iter().flatten())
-            .children(items.stats.then(|| self.stats(vertical, true)))
             .children(status.into_iter().flatten())
             .children(items.disconnect.then(|| small(disconnect_button())))
             .child(
@@ -1727,7 +1718,6 @@ impl SessionView {
             (icons::MAXIMIZE, "Fullscreen (Ctrl+Alt+Shift+F)")
         };
         vec![
-            self.stats(edge.is_vertical(), false).into_any_element(),
             icon_button("fullscreen", path, name, ButtonKind::Secondary)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx)))
                 .into_any_element(),
@@ -1915,6 +1905,11 @@ impl SessionView {
                 .into_any_element(),
             );
         }
+        items.push(
+            check_row("show-stats", "Show statistics", self.shows_stats())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_stats(cx)))
+                .into_any_element(),
+        );
         if has(Capabilities::REMOTE_UNLOCK_SAS) {
             let divider = div().flex_none().h(px(1.)).my_1();
             items.push(divider.bg(rgba(theme::GLASS_BORDER)).into_any_element());
@@ -2047,7 +2042,12 @@ impl SessionView {
             },
         );
         let menu = self.hud.open_menu;
-        let menu = menu.map(|menu| lane(edge, position, self.menu(menu, cx).into_any_element()));
+        // Scrolls where the window is too low for it.
+        let menu = menu.map(|menu| {
+            lane(edge, position, self.menu(menu, cx).into_any_element())
+                .flex_shrink(1.)
+                .min_h_0()
+        });
         div()
             .absolute()
             .top(inset(ToolbarEdge::Top))
@@ -2114,6 +2114,11 @@ impl SessionView {
                     .as_ref()
                     .and_then(|files| files.update(cx, |files, cx| files.toast(cx))),
             )
+            // In the bottom left corner, below the messages of a toolbar at the bottom.
+            .children(self.shows_stats().then(|| {
+                self.stats_hud()
+                    .when(edge != ToolbarEdge::Bottom, |hud| hud.mt_auto())
+            }))
     }
 }
 
@@ -2391,8 +2396,11 @@ fn scroll_notches(delta: ScrollDelta, shift: bool) -> (f32, f32) {
 }
 
 fn glass() -> Div {
+    glass_look().occlude()
+}
+
+fn glass_look() -> Div {
     div()
-        .occlude()
         .flex()
         .items_center()
         .border_1()
@@ -3310,6 +3318,7 @@ mod tests {
             view.set_stream_quality(StreamQuality::Sharp, cx);
             view.toggle_keep_client_awake(cx);
             view.toggle_keep_host_awake(cx);
+            view.toggle_stats(cx);
             view.hud.collapsed = false;
         });
         click("audio-menu", &mut window);
@@ -3335,6 +3344,7 @@ mod tests {
             stream_quality: StreamQuality::Sharp,
             keep_client_awake: false,
             keep_host_awake: false,
+            show_stats: true,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
         // The escape chord is not a choice for the next session.
@@ -3364,6 +3374,7 @@ mod tests {
             assert!(view.hud.show_host_cursor && view.keys.swap_ctrl_cmd);
             assert!(!view.clipboard_enabled() && view.muted.load(Relaxed));
             assert!(!view.hud.keep_host_awake && view.keep_awake.is_none());
+            assert!(view.shows_stats());
         });
 
         // After a lost link the session goes on as it was, whatever is saved. The client restores
@@ -3787,30 +3798,92 @@ mod tests {
     }
 
     #[gpui::test]
-    fn stream_details_tell_encoding_from_the_round_trip(cx: &mut TestAppContext) {
+    fn stream_details_leave_out_what_is_not_known(cx: &mut TestAppContext) {
         let (view, _receiver, cx) = live_view(None, cx);
-        view.update(cx, |view, _| {
-            view.target.name = "Desk".into();
-            view.hud.apply(&ClientEvent::StreamStats(StreamStats {
+        view.update_in(cx, |view, window, cx| {
+            let mut stats = StreamStats {
                 fps: 59.9,
-                bitrate_kbps: 12_340,
-                encode_ms: 1.23,
+                bitrate_kbps: 14_200,
+                encode_ms: 0.0,
                 codec: VideoCodec::Hevc,
-            }));
-            view.hud.apply(&ClientEvent::Pong { rtt_ms: 4.2 });
+            };
+            assert_eq!(view.stream_details(), "TCP");
+            view.hud.apply(&ClientEvent::StreamStats(stats));
+            view.hud.apply(&ClientEvent::Pong { rtt_ms: 0.2 });
             assert_eq!(
                 view.stream_details(),
-                "Desk · 60 fps · 12.3 Mbps · Codec: HEVC · Transport: TCP · Encode: 1.2 ms · RTT: 4 ms"
+                "60 fps · 14.2 Mbps · HEVC · TCP · RTT <1 ms"
             );
+            stats.encode_ms = 1.41;
+            view.hud.apply(&ClientEvent::StreamStats(stats));
+            view.hud.apply(&ClientEvent::Pong { rtt_ms: 4.2 });
             view.hud
                 .apply(&ClientEvent::MediaTransport(MediaTransport::Quic));
-            assert!(view.stream_details().contains(" · Transport: QUIC · "));
-        });
-        view.update_in(cx, |view, window, cx| {
             view.show_picture(picture(1), window, cx);
-            let details = view.stream_details();
-            assert!(details.starts_with("Desk · 1600×900 · 60 fps"), "{details}");
+            assert_eq!(
+                view.stream_details(),
+                "60 fps · 14.2 Mbps · HEVC · QUIC · 1600×900 · Enc 1.4 ms · RTT 4 ms"
+            );
         });
+    }
+
+    #[gpui::test]
+    fn statistics_show_in_a_free_corner_only_when_wanted(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, mut receiver, cx) = live_view(None, cx);
+        // The smallest size the window can have.
+        cx.simulate_resize(gpui::size(px(860.), px(520.)));
+        connect_with(&view, NO_CLIPBOARD, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.hud.collapsed = false;
+            view.hud.capabilities = Capabilities(u32::MAX);
+            view.show_picture(picture(1), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("stats-hud").is_none());
+        click("input-menu", cx);
+        // The longest menu does not leave the window.
+        let menu = bounds("menu", cx);
+        assert!(menu.bottom() <= px(520.), "{menu:?}");
+        click("show-stats", cx);
+        click("input-menu", cx);
+
+        for edge in [
+            ToolbarEdge::Top,
+            ToolbarEdge::Bottom,
+            ToolbarEdge::Left,
+            ToolbarEdge::Right,
+        ] {
+            for position in [0.05, 0.95] {
+                let prefs = ToolbarPrefs {
+                    edge,
+                    position,
+                    ..Default::default()
+                };
+                set_prefs(&view, dir.path(), prefs, cx);
+                let (hud, bar) = (bounds("stats-hud", cx), bounds("toolbar", cx));
+                assert!(!hud.intersects(&bar), "{edge:?}: {hud:?} {bar:?}");
+                assert!(hud.left() >= px(10.) && hud.left() < px(80.), "{hud:?}");
+                assert!(hud.bottom() <= px(510.) && hud.top() > px(420.), "{hud:?}");
+            }
+        }
+
+        // Clicks on it reach the host.
+        commands(&mut receiver);
+        click("stats-hud", cx);
+        let clicked = sent(&mut receiver)
+            .iter()
+            .any(|event| matches!(event, InputEvent::MouseButton { .. }));
+        assert!(clicked);
+
+        let reason = "gone".into();
+        client_event(&view, ClientEvent::Reconnecting { attempt: 1, reason }, cx);
+        assert!(cx.debug_bounds("stats-hud").is_none());
+        connect_with(&view, NO_CLIPBOARD, cx);
+        assert!(cx.debug_bounds("stats-hud").is_some());
+        click("input-menu", cx);
+        click("show-stats", cx);
+        assert!(cx.debug_bounds("stats-hud").is_none());
     }
 
     #[gpui::test]
@@ -3831,7 +3904,6 @@ mod tests {
             "grip",
             "expand",
             "monitor-2",
-            "stats",
             "capture-status",
             "disconnect",
         ];
@@ -3845,7 +3917,13 @@ mod tests {
                 set_prefs(&view, dir.path(), prefs, cx);
                 shown.map(|selector| cx.debug_bounds(selector).is_some())
             };
-            assert_eq!(choose(none, cx), [false; 6]);
+            // The statistics that older versions had here leave no empty bar behind.
+            let stats = CollapsedItems {
+                stats: true,
+                ..none
+            };
+            assert_eq!(choose(stats, cx), [false; 5]);
+            assert_eq!(choose(none, cx), [false; 5]);
             let expected = if edge.is_vertical() {
                 gpui::size(px(6.), px(44.))
             } else {
@@ -3858,7 +3936,7 @@ mod tests {
                 ..none
             };
             let shown = choose(monitors, cx);
-            assert_eq!(shown, [true, true, true, false, false, false]);
+            assert_eq!(shown, [true, true, true, false, false]);
             assert!(cx.debug_bounds("handle").is_none());
             commands(&mut receiver);
             click("monitor-2", cx);
@@ -3866,13 +3944,12 @@ mod tests {
             assert!(commands(&mut receiver).contains(&second));
 
             let others = CollapsedItems {
-                stats: true,
                 capture_status: true,
                 disconnect: true,
                 ..none
             };
             let shown = choose(others, cx);
-            assert_eq!(shown, [true, true, false, true, true, true]);
+            assert_eq!(shown, [true, true, false, true, true]);
         }
         set_prefs(
             &view,
@@ -4207,7 +4284,9 @@ mod tests {
         // The bar below the picture, and the toolbar.
         assert!(!hidden_at(400., 590., cx));
         assert!(hidden_at(400., 300., cx));
-        let toolbar = bounds("collapsed", cx).center();
+        // Beside its controls: leaving one that lights up draws a frame, and in tests on Windows
+        // that takes the pointer for gone.
+        let toolbar = bounds("collapsed", cx).origin + point(px(2.), px(13.));
         assert!(!hidden_at(toolbar.x.into(), toolbar.y.into(), cx));
         assert!(hidden_at(400., 300., cx));
         view.update(cx, |view, cx| view.ended("gone".into(), cx));
@@ -4266,7 +4345,9 @@ mod tests {
         let style = view.read_with(cx, |view, _| view.remote_cursor.style());
         assert_eq!(style, gpui::CursorStyle::IBeam);
 
-        let toolbar = bounds("collapsed", cx).center();
+        // Beside its controls: leaving one that lights up draws a frame, and in tests on Windows
+        // that takes the pointer for gone.
+        let toolbar = bounds("collapsed", cx).origin + point(px(2.), px(13.));
         for (look, expected) in [
             (CursorShape::Cached { hash: 1 }, native),
             (CursorShape::Hidden, hidden),

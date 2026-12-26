@@ -25,9 +25,8 @@ const EDGES: [(&str, &str, ToolbarEdge); 4] = [
 
 type Item = fn(&mut CollapsedItems) -> &mut bool;
 
-const ITEMS: [(&str, Item); 4] = [
+const ITEMS: [(&str, Item); 3] = [
     ("Monitor switchers", |items| &mut items.monitors),
-    ("FPS and latency", |items| &mut items.stats),
     ("Capture status", |items| &mut items.capture_status),
     ("Disconnect button", |items| &mut items.disconnect),
 ];
@@ -442,20 +441,12 @@ mod tests {
             assert_eq!(store.load_config().unwrap(), expected);
         }
 
-        let on = |items: CollapsedItems| {
-            [
-                items.monitors,
-                items.stats,
-                items.capture_status,
-                items.disconnect,
-            ]
-        };
+        let on = |items: CollapsedItems| [items.monitors, items.capture_status, items.disconnect];
         for (item, expected) in [
-            ("item-0", [false, true, true, false]),
-            ("item-1", [false, false, true, false]),
-            ("item-2", [false, false, false, false]),
-            ("item-3", [false, false, false, true]),
-            ("item-0", [true, false, false, true]),
+            ("item-0", [false, true, false]),
+            ("item-1", [false, false, false]),
+            ("item-2", [false, false, true]),
+            ("item-0", [true, false, true]),
         ] {
             assert_eq!(on(click(item, cx).collapsed_items), expected);
         }

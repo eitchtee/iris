@@ -32,6 +32,7 @@ impl ToolbarEdge {
 #[serde(default)]
 pub struct CollapsedItems {
     pub monitors: bool,
+    /// Has no effect. Kept for the files that have it.
     pub stats: bool,
     pub capture_status: bool,
     pub disconnect: bool,
@@ -50,7 +51,7 @@ impl Default for CollapsedItems {
 
 impl CollapsedItems {
     pub fn any(&self) -> bool {
-        self.monitors || self.stats || self.capture_status || self.disconnect
+        self.monitors || self.capture_status || self.disconnect
     }
 }
 

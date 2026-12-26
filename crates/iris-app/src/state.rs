@@ -182,6 +182,9 @@ pub struct HostSessionPrefs {
     /// Asks the host to keep its displays on while connected.
     #[serde(default = "default_true")]
     pub keep_host_awake: bool,
+    /// Shows the statistics of the stream in a corner of the picture.
+    #[serde(default)]
+    pub show_stats: bool,
 }
 
 impl Default for HostSessionPrefs {
@@ -202,6 +205,7 @@ impl Default for HostSessionPrefs {
             stream_quality: StreamQuality::Balanced,
             keep_client_awake: true,
             keep_host_awake: true,
+            show_stats: false,
         }
     }
 }
@@ -1174,6 +1178,7 @@ mod tests {
         assert_eq!(expected.media_transport, MediaTransportPref::Auto);
         assert_eq!(expected.stream_quality, StreamQuality::Balanced);
         assert!(expected.keep_client_awake && expected.keep_host_awake);
+        assert!(!expected.show_stats);
     }
 
     #[test]
@@ -1227,6 +1232,7 @@ mod tests {
             stream_quality: StreamQuality::Native,
             keep_client_awake: false,
             keep_host_awake: false,
+            show_stats: true,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();
         assert_eq!(store.load_host_prefs("a:1"), prefs);
