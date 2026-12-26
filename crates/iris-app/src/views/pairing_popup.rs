@@ -28,6 +28,12 @@ impl PairingPopup {
         self.host
             .update(cx, |host, cx| host.decide(key, accepted, cx));
     }
+
+    fn block(&mut self, cx: &mut Context<Self>) {
+        self.decide(false, cx);
+        let peer = &self.peer;
+        self.host.read(cx).block(peer.public_key, peer.name.clone());
+    }
 }
 
 impl Render for PairingPopup {
@@ -55,8 +61,14 @@ impl Render for PairingPopup {
             .child(
                 div()
                     .flex()
-                    .justify_end()
                     .gap_2()
+                    .child(
+                        button("block", "Block", ButtonKind::Danger, true)
+                            .debug_selector(|| "block".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.block(cx))),
+                    )
+                    // Away from the answers, because it lasts.
+                    .child(div().flex_1())
                     .child(
                         button("decline", "Decline", ButtonKind::Danger, true)
                             .debug_selector(|| "decline".into())

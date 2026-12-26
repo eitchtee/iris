@@ -245,6 +245,12 @@ impl HostView {
         cx.notify();
     }
 
+    pub fn block(&self, public_key: [u8; 32], name: String) {
+        if let Some(backend) = &self.backend {
+            backend.block(public_key, name);
+        }
+    }
+
     pub fn set_permissions(
         &mut self,
         session_id: u64,
@@ -426,11 +432,7 @@ impl HostView {
                         .aria_description(peer.name.clone())
                         .on_click(cx.listener({
                             let name = peer.name.clone();
-                            move |this, _, _, _| {
-                                if let Some(backend) = &this.backend {
-                                    backend.block(key, name.clone());
-                                }
-                            }
+                            move |this, _, _, _| this.block(key, name.clone())
                         })),
                 )
         }))

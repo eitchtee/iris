@@ -430,6 +430,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Call {
         Decide([u8; 32], bool),
+        Block([u8; 32], String),
         Permit(u64, SessionPermissions),
         Disconnect(u64),
     }
@@ -454,6 +455,9 @@ mod tests {
             self.calls.borrow_mut().push(call);
         }
         fn revoke(&self, _: [u8; 32]) {}
+        fn block(&self, public_key: [u8; 32], name: String) {
+            self.calls.borrow_mut().push(Call::Block(public_key, name));
+        }
         fn set_session_permissions(&self, id: u64, permissions: SessionPermissions) {
             let call = Call::Permit(id, permissions);
             self.calls.borrow_mut().push(call);
@@ -531,6 +535,13 @@ mod tests {
             expected.push(Call::Decide([key; 32], selector == "allow"));
             assert_eq!(*host.calls.borrow(), expected);
         }
+
+        host.ask(5, cx);
+        click(newest(cx), "block", cx);
+        assert_eq!(cx.windows(), [page]);
+        expected.push(Call::Decide([5; 32], false));
+        expected.push(Call::Block([5; 32], "laptop".into()));
+        assert_eq!(*host.calls.borrow(), expected);
 
         // Closed without an answer.
         host.ask(3, cx);
