@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.iris.android.R
+import com.iris.android.core.Capabilities
 import com.iris.android.core.DesktopState
 import com.iris.android.data.TouchMode
 import com.iris.android.input.SoftKeyboard
@@ -61,10 +62,10 @@ fun SessionToolbar(
     onDisplay: (String) -> Unit,
     onKeyboard: () -> Unit,
     onTouchMode: (TouchMode) -> Unit,
+    onFiles: () -> Unit,
     onOptions: () -> Unit,
     onDisconnect: () -> Unit,
 ) = BoxWithConstraints(Modifier.fillMaxSize().displayCutoutPadding().padding(8.dp)) {
-    val narrow = maxWidth < 600.dp
     var collapsed by rememberSaveable { mutableStateOf(false) }
     // From 0 to 1, so that it stays in reach when the screen turns.
     var x by rememberSaveable { mutableFloatStateOf(0.5f) }
@@ -90,7 +91,7 @@ fun SessionToolbar(
     ) {
         if (collapsed) {
             TextButton({ collapsed = false }, Modifier.semantics { contentDescription = "Show the toolbar" }) {
-                Text(state.stats?.let { "${it.fps.roundToInt()} fps" } ?: state.hostName, color = Palette.Text)
+                Text(state.hostName, color = Palette.Text)
             }
             return@Surface
         }
@@ -115,7 +116,10 @@ fun SessionToolbar(
                         Icon(painterResource(R.drawable.ic_trackpad), "Trackpad. Change to Direct Touch")
                     }
                 }
-                Stats(state, narrow)
+                Locked(state.desktop)
+            }
+            if (state.has(Capabilities.FILE_TRANSFER)) {
+                IconButton(onFiles) { Icon(painterResource(R.drawable.ic_folder), "Files") }
             }
             IconButton(onOptions) { Icon(painterResource(R.drawable.ic_sliders), "Options") }
             IconButton({ collapsed = true }) { Icon(painterResource(R.drawable.ic_collapse), "Collapse the toolbar") }
@@ -138,17 +142,14 @@ private fun Toggle(@DrawableRes icon: Int, label: String, on: Boolean, onClick: 
     IconToggleButton(on, { onClick() }, colors = toggleColors()) { Icon(painterResource(icon), label) }
 
 @Composable
-private fun Stats(state: SessionState, narrow: Boolean) {
-    val locked = when (state.desktop) {
+private fun Locked(desktop: DesktopState) {
+    val text = when (desktop) {
         DesktopState.LOCK_SCREEN -> "Locked"
         DesktopState.SECURE_UAC -> "UAC prompt"
-        else -> null
+        else -> return
     }
-    val fps = state.stats?.let { "${it.fps.roundToInt()} fps" }
-    // The options have the rest too.
-    val text = locked ?: if (narrow) fps else streamDetails(state)
     Text(
-        text.orEmpty(),
+        text,
         Modifier.padding(horizontal = 10.dp),
         color = Palette.Muted,
         style = MaterialTheme.typography.labelMedium,
@@ -161,12 +162,13 @@ fun streamDetails(state: SessionState): String? {
     val stats = state.stats ?: return null
     return listOfNotNull(
         "${stats.fps.roundToInt()} fps",
+        "%.1f Mbps".format(stats.bitrateKbps / 1000f),
         stats.codec.label,
         state.transport.label,
-        stats.rttMs?.let { "${it.roundToInt()} ms" },
         if (state.videoWidth > 0) "${state.videoWidth}×${state.videoHeight}" else null,
-        "%.1f Mbps".format(stats.bitrateKbps / 1000f),
-    ).joinToString("  ·  ")
+        if (stats.encodeMs > 0) "Enc %.1f ms".format(stats.encodeMs) else null,
+        stats.rttMs?.let { "RTT ${it.roundToInt()} ms" },
+    ).joinToString(" · ")
 }
 
 /** The keys that on-screen keyboards lack. */

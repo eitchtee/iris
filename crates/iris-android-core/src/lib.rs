@@ -4,6 +4,7 @@
 mod bridge;
 mod client;
 mod clipboard;
+mod files;
 mod identity;
 mod messages;
 mod quic;

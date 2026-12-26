@@ -47,7 +47,8 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     /** In dp. */
     private val viewport = Viewport()
 
-    private val trackpad = TrackpadGestures(session.pointer, CoreInput, viewport, ::place)
+    private val trackpad = TrackpadGestures(session.pointer, CoreInput, viewport, onZoom = ::place)
+    private val capturedPad = TrackpadGestures(session.pointer, CoreInput, viewport, hardware = true, onZoom = ::place)
     private val direct = DirectGestures(session.pointer, CoreInput, viewport, ::schedule, ::place)
     private val touchpad = TouchpadGestures(session.pointer, CoreInput, viewport, ::place)
     private val palm = PalmRejection()
@@ -60,6 +61,12 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     private var touching: TouchGestures? = null
     private var touchMode = TouchMode.TRACKPAD
     private var gameMode = false
+
+    /** Android's own pointer has a speed of its own, so only a captured one can get another. */
+    private var wantsCapture = false
+
+    /** Until the next click on the remote screen, the pointer can reach the toolbar. */
+    private var letGo = false
     private var showsPointer = true
     private var live = false
     private var videoWidth = 0
@@ -88,8 +95,12 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         keepScreenOn = live && state.prefs.keepClientAwake
         showsPointer = !state.prefs.showHostCursor && !state.gameMode
         pointerView.look = state.pointerLook
-        if (state.gameMode != gameMode) {
-            gameMode = state.gameMode
+        gameMode = state.gameMode
+        session.pointer.sensitivity = state.prefs.pointerSensitivity
+        val capture = live && (gameMode || state.prefs.pointerSensitivity != 1f)
+        if (capture != wantsCapture) {
+            wantsCapture = capture
+            letGo = false
             syncCapture()
         }
         if (live && !wasLive) requestFocus()
@@ -211,6 +222,10 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
 
     private fun mouseEvent(event: MotionEvent) {
         if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) return
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && letGo) {
+            letGo = false
+            syncCapture()
+        }
         // While captured, the position stays where it was.
         if (!hasPointerCapture()) {
             session.pointer.moveTo(
@@ -285,10 +300,10 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) touching = null
     }
 
-    // Game mode
+    // Capture, for game mode and for another sensitivity
 
     private fun syncCapture() {
-        if (gameMode && hasWindowFocus()) {
+        if (wantsCapture && !letGo && hasWindowFocus()) {
             requestFocus()
             requestPointerCapture()
         } else {
@@ -305,8 +320,10 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         if (touchpadEvent(event)) return true
         if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
             // Where the fingers are on the pad.
-            touchEvent(event, trackpad)
+            touchEvent(event, capturedPad)
+            if (event.buttonState != 0) capturedPad.pressed()
             mouse.update(event.buttonState)
+            place()
             return true
         }
         // The position is how far the mouse has moved since the last event.
@@ -318,7 +335,14 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         }
         session.pointer.moveBy(dx, dy)
         mouse.update(event.buttonState)
+        place()
         return true
+    }
+
+    override fun onDetachedFromWindow() {
+        // The window would keep the pointer after the session.
+        releasePointerCapture()
+        super.onDetachedFromWindow()
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
@@ -343,8 +367,15 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) return true
         if (!live) return false
         val escapes = event.keyCode == KeyEvent.KEYCODE_G && event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
-        if (gameMode && escapes) {
-            if (event.action == KeyEvent.ACTION_DOWN) session.changeGameMode(false)
+        if (wantsCapture && escapes) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (gameMode) {
+                    session.changeGameMode(false)
+                } else {
+                    letGo = true
+                    syncCapture()
+                }
+            }
             return true
         }
         return when (event.action) {

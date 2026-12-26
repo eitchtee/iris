@@ -14,6 +14,7 @@ import kotlinx.serialization.builtins.ListSerializer
 data class AppSettings(
     /** `null` until the user chooses: phones and tablets start with different ones. */
     val touchMode: TouchMode? = null,
+    val checkForUpdates: Boolean = true,
 )
 
 /** A value that is kept in a JSON file. */

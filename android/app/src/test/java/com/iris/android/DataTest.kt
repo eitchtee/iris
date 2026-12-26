@@ -91,6 +91,10 @@ class DataTest {
         store.devices.update { it + device("a", "lan:7890") }
         store.updateDevice("a") { it.copy(name = "Desk") }
         assertEquals("Desk", Store(folder.root).devices.value.value.single().name)
+        assertEquals(1f, store.devices.value.value.single().prefs.pointerSensitivity)
+        val prefs = HostSessionPrefs(pointerSensitivity = 2.5f, showStats = true)
+        store.updateDevice("a") { it.copy(prefs = prefs) }
+        assertEquals(prefs, Store(folder.root).devices.value.value.single().prefs)
 
         folder.root.resolve("devices.json").writeText("{")
         assertTrue(Store(folder.root).devices.value.value.isEmpty())

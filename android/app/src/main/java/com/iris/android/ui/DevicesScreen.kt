@@ -36,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -68,9 +69,10 @@ import kotlinx.coroutines.launch
 private enum class Tab(val label: String) { SAVED("Saved"), NEARBY("Nearby") }
 
 @Composable
-fun DevicesScreen(model: IrisViewModel) {
+fun DevicesScreen(model: IrisViewModel, onUpdate: () -> Unit) {
     val devices by model.devices.collectAsStateWithLifecycle()
     val nearby by model.nearby.collectAsStateWithLifecycle()
+    val update by model.updater.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableStateOf(Tab.SAVED) }
     var renaming by remember { mutableStateOf<SavedDevice?>(null) }
     val copy = rememberCopy()
@@ -80,6 +82,9 @@ fun DevicesScreen(model: IrisViewModel) {
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         ConnectBar(model::connect)
+        update.release?.let {
+            SuggestionChip(onUpdate, { Text("Update v${it.version} available") }, shape = CircleShape)
+        }
         Segments(Tab.entries, tab, Tab::label) { tab = it }
         val online = nearby.map { it.deviceId }
         when (tab) {

@@ -45,12 +45,18 @@ private fun RemoteInput.scrollWith(from: Finger, to: Finger) =
 private fun Viewport.pinchWith(from: Finger, to: Finger, fromSpan: Float, toSpan: Float) =
     pinch(toSpan / max(1f, fromSpan), from.x, from.y, to.x - from.x, to.y - from.y)
 
+/** For fingers that are not on the picture. */
+private fun Viewport.pinchAt(pointer: RemotePointer, scale: Float) =
+    pinch(scale, left + pointer.x * width, top + pointer.y * height, 0f, 0f)
+
 /** The screen as the touchpad of a laptop. */
 class TrackpadGestures(
     private val pointer: RemotePointer,
     private val out: RemoteInput,
     /** In dp, as the fingers. */
     private val viewport: Viewport,
+    /** A real touchpad, where two fingers scroll or zoom. On the screen they zoom and pan. */
+    private val hardware: Boolean = false,
     private val onZoom: () -> Unit,
 ) : TouchGestures {
     private var mostFingers = 0
@@ -60,6 +66,7 @@ class TrackpadGestures(
     private var lastTime = 0L
     private var lastSpan = 0f
     private var moved = false
+    private var zooms = false
     private var lastTapAt: Long? = null
 
     /** The finger came right after a tap, so moving it drags. */
@@ -73,6 +80,7 @@ class TrackpadGestures(
                     startedAt = frame.time
                     mostFingers = 0
                     moved = false
+                    zooms = false
                     followsTap = lastTapAt?.let { frame.time - it <= DOUBLE_TAP_MS } ?: false
                     lastTapAt = null
                 }
@@ -86,6 +94,11 @@ class TrackpadGestures(
                 mostFingers = 0
             }
         }
+    }
+
+    /** The pad itself was pressed, so lifting the fingers is no tap. */
+    fun pressed() {
+        moved = true
     }
 
     /** The middle of the fingers jumps when one comes or leaves. */
@@ -104,6 +117,7 @@ class TrackpadGestures(
         if (!moved) {
             if (max(distance(start, now), abs(span - lastSpan)) <= SLOP) return
             moved = true
+            zooms = abs(span - lastSpan) > distance(start, now)
             if (followsTap && mostFingers == 1) {
                 dragging = true
                 out.mouseButton(Buttons.LEFT, true)
@@ -120,6 +134,12 @@ class TrackpadGestures(
                 val speed = hypot(dx, dy) / max(1L, frame.time - lastTime)
                 val gain = PIXELS_PER_DP * (SLOWEST + ACCELERATION * speed).coerceAtMost(FASTEST)
                 pointer.moveBy(dx * gain, dy * gain)
+            }
+            mostFingers == 2 && hardware -> if (zooms) {
+                viewport.pinchAt(pointer, span / max(1f, lastSpan))
+                onZoom()
+            } else {
+                out.scrollWith(last, now)
             }
             mostFingers == 2 -> {
                 viewport.pinchWith(last, now, lastSpan, span)
@@ -194,9 +214,7 @@ class TouchpadGestures(
                     at != last -> out.scrollWith(last, at)
                 }
                 TouchpadGesture.PINCH -> if (scale > 0) {
-                    val x = viewport.left + pointer.x * viewport.width
-                    val y = viewport.top + pointer.y * viewport.height
-                    viewport.pinch(scale, x, y, 0f, 0f)
+                    viewport.pinchAt(pointer, scale)
                     onZoom()
                 }
             }

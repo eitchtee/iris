@@ -1,5 +1,6 @@
 //! The functions that Kotlin calls, and the thread that calls Kotlin. There is one session at a time.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -13,10 +14,11 @@ use jni::objects::{GlobalRef, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jstring};
 use jni::{JNIEnv, JavaVM};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::client::{normalize_address, ClientCommand, ClientEvent, IrisClient};
 use crate::clipboard::ClipboardGuard;
+use crate::files::{self, FileSession};
 use crate::identity;
 use crate::messages::{parse_control, Event, Request, SessionConfig, SessionState};
 
@@ -38,6 +40,8 @@ struct Shared {
     /// Of the last frame that Kotlin got, for the host to tell what the pointer was on.
     display_gen: AtomicU32,
     clipboard: Mutex<ClipboardGuard>,
+    /// `None` while there is no connection.
+    files: watch::Sender<Option<FileSession>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -174,6 +178,15 @@ fn hand_over(
     state: &mut SessionState,
     shared: &Shared,
 ) -> Result<(), JniError> {
+    match &event {
+        ClientEvent::Connected(host) => {
+            shared.files.send_replace(FileSession::new(host));
+        }
+        ClientEvent::Reconnecting { .. } | ClientEvent::Disconnected(_) => {
+            shared.files.send_replace(None);
+        }
+        _ => {}
+    }
     let event = match event {
         ClientEvent::VideoFrame(BinaryFrame::Video {
             keyframe,
@@ -230,6 +243,31 @@ fn control(json: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn transfer(
+    env: &mut JNIEnv,
+    remote: &JString,
+    local: &JString,
+    run: impl FnOnce(String, String) -> String,
+) -> Result<String, String> {
+    Ok(run(string(env, remote)?, string(env, local)?))
+}
+
+/// Blocks until the request is through or its connection is gone.
+fn file_request<F>(request: impl FnOnce(FileSession) -> F) -> String
+where
+    F: Future<Output = Result<String, String>>,
+{
+    let connection = lock(&SESSION).as_ref().map(|s| s.shared.files.subscribe());
+    let result = match (connection, runtime()) {
+        (Some(connection), Ok(runtime)) => {
+            runtime.block_on(files::while_connected(connection, request))
+        }
+        (None, _) => Err(files::NOT_CONNECTED.into()),
+        (_, Err(error)) => Err(error),
+    };
+    result.unwrap_or_else(|error| serde_json::json!({ "error": error }).to_string())
 }
 
 #[no_mangle]
@@ -376,4 +414,47 @@ extern "system" fn Java_com_iris_android_core_IrisCore_sendControl(
 ) {
     let result = string(&mut env, &command).and_then(|json| control(&json));
     or_throw(&mut env, result);
+}
+
+#[no_mangle]
+extern "system" fn Java_com_iris_android_core_IrisCore_listFiles(
+    mut env: JNIEnv,
+    _: JObject,
+    path: JString,
+) -> jstring {
+    let answer = string(&mut env, &path)
+        .map(|path| file_request(|session| async move { files::list(&session, &path).await }));
+    new_string(&mut env, answer)
+}
+
+#[no_mangle]
+extern "system" fn Java_com_iris_android_core_IrisCore_downloadFile(
+    mut env: JNIEnv,
+    _: JObject,
+    remote_path: JString,
+    local_path: JString,
+) -> jstring {
+    let answer = transfer(&mut env, &remote_path, &local_path, |remote, local| {
+        file_request(|session| async move {
+            files::download(&session, &remote, Path::new(&local)).await?;
+            Ok("ok".into())
+        })
+    });
+    new_string(&mut env, answer)
+}
+
+#[no_mangle]
+extern "system" fn Java_com_iris_android_core_IrisCore_uploadFile(
+    mut env: JNIEnv,
+    _: JObject,
+    local_path: JString,
+    remote_path: JString,
+) -> jstring {
+    let answer = transfer(&mut env, &remote_path, &local_path, |remote, local| {
+        file_request(|session| async move {
+            files::upload(&session, Path::new(&local), &remote).await?;
+            Ok("ok".into())
+        })
+    });
+    new_string(&mut env, answer)
 }

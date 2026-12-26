@@ -54,4 +54,15 @@ object IrisCore {
 
     /** Takes a [SessionControl]. */
     external fun sendControl(commandJson: String)
+
+    // These block until they are through or the connection is lost. A failure is `{"error": "<reason>"}`.
+
+    /** The host's answer to `/files/list`, see `docs/PROTOCOL.md`. An empty [path] is the list of drives. */
+    external fun listFiles(path: String): String
+
+    /** Returns `ok`. Leaves an incomplete file behind if it fails. */
+    external fun downloadFile(remotePath: String, localPath: String): String
+
+    /** Returns `ok`. Never replaces a file. */
+    external fun uploadFile(localPath: String, remotePath: String): String
 }

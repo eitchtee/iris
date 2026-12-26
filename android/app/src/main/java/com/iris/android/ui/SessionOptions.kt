@@ -13,6 +13,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -20,6 +21,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.iris.android.core.Capabilities
 import com.iris.android.data.FollowMode
@@ -29,6 +32,7 @@ import com.iris.android.data.TouchMode
 import com.iris.android.data.VideoCodecPref
 import com.iris.android.session.SessionController
 import com.iris.android.session.SessionState
+import kotlin.math.roundToInt
 
 /** Everything but game mode is kept for the next session with the host. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -64,11 +68,30 @@ fun SessionOptions(
         Choice("Touch", TouchMode.entries, touchMode, TouchMode::label) {
             session.change { old -> old.copy(touchMode = it) }
         }
+        Text("Pointer sensitivity: ${prefs.pointerSensitivity}×")
+        Slider(
+            value = prefs.pointerSensitivity,
+            onValueChange = { value ->
+                // The steps of the slider are not exact.
+                session.change { old -> old.copy(pointerSensitivity = (value * 4).roundToInt() / 4f) }
+            },
+            modifier = Modifier.semantics { contentDescription = "Pointer sensitivity" },
+            valueRange = 0.5f..3f,
+            steps = 9,
+        )
+        if (prefs.pointerSensitivity != 1f) {
+            Text(
+                "Captures the mouse. Ctrl+Alt+Shift+G lets it go until the next click.",
+                color = Palette.Muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         if (state.displays.size > 1) {
             Choice("Follow", FollowMode.entries, prefs.followMode, FollowMode::label, {
                 state.has(Capabilities.AUTO_FOLLOW)
             }) { session.change { old -> old.copy(followMode = it) } }
         }
+        Option("Show statistics", prefs.showStats) { session.change { old -> old.copy(showStats = it) } }
         Option("Game mode", state.gameMode, state.has(Capabilities.GAME_MODE), session::changeGameMode)
         Option("Start game mode with games", prefs.autoGameMode, state.has(Capabilities.GAME_MODE)) {
             session.change { old -> old.copy(autoGameMode = it) }
@@ -118,7 +141,7 @@ private fun <T> Choice(
 }
 
 @Composable
-private fun Option(name: String, on: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) = Row(
+fun Option(name: String, on: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) = Row(
     Modifier.fillMaxWidth().toggleable(on, enabled, Role.Switch, onValueChange = onChange).padding(vertical = 4.dp),
     verticalAlignment = Alignment.CenterVertically,
 ) {

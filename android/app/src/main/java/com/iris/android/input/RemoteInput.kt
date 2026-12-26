@@ -50,6 +50,9 @@ class RemotePointer(private val out: RemoteInput) {
 
     var game = false
 
+    /** For [moveBy] only. */
+    var sensitivity = 1f
+
     /** Size of the streamed display. */
     var width = 1920
     var height = 1080
@@ -66,9 +69,10 @@ class RemotePointer(private val out: RemoteInput) {
         if (game) relative(dx, dy) else out.mouseMove(toX, toY)
     }
 
-    /** By pixels of the host's display. */
+    /** By pixels of the host's display, times the [sensitivity]. */
     fun moveBy(dx: Float, dy: Float) {
-        if (game) relative(dx, dy) else moveTo(x + dx / width, y + dy / height)
+        val (byX, byY) = dx * sensitivity to dy * sensitivity
+        if (game) relative(byX, byY) else moveTo(x + byX / width, y + byY / height)
     }
 
     /** Keeps the fractions, so that slow movement adds up. */

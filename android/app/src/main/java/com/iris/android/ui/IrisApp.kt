@@ -87,7 +87,7 @@ private fun Home(model: IrisViewModel, compact: Boolean) {
             )
             Box(Modifier.padding(content).consumeWindowInsets(insets)) {
                 when (screen) {
-                    Screen.DEVICES -> DevicesScreen(model)
+                    Screen.DEVICES -> DevicesScreen(model, onUpdate = { screen = Screen.SETTINGS })
                     Screen.SETTINGS -> SettingsScreen(model)
                 }
             }

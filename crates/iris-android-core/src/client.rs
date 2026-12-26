@@ -112,6 +112,8 @@ pub struct ConnectedHost {
     /// Features both peers support.
     pub capabilities: Capabilities,
     pub cert_sha256: [u8; 32],
+    /// Lets file requests in until this connection ends.
+    pub session_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -559,6 +561,7 @@ async fn handshake(
             device_id,
             capabilities: host.capabilities & capabilities,
             cert_sha256,
+            session_token,
         }))
         .await;
     Ok((socket, host.capabilities, cert_sha256, link))
@@ -1092,6 +1095,7 @@ mod tests {
                 device_id: host.identity.device_id(),
                 capabilities: host.capabilities,
                 cert_sha256: host.cert_sha256,
+                session_token: Some("t0k".into()),
             }))
         );
 
