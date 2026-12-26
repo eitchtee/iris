@@ -3,16 +3,19 @@
 use std::io;
 
 use gpui::{
-    div, prelude::*, rgb, Context, Entity, EntityInputHandler, EventEmitter, Focusable,
-    KeyDownEvent, Subscription, Task, Window,
+    div, prelude::*, px, rgb, ClipboardItem, Context, Div, ElementId, Entity, EntityInputHandler,
+    EventEmitter, Focusable, FontWeight, KeyDownEvent, Role, Subscription, Task, Window,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::client::{normalize_address, ConnectedHost};
+use crate::icons;
 use crate::integration::DiscoveredHostInfo;
 use crate::state::{upsert_device, HostOs, HostSessionPrefs, SavedDevice, Store};
 use crate::text_input::{Submitted, TextInput};
-use crate::ui::{self, badge, button, card, dot, notice, row, theme, title_and_detail, ButtonKind};
+use crate::ui::{
+    self, button, dot, icon, notice, overflow_menu, segment, segments, theme, ButtonKind, MenuItem,
+};
 use iris_proto::protocol::Capabilities;
 
 #[derive(Debug, Clone)]
@@ -27,26 +30,27 @@ pub struct SessionTarget {
 
 pub struct ConnectRequested(pub SessionTarget);
 
-/// The name of one row being edited in place.
-pub(super) struct Rename<K> {
+/// A name or another short text being edited in place. `key` tells which.
+pub(super) struct InlineEdit<K> {
     pub key: K,
     input: Entity<TextInput>,
     _submit: Subscription,
 }
 
-impl<K> Rename<K> {
+impl<K> InlineEdit<K> {
     pub fn start<V: 'static>(
         key: K,
-        name: &str,
+        label: &'static str,
+        text: &str,
         save: fn(&mut V, &mut Context<V>),
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Self {
-        let input = cx.new(|cx| TextInput::new("Name", "", "", cx));
+        let input = cx.new(|cx| TextInput::new(label, "", "", cx));
         input.update(cx, |input, cx| {
             // Leaves the cursor at the end. The other device chose the name, and the field shows
             // a single line.
-            input.replace_text_in_range(None, &name.replace('\n', " "), window, cx);
+            input.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
             input.focus_handle(cx).focus(window, cx);
         });
         Self {
@@ -56,17 +60,17 @@ impl<K> Rename<K> {
         }
     }
 
-    pub fn name(&self, cx: &gpui::App) -> String {
+    pub fn text(&self, cx: &gpui::App) -> String {
         self.input.read(cx).text().trim().to_owned()
     }
 
-    /// Fills the row.
+    /// Fills the row it is in.
     pub fn editor<V: 'static>(
         &self,
         save: fn(&mut V, &mut Context<V>),
         cancel: fn(&mut V, &mut Context<V>),
         cx: &mut Context<V>,
-    ) -> gpui::Div {
+    ) -> Div {
         div()
             .flex()
             .flex_1()
@@ -81,16 +85,38 @@ impl<K> Rename<K> {
             }))
             .child(div().flex_1().min_w_0().child(self.input.clone()))
             .child(
-                button("rename-cancel", "Cancel", ButtonKind::Secondary, true)
-                    .debug_selector(|| "rename-cancel".into())
-                    .on_click(cx.listener(move |view, _, _, cx| cancel(view, cx))),
-            )
-            .child(
-                button("rename-save", "Save", ButtonKind::Primary, true)
-                    .debug_selector(|| "rename-save".into())
-                    .on_click(cx.listener(move |view, _, _, cx| save(view, cx))),
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("edit-cancel", "Cancel", ButtonKind::Secondary, true)
+                            .debug_selector(|| "edit-cancel".into())
+                            .on_click(cx.listener(move |view, _, _, cx| cancel(view, cx))),
+                    )
+                    .child(
+                        button("edit-save", "Save", ButtonKind::Primary, true)
+                            .debug_selector(|| "edit-save".into())
+                            .on_click(cx.listener(move |view, _, _, cx| save(view, cx))),
+                    ),
             )
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceTab {
+    Saved,
+    Nearby,
+}
+
+/// What a card shows of a saved or discovered device.
+struct Listed {
+    name: String,
+    address: String,
+    os: Option<HostOs>,
+    online: bool,
+    saved: bool,
 }
 
 pub struct DevicesView {
@@ -99,8 +125,10 @@ pub struct DevicesView {
     saved: Vec<SavedDevice>,
     /// `None` when this build has no discovery.
     discovered: Option<Vec<DiscoveredHostInfo>>,
+    /// `None` until the user chooses one.
+    tab: Option<DeviceTab>,
     /// By address.
-    rename: Option<Rename<String>>,
+    rename: Option<InlineEdit<String>>,
     error: Option<String>,
     _discovery: Task<()>,
     _submit: Subscription,
@@ -114,14 +142,8 @@ impl DevicesView {
         discovery: Option<UnboundedReceiver<Vec<DiscoveredHostInfo>>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let address = cx.new(|cx| {
-            TextInput::new(
-                "Host address",
-                "192.168.1.50:7890 or a Tailscale name",
-                "",
-                cx,
-            )
-        });
+        let address =
+            cx.new(|cx| TextInput::new("Host address", "Address or Tailscale name", "", cx));
         let (saved, error) = match store.load_devices() {
             Ok(saved) => (saved, None),
             Err(error) => (
@@ -151,6 +173,7 @@ impl DevicesView {
             store,
             address,
             saved,
+            tab: None,
             rename: None,
             error,
         }
@@ -207,7 +230,7 @@ impl DevicesView {
         let Some(rename) = &self.rename else {
             return;
         };
-        let saved = self.store.rename_device(&rename.key, &rename.name(cx));
+        let saved = self.store.rename_device(&rename.key, &rename.text(cx));
         if saved.is_ok() {
             self.rename = None;
         }
@@ -261,99 +284,226 @@ impl DevicesView {
         cx.notify();
     }
 
-    fn saved_devices(&self, cx: &mut Context<Self>) -> gpui::Div {
-        if self.saved.is_empty() {
-            return ui::empty("Hosts you connect to are saved here.");
-        }
-        let visible = |device: &SavedDevice| {
-            let mut discovered = self.discovered.iter().flatten();
-            discovered.any(|found| device.matches(found))
+    /// The hosts on the network that are not saved.
+    fn nearby(&self) -> impl Iterator<Item = &DiscoveredHostInfo> {
+        // One that only shares its name with a saved host may be another.
+        let new = |found: &&DiscoveredHostInfo| {
+            let mut saved = self.saved.iter();
+            saved.all(|device| !device.has_address(&found.address))
         };
-        card().children(self.saved.iter().enumerate().map(|(index, device)| {
-            let address = device.address.clone();
-            let removed = device.address.clone();
-            let renamed = device.address.clone();
-            let name = device.name.clone();
-            let mut rename = self.rename.iter();
-            if let Some(rename) = rename.find(|rename| rename.key == device.address) {
-                return row(index == 0).child(rename.editor(
-                    Self::save_name,
-                    Self::cancel_rename,
-                    cx,
-                ));
-            }
-            row(index == 0)
-                .when(visible(device), |row| row.child(dot(theme::ONLINE)))
-                .child(title_and_detail(
-                    device.name.clone(),
-                    device.address.clone(),
-                ))
-                .children(device.os.map(|os| badge(os.label())))
-                .child(
-                    button(("rename", index), "Rename", ButtonKind::Secondary, true)
-                        .debug_selector(|| format!("rename-{index}"))
-                        .aria_description(device.name.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let key = renamed.clone();
-                            let rename = Rename::start(key, &name, Self::save_name, window, cx);
-                            this.rename = Some(rename);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    button(("remove", index), "Remove", ButtonKind::Secondary, true)
-                        .aria_description(device.name.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let saved = this.store.update_devices(|devices| {
-                                devices.retain(|device| device.address != removed);
-                                Ok(())
-                            });
-                            this.show_saved(saved, cx);
-                        })),
-                )
-                .child(
-                    button(("connect", index), "Connect", ButtonKind::Primary, true)
-                        .aria_description(device.name.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.connect(&address, None, cx);
-                        })),
-                )
-        }))
+        self.discovered.iter().flatten().filter(new)
     }
 
-    fn discovered_hosts(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let Some(discovered) = &self.discovered else {
-            return ui::empty("Network discovery is not available in this build.");
-        };
-        let new: Vec<_> = discovered
-            .iter()
-            // One that only shares its name with a saved host may be another.
-            .filter(|found| self.saved.iter().all(|d| !d.has_address(&found.address)))
-            .collect();
-        if new.is_empty() {
-            return ui::empty("Looking for other hosts on this network…");
+    fn listed(&self, tab: DeviceTab) -> Vec<Listed> {
+        match tab {
+            DeviceTab::Saved => {
+                let saved = self.saved.iter().map(|device| Listed {
+                    name: device.name.clone(),
+                    address: device.address.clone(),
+                    os: device.os,
+                    online: self
+                        .discovered
+                        .iter()
+                        .flatten()
+                        .any(|found| device.matches(found)),
+                    saved: true,
+                });
+                saved.collect()
+            }
+            DeviceTab::Nearby => {
+                let nearby = self.nearby().map(|found| Listed {
+                    name: found.name.clone(),
+                    address: found.address.clone(),
+                    os: found.os,
+                    online: true,
+                    saved: false,
+                });
+                nearby.collect()
+            }
         }
-        card().children(new.into_iter().enumerate().map(|(index, found)| {
-            let host = found.clone();
-            row(index == 0)
-                .child(dot(theme::ONLINE))
-                .child(title_and_detail(found.name.clone(), found.address.clone()))
-                .children(found.os.map(|os| badge(os.label())))
-                .child(
-                    button(("discovered", index), "Connect", ButtonKind::Primary, true)
-                        .aria_description(found.name.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.connect(&host.address, Some(host.name.clone()), cx);
-                        })),
-                )
+    }
+
+    fn remove(&mut self, address: &str, cx: &mut Context<Self>) {
+        let saved = self.store.update_devices(|devices| {
+            devices.retain(|device| device.address != address);
+            Ok(())
+        });
+        self.show_saved(saved, cx);
+    }
+
+    fn menu_items(device: &Listed, cx: &mut Context<Self>) -> Vec<MenuItem> {
+        let Listed { name, address, .. } = device;
+        let connect = {
+            let (name, address) = (name.clone(), address.clone());
+            cx.listener(move |this, _, _, cx| this.connect(&address, Some(name.clone()), cx))
+        };
+        let copy = {
+            let address = address.clone();
+            move |_: &_, _: &mut _, cx: &mut gpui::App| {
+                cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+            }
+        };
+        let mut items = vec![
+            MenuItem::new("connect", "Connect", connect),
+            MenuItem::new("copy-address", "Copy address", copy),
+        ];
+        if device.saved {
+            let (name, renamed, removed) = (name.clone(), address.clone(), address.clone());
+            let rename = cx.listener(move |this, _, window, cx| {
+                let key = renamed.clone();
+                let edit = InlineEdit::start(key, "Name", &name, Self::save_name, window, cx);
+                this.rename = Some(edit);
+                cx.notify();
+            });
+            let remove = cx.listener(move |this, _, _, cx| this.remove(&removed, cx));
+            items.insert(1, MenuItem::new("rename", "Rename", rename));
+            items.push(MenuItem::new("remove", "Remove", remove).danger());
+        }
+        items
+    }
+
+    fn device_card(
+        &self,
+        index: usize,
+        device: Listed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let frame = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(240.))
+            .h(px(136.))
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::RAISED));
+        let mut rename = self.rename.iter().filter(|_| device.saved);
+        if let Some(rename) = rename.find(|rename| rename.key == device.address) {
+            let editor = rename.editor(Self::save_name, Self::cancel_rename, cx);
+            return frame
+                .p_3()
+                .child(editor.flex_col().items_stretch().justify_center())
+                .into_any_element();
+        }
+        let (path, band, color) = match device.os {
+            Some(HostOs::MacOs) => (icons::OS_APPLE, 0x152236, 0xC5D3EA),
+            Some(HostOs::Windows) => (icons::OS_WINDOWS, 0x132622, 0xA9D6C8),
+            None => (icons::OS_GENERIC, 0x1A182D, 0xC3BCEB),
+        };
+        let items = Self::menu_items(&device, cx);
+        let menu = overflow_menu(
+            format!("menu-{}", device.address),
+            &device.name,
+            items,
+            window,
+            cx,
+        )
+        .debug_selector(|| format!("device-menu-{index}"));
+        let Listed {
+            name,
+            address,
+            online,
+            ..
+        } = device;
+        let (status, description) = if online {
+            (theme::ONLINE, format!("{address}, online"))
+        } else {
+            (theme::FAINT, address.clone())
+        };
+        frame
+            .id(ElementId::Name(format!("device-{address}").into()))
+            .debug_selector(|| format!("device-{index}"))
+            .role(Role::Button)
+            .aria_label(format!("Connect to {name}"))
+            .aria_description(description)
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .bg(rgb(theme::RAISED_HOVER))
+                    .border_color(rgb(theme::BORDER_STRONG))
+            })
+            .focus_visible(|style| style.border_color(rgb(0xFFFFFF)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_3()
+                    // Inside the border.
+                    .rounded_t(px(7.))
+                    .bg(rgb(band))
+                    .child(icon(path, 30., color))
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .h(px(42.))
+                    .pl_3()
+                    .pr_1p5()
+                    .child(dot(status))
+                    .child(ui::muted(address.clone()).flex_1().min_w_0().truncate())
+                    .child(menu),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.connect(&address, Some(name.clone()), cx);
+            }))
+            .into_any_element()
+    }
+
+    fn device_tabs(&self, shown: DeviceTab, cx: &mut Context<Self>) -> Div {
+        let tabs = [
+            ("saved", "Saved", DeviceTab::Saved, self.saved.len()),
+            ("nearby", "Nearby", DeviceTab::Nearby, self.nearby().count()),
+        ];
+        segments().children(tabs.map(|(id, label, tab, count)| {
+            segment(id, label, Some(count), tab == shown)
+                .role(Role::Tab)
+                .aria_selected(tab == shown)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tab = Some(tab);
+                    cx.notify();
+                }))
         }))
     }
 }
 
 impl Render for DevicesView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let saved = self.saved_devices(cx);
-        let discovered = self.discovered_hosts(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.tab.unwrap_or(if self.saved.is_empty() {
+            DeviceTab::Nearby
+        } else {
+            DeviceTab::Saved
+        });
+        let devices = self.listed(tab);
+        let empty = devices.is_empty().then(|| {
+            ui::empty(match tab {
+                DeviceTab::Saved => "Devices you connect to appear here.",
+                DeviceTab::Nearby if self.discovered.is_some() => "Looking for devices nearby…",
+                DeviceTab::Nearby => "This build cannot look for devices nearby.",
+            })
+        });
+        let cards: Vec<_> = devices
+            .into_iter()
+            .enumerate()
+            .map(|(index, device)| self.device_card(index, device, window, cx))
+            .collect();
         ui::page("Devices")
             .child(
                 div()
@@ -364,14 +514,23 @@ impl Render for DevicesView {
                     .child(div().flex_1().child(self.address.clone()))
                     .child(
                         button("quick-connect", "Connect", ButtonKind::Primary, true)
-                            .h(gpui::px(36.))
+                            .h(px(40.))
+                            .px_5()
+                            .text_size(px(15.))
                             .on_click(cx.listener(|this, _, _, cx| this.quick_connect(cx))),
                     ),
             )
             .children(self.error.clone().map(|e| notice(e, theme::DANGER)))
-            .child(ui::section("Saved devices").child(saved))
-            .child(ui::section("On this network").child(discovered))
-            .text_color(rgb(theme::TEXT))
+            .child(div().flex().flex_none().child(self.device_tabs(tab, cx)))
+            .children(empty)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap(px(14.))
+                    .children(cards),
+            )
     }
 }
 
@@ -414,25 +573,29 @@ mod tests {
         connect(cx, "DESKTOP-2", 1);
         assert_eq!(saved().name, "DESKTOP-2");
 
-        click(cx, "rename-0");
+        click(cx, "device-menu-0");
+        click(cx, "rename");
         cx.simulate_input(" x");
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-        assert!(cx.debug_bounds("rename-save").is_none());
+        assert!(cx.debug_bounds("edit-save").is_none());
         assert_eq!(saved().name, "DESKTOP-2");
 
-        click(cx, "rename-0");
+        click(cx, "device-menu-0");
+        click(cx, "rename");
         cx.simulate_input(" x");
-        click(cx, "rename-cancel");
+        click(cx, "edit-cancel");
         assert_eq!(saved().name, "DESKTOP-2");
 
-        click(cx, "rename-0");
+        click(cx, "device-menu-0");
+        click(cx, "rename");
         cx.simulate_input(" attic ");
         cx.simulate_keystrokes("enter");
         assert_eq!(saved().name, "DESKTOP-2 attic");
 
         // An empty name is refused and the field stays.
-        click(cx, "rename-0");
+        click(cx, "device-menu-0");
+        click(cx, "rename");
         for _ in 0.."DESKTOP-2 attic".len() {
             cx.simulate_keystrokes("backspace");
         }
@@ -440,7 +603,7 @@ mod tests {
         assert!(view.read_with(cx, |view, _| view.error.is_some()));
         assert_eq!(saved().name, "DESKTOP-2 attic");
         cx.simulate_input("Studio");
-        click(cx, "rename-save");
+        click(cx, "edit-save");
         assert!(view.read_with(cx, |view, _| view.error.is_none()));
 
         // As a session does, behind the back of this view.
@@ -504,5 +667,86 @@ mod tests {
         let saved = store.load_devices().unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].alternate_addresses, [tailnet]);
+    }
+
+    #[gpui::test]
+    fn a_card_connects_and_its_menu_does_the_rest(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let device = |name: &str| SavedDevice {
+            name: name.into(),
+            os: None,
+            address: format!("{name}:7890"),
+            alternate_addresses: Vec::new(),
+            cert_sha256: [0; 32],
+            prefs: HostSessionPrefs::default(),
+            custom_name: false,
+        };
+        let saved = [device("desk"), device("attic")];
+        store.save_devices(&saved).unwrap();
+        let (hosts, discovery) = tokio::sync::mpsc::unbounded_channel();
+        let views = store.clone();
+        let (view, cx) = cx.add_window_view(|_, cx| DevicesView::new(views, Some(discovery), cx));
+        let targets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let requested = targets.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ConnectRequested(target), _| {
+                requested.borrow_mut().push(target.name.clone());
+            })
+        });
+        let press = |cx: &mut VisualTestContext, key: &'static str| {
+            cx.simulate_keystrokes(key);
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            cx.simulate_event(gpui::KeyUpEvent { keystroke });
+            cx.run_until_parked();
+        };
+
+        click(cx, "device-1");
+        assert_eq!(*targets.borrow(), ["attic"]);
+
+        // Neither the button nor the click that closes the menu connects.
+        click(cx, "device-menu-0");
+        assert!(cx.debug_bounds("menu").is_some());
+        click(cx, "device-1");
+        assert!(cx.debug_bounds("menu").is_none());
+        click(cx, "device-menu-0");
+        press(cx, "escape");
+        assert!(cx.debug_bounds("menu").is_none());
+        assert_eq!(targets.borrow().len(), 1);
+
+        // Escape gave the focus back to the button. The last item comes before the first.
+        press(cx, "enter");
+        assert!(cx.debug_bounds("menu").is_some());
+        press(cx, "enter");
+        assert_eq!(*targets.borrow(), ["attic", "desk"]);
+        press(cx, "enter");
+        press(cx, "down");
+        press(cx, "down");
+        press(cx, "enter");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("desk:7890"));
+        press(cx, "enter");
+        press(cx, "up");
+        press(cx, "enter");
+        assert_eq!(store.load_devices().unwrap(), [device("attic")]);
+
+        // Without saved devices the others show, until the user chooses.
+        let found = DiscoveredHostInfo {
+            name: "laptop".into(),
+            os: None,
+            address: "laptop:7890".into(),
+        };
+        hosts.send(vec![found]).unwrap();
+        click(cx, "device-menu-0");
+        click(cx, "remove");
+        click(cx, "device-menu-0");
+        assert!(cx.debug_bounds("remove").is_none());
+        click(cx, "connect");
+        assert_eq!(targets.borrow().last().unwrap(), "laptop");
+        click(cx, "saved");
+        assert!(cx.debug_bounds("device-0").is_none());
+        click(cx, "nearby");
+        click(cx, "device-0");
+        assert_eq!(targets.borrow().len(), 4);
     }
 }

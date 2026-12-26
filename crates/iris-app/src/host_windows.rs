@@ -114,7 +114,7 @@ impl HostWindows {
                 let Some(peer) = pending.find(|peer| peer.public_key == key).cloned() else {
                     return;
                 };
-                let bounds = Bounds::centered(None, size(px(420.), px(260.)), cx);
+                let bounds = Bounds::centered(None, size(px(420.), px(300.)), cx);
                 cx.open_window(
                     options("Connection request", bounds, focus),
                     move |window, cx| {
@@ -332,7 +332,7 @@ fn options(title: &'static str, bounds: Bounds<gpui::Pixels>, focus: bool) -> Wi
 
 /// The lower right corner of the main screen, with room for `before` other windows to show.
 fn in_corner(before: usize, cx: &App) -> Bounds<gpui::Pixels> {
-    let size = size(px(340.), px(350.));
+    let size = size(px(340.), px(410.));
     let Some(display) = cx.primary_display() else {
         return Bounds::centered(None, size, cx);
     };
@@ -599,14 +599,16 @@ mod tests {
         };
         host.connect(9, cx);
         assert_eq!(cx.windows().len(), 4);
-        click(page, "Manage-0", cx);
+        click(page, "sharing-menu", cx);
+        click(page, "manage-0", cx);
         assert_eq!(cx.windows().len(), 4);
         assert_eq!(cx.update(|cx| cx.active_window()), Some(first));
         click(first, "permission-0", cx);
         allowed.input = false;
         let last = host.calls.borrow_mut().pop();
         assert_eq!(last, Some(Call::Permit(7, allowed)));
-        click(page, "Manage-1", cx);
+        click(page, "sharing-menu", cx);
+        click(page, "manage-1", cx);
         assert_eq!(cx.windows().len(), 4);
         assert_eq!(cx.update(|cx| cx.active_window()), Some(second));
 
@@ -668,7 +670,8 @@ mod tests {
         wait(cx);
         assert_eq!(minimized(), [monitor]);
 
-        click(page, "Manage-0", cx);
+        click(page, "sharing-menu", cx);
+        click(page, "manage-0", cx);
         assert_eq!(cx.update(|cx| cx.active_window()), Some(monitor));
         assert!(minimized().is_empty());
         activate(page, cx);

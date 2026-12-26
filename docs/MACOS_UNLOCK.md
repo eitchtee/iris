@@ -16,8 +16,8 @@ logging out.
 
 1. Open `Iris-macos-arm64.dmg` from the release and drag Iris to Applications.
 2. Open Iris, start sharing, and approve each device that should be able to connect.
-3. Under **Readiness**, click **Enable Remote Unlock** and enter an administrator's password. Iris
-   stops sharing, because the service takes over port 7890.
+3. From the **⋮** menu next to **Stop sharing**, choose **Enable Remote Unlock** and enter an
+   administrator's password. Iris stops sharing, because the service takes over port 7890.
 4. Grant the [permissions](#permissions) to `iris-host`.
 5. Lock the screen and connect from another device to check the lock screen.
 
@@ -68,8 +68,8 @@ In System Settings > Privacy & Security, add `/usr/local/bin/iris-host` to both 
 - **Accessibility**, to type and move the pointer
 
 Permission for the Iris app does not cover `iris-host`. The app cannot see what `iris-host` was
-granted either, so its Readiness list shows only its own permissions and whether the service is
-installed. macOS ties the permission to the program's signature, so a rebuilt `iris-host` may need
+granted either, so its **Share** page warns only about its own permissions and a service that is not
+running. macOS ties the permission to the program's signature, so a rebuilt `iris-host` may need
 to be removed from the lists and added again.
 
 ## Unlocking

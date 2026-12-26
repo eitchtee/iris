@@ -2,34 +2,34 @@
 
 use std::io;
 
-use gpui::{div, prelude::*, Context, Div, Entity, EventEmitter, Role, Subscription, Window};
+use gpui::{
+    div, prelude::*, px, rgb, Context, Div, Entity, EventEmitter, Role, Subscription, Window,
+};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::autostart;
 use crate::state::Store;
 use crate::toolbar_prefs::{CollapsedItems, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore, CENTER};
-use crate::ui::{self, button, card, notice, row, switch_row, theme, ButtonKind};
+use crate::ui::{
+    self, button, card, notice, row, segment, segments, switch_row, theme, ButtonKind,
+};
 use crate::updater::{self, Launch, Update};
 
-const EDGES: [(&str, ToolbarEdge); 4] = [
-    ("Top", ToolbarEdge::Top),
-    ("Bottom", ToolbarEdge::Bottom),
-    ("Left", ToolbarEdge::Left),
-    ("Right", ToolbarEdge::Right),
+const EDGES: [(&str, &str, ToolbarEdge); 4] = [
+    ("edge-Top", "Top", ToolbarEdge::Top),
+    ("edge-Bottom", "Bottom", ToolbarEdge::Bottom),
+    ("edge-Left", "Left", ToolbarEdge::Left),
+    ("edge-Right", "Right", ToolbarEdge::Right),
 ];
 
 type Item = fn(&mut CollapsedItems) -> &mut bool;
 
 const ITEMS: [(&str, Item); 4] = [
-    ("Monitor switchers (1, 2, 3…)", |items| {
-        &mut items.monitors
-    }),
-    ("FPS & latency readout", |items| &mut items.stats),
-    ("Capture / Lock status badge", |items| {
-        &mut items.capture_status
-    }),
-    ("Quick disconnect button", |items| &mut items.disconnect),
+    ("Monitor switchers", |items| &mut items.monitors),
+    ("FPS and latency", |items| &mut items.stats),
+    ("Capture status", |items| &mut items.capture_status),
+    ("Disconnect button", |items| &mut items.disconnect),
 ];
 
 /// The update is in place. Iris has to quit, and then start this.
@@ -235,6 +235,7 @@ impl SettingsView {
         let version = div()
             .flex_1()
             .min_w_0()
+            .text_size(px(15.))
             .child(format!("Iris v{}", updater::CURRENT))
             .children(status.map(ui::muted));
         let check = button(
@@ -247,7 +248,7 @@ impl SettingsView {
             button.on_click(cx.listener(|this, _, _, cx| this.check(true, cx)))
         });
         let install = self.update.as_ref().map(|update| {
-            let label = format!("Download & Install v{}", update.version());
+            let label = format!("Install v{}", update.version());
             button("install-update", label, ButtonKind::Primary, idle)
                 .debug_selector(|| "install-update".into())
                 .when(idle, |button| {
@@ -259,53 +260,34 @@ impl SettingsView {
             .child(row(false).child(version).child(check).children(install))
     }
 
-    fn position(&self, prefs: ToolbarPrefs, cx: &mut Context<Self>) -> Div {
-        let edges = EDGES.map(|(label, edge)| {
+    fn session_toolbar(&self, prefs: ToolbarPrefs, cx: &mut Context<Self>) -> Div {
+        let edges = EDGES.map(|(id, label, edge)| {
             let selected = prefs.edge == edge;
-            let kind = if selected {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Secondary
-            };
-            button(label, label, kind, true)
-                .debug_selector(|| format!("edge-{label}"))
+            segment(id, label, None, selected)
                 .role(Role::RadioButton)
                 .aria_toggled(selected.into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.change(|prefs| prefs.edge = edge, cx);
                 }))
         });
-        let off_center = prefs.position != CENTER;
-        card().child(
-            row(true)
-                .child(
-                    div()
-                        .id("border")
-                        .role(Role::RadioGroup)
-                        .aria_label("Border")
-                        .flex()
-                        .gap_1()
-                        .children(edges),
-                )
-                .child(div().flex_1())
-                .child(
-                    button(
-                        "center",
-                        "Reset position to center",
-                        ButtonKind::Secondary,
-                        off_center,
-                    )
-                    .debug_selector(|| "center".into())
-                    .when(off_center, |button| {
-                        button.on_click(cx.listener(|this, _, _, cx| {
-                            this.change(|prefs| prefs.position = CENTER, cx);
-                        }))
-                    }),
-                ),
-        )
-    }
-
-    fn items(&self, prefs: ToolbarPrefs, cx: &mut Context<Self>) -> Div {
+        // Only a drag in a session moves it along the edge.
+        let center = (prefs.position != CENTER).then(|| {
+            button("center", "Center", ButtonKind::Secondary, true)
+                .debug_selector(|| "center".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.change(|prefs| prefs.position = CENTER, cx);
+                }))
+        });
+        let position = row(true)
+            .child(div().flex_1().text_size(px(15.)).child("Position"))
+            .children(center)
+            .child(
+                segments()
+                    .id("edges")
+                    .role(Role::RadioGroup)
+                    .aria_label("Position")
+                    .children(edges),
+            );
         let mut items = prefs.collapsed_items;
         let rows = ITEMS.into_iter().enumerate().map(|(index, (label, item))| {
             let on = *item(&mut items);
@@ -315,15 +297,23 @@ impl SettingsView {
                     this.change(|prefs| *item(&mut prefs.collapsed_items) = !on, cx);
                 }))
         });
-        card().children(rows)
+        card()
+            .child(position)
+            .child(
+                ui::muted("Shown while collapsed")
+                    .px_4()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER)),
+            )
+            .children(rows)
     }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let prefs = self.toolbar.read(cx).prefs();
-        let position = self.position(prefs, cx);
-        let items = self.items(prefs, cx);
+        let toolbar = self.session_toolbar(prefs, cx);
         let updates = self.updates(cx);
         let tray = switch_row(
             "close-to-tray",
@@ -340,37 +330,12 @@ impl Render for SettingsView {
             self.start_on_login,
         )
         .debug_selector(|| "start-on-login".into())
-        .flex_wrap()
-        .gap_y_1()
-        // As wide as the row, so that it gets a line of its own.
-        .child(ui::muted("Launch Iris in the background when you sign in").w_full())
         .on_click(cx.listener(|this, _, _, cx| this.toggle_start_on_login(cx)));
         ui::page("Settings")
             .children(self.error.clone().map(|error| notice(error, theme::DANGER)))
-            .child(
-                ui::section("Main window")
-                    .child(card().child(tray).child(login))
-                    .child(ui::muted(
-                        "Closing the window keeps Iris running, and sharing if that is on. Quit \
-                         from the tray icon.",
-                    )),
-            )
+            .child(ui::section("App").child(card().child(tray).child(login)))
+            .child(ui::section("Session toolbar").child(toolbar))
             .child(ui::section("Updates").child(updates))
-            .child(
-                ui::section("Session toolbar position")
-                    .child(position)
-                    .child(ui::muted(
-                        "You can also drag the toolbar by its grip to any border of a session.",
-                    )),
-            )
-            .child(
-                ui::section("Collapsed toolbar mini-items")
-                    .child(items)
-                    .child(ui::muted(
-                        "When all items are turned off, the collapsed bar shrinks to a minimal \
-                         handle bar.",
-                    )),
-            )
     }
 }
 

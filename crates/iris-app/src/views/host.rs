@@ -4,29 +4,32 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, rgb, App, Context, Div, Entity, EventEmitter, FontWeight, Stateful, Task,
-    Window,
+    div, prelude::*, px, rgb, App, ClipboardItem, Context, Div, EventEmitter, FontWeight, Role,
+    Stateful, Task, Window,
 };
 use iris_host::{cli, BlockedClient, FileAccess, SessionPermissions};
 use iris_proto::auth::DeviceId;
 use tokio::sync::mpsc;
 
 use crate::host_windows::{HostWindow, WindowRequested};
+use crate::icons;
 use crate::integration::HostBackendBridge;
-use crate::state::{
-    AppConfig, HostEvent, HostPanelState, HostStatus, PeerInfo, ServiceState, Store,
+use crate::state::{AppConfig, HostEvent, HostPanelState, HostStatus, ServiceState, Store};
+use crate::ui::{
+    self, button, card, dot, icon, notice, overflow_menu, row, segment, segments, theme,
+    title_and_detail, ButtonKind, MenuItem,
 };
-use crate::text_input::TextInput;
-use crate::ui::{self, button, card, dot, notice, row, theme, title_and_detail, ButtonKind};
-use crate::views::devices::Rename;
+use crate::views::devices::InlineEdit;
 
 const PERMISSION_CHECK: Duration = Duration::from_secs(5);
 /// Whether this system has a service that can share instead of the app.
 const HAS_SERVICE: bool = cfg!(any(windows, target_os = "macos"));
-const SERVICE_ACTIVE: &str = if cfg!(target_os = "macos") {
-    "While Iris is open — Lock Screen enabled"
+/// How long the page says that the device ID was copied.
+const COPIED: Duration = Duration::from_millis(1500);
+const MONOSPACE: &str = if cfg!(target_os = "macos") {
+    "Menlo"
 } else {
-    "While Iris is open — Lock Screen & UAC enabled"
+    "Consolas"
 };
 
 impl EventEmitter<WindowRequested> for HostView {}
@@ -50,9 +53,14 @@ pub struct HostView {
     auto_updating: bool,
     device_id: DeviceId,
     device_name: String,
-    port: Entity<TextInput>,
+    port: Option<InlineEdit<()>>,
     /// By public key.
-    rename: Option<Rename<[u8; 32]>>,
+    rename: Option<InlineEdit<[u8; 32]>>,
+    /// Whether the list shows who is blocked instead of who is trusted.
+    show_blocked: bool,
+    /// Whether the device ID was copied just now.
+    copied: bool,
+    _copied: Task<()>,
     _events: Task<()>,
     _blocked: Task<()>,
     _permissions: Task<()>,
@@ -85,7 +93,10 @@ impl HostView {
             }
         }
         Self {
-            port: cx.new(|cx| TextInput::new("Port", "7890", config.host_port.to_string(), cx)),
+            port: None,
+            show_blocked: false,
+            copied: false,
+            _copied: Task::ready(()),
             _events: cx.spawn(async move |this, cx| {
                 while let Some(event) = events.recv().await {
                     let update = this.update(cx, |this, cx| {
@@ -99,6 +110,7 @@ impl HostView {
             _blocked: cx.spawn(async move |this, cx| {
                 while let Some(blocked) = blocked.recv().await {
                     let update = this.update(cx, |this, cx| {
+                        this.show_blocked &= !blocked.is_empty();
                         this.blocked = blocked;
                         cx.notify();
                     });
@@ -152,21 +164,54 @@ impl HostView {
             return;
         }
         if self.state.status == HostStatus::Stopped {
-            let port = self.port.read(cx).text().trim().parse().ok();
-            let Some(host_port) = port.filter(|port| *port != 0) else {
-                self.state.error = Some("The port must be a number from 1 to 65535".into());
-                cx.notify();
+            self.save_port(cx);
+            if self.port.is_some() {
                 return;
-            };
+            }
             self.state.starting();
-            self.config.host_port = host_port;
             self.config.auto_share = true;
-            backend.start(host_port);
+            backend.start(self.config.host_port);
         } else {
             self.config.auto_share = false;
             backend.stop();
         }
         self.save_config();
+        cx.notify();
+    }
+
+    /// The field stays if it does not hold a port.
+    fn save_port(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = &self.port else {
+            return;
+        };
+        match edit.text(cx).parse() {
+            Ok(port) if port != 0 => {
+                self.config.host_port = port;
+                self.state.error = None;
+                self.port = None;
+                self.save_config();
+            }
+            _ => self.state.error = Some("The port must be a number from 1 to 65535".into()),
+        }
+        cx.notify();
+    }
+
+    fn cancel_port(&mut self, cx: &mut Context<Self>) {
+        self.port = None;
+        self.state.error = None;
+        cx.notify();
+    }
+
+    fn copy_device_id(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.device_id.to_string()));
+        self.copied = true;
+        self._copied = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = false;
+                cx.notify();
+            });
+        });
         cx.notify();
     }
 
@@ -297,7 +342,7 @@ impl HostView {
         let Some(rename) = &self.rename else {
             return;
         };
-        let name = rename.name(cx);
+        let name = rename.text(cx);
         if name.is_empty() {
             return;
         }
@@ -312,113 +357,274 @@ impl HostView {
         cx.notify();
     }
 
-    fn sharing_card(&self, cx: &mut Context<Self>) -> Div {
+    fn status(&self) -> String {
+        let stopped = self.state.status == HostStatus::Stopped;
+        if self.state.changing_unlock {
+            "Waiting for an administrator…".into()
+        } else if self.state.shared_by_service() {
+            "Sharing via the Remote Unlock service".into()
+        } else if self.service_runs() && stopped {
+            "Paused".into()
+        } else if self.backend.is_some() {
+            self.state.status_label()
+        } else {
+            "Sharing is not available in this build".into()
+        }
+    }
+
+    fn device_id(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let feedback = if self.copied {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(13.))
+                .text_color(rgb(theme::ONLINE))
+                .child(icon(icons::CHECK, 16., theme::ONLINE))
+                .child("Copied")
+        } else {
+            div().child(icon(icons::COPY, 16., theme::FAINT))
+        };
+        div()
+            .id("device-id")
+            .debug_selector(|| "device-id".into())
+            .role(Role::Button)
+            .aria_label("Copy device ID")
+            .aria_description(self.device_id.to_string())
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_2()
+            .py_1()
+            // Lines the text up with what is below.
+            .ml(px(-9.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::SURFACE))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::RAISED_HOVER)))
+            .focus_visible(|style| style.border_color(rgb(0xFFFFFF)))
+            .child(
+                div()
+                    .font_family(MONOSPACE)
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .child(self.device_id.to_string()),
+            )
+            .child(feedback)
+            .on_click(cx.listener(|this, _, _, cx| this.copy_device_id(cx)))
+    }
+
+    fn sharing_items(&self, cx: &mut Context<Self>) -> Vec<MenuItem> {
+        let sessions = self.state.sessions.iter().enumerate();
+        // Remote users can click here, so what decides about them is in windows of its own.
+        let mut items = Vec::from_iter(sessions.map(|(index, session)| {
+            let shows = HostWindow::Session(session.session_id);
+            let label = format!("Manage {}", session.device_name);
+            let manage = cx.listener(move |_, _, _, cx| cx.emit(WindowRequested(shows)));
+            MenuItem::new(("manage", index), label, manage)
+        }));
+        let Some(service) = self.service.filter(|_| self.backend.is_some()) else {
+            return items;
+        };
+        let enabled = !self.state.changing_unlock;
+        let installed = service != ServiceState::NotInstalled;
+        // After an update that was declined or failed.
+        if installed && self.state.service_outdated {
+            let update = cx.listener(|this, _, _, cx| this.set_remote_unlock(true, cx));
+            let item = MenuItem::new("update-service", "Update Service", update);
+            items.push(item.enabled(enabled));
+        }
+        let label = if installed {
+            "Disable Remote Unlock"
+        } else {
+            "Enable Remote Unlock"
+        };
+        let toggle = cx.listener(move |this, _, _, cx| this.set_remote_unlock(!installed, cx));
+        let toggle = MenuItem::new("remote-unlock", label, toggle).enabled(enabled);
+        items.push(if installed { toggle.danger() } else { toggle });
+        items
+    }
+
+    fn sharing_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let stopped = self.state.status == HostStatus::Stopped;
         let by_service = self.service_runs();
-        let shared_by_service = self.state.shared_by_service();
-        let available = self.backend.is_some();
-        let enabled = available && !self.state.changing_unlock;
+        let enabled = self.backend.is_some() && !self.state.changing_unlock;
         let (label, kind) = if stopped {
             ("Start sharing", ButtonKind::Primary)
         } else {
             ("Stop sharing", ButtonKind::Danger)
         };
-        let status = if shared_by_service {
-            "Sharing via Remote Unlock Service".into()
-        } else if by_service && stopped {
-            "Paused (Remote Unlock Service)".into()
-        } else if available {
-            self.state.status_label()
-        } else {
-            "Sharing is not available in this build".into()
-        };
         let port = if by_service {
             // shortcut: `install-service.ps1 -Port` can set another, ask the service if that matters.
-            div().child(cli::Options::default().port.to_string())
-        } else if stopped {
-            div().w(px(120.)).child(self.port.clone())
+            cli::Options::default().port
         } else {
-            // The field would suggest that the port can change while sharing.
-            div().child(self.port.read(cx).text().to_owned())
+            self.config.host_port
         };
+        let mut details = format!("{}  ·  :{port}", self.status());
+        if let Some(backend) = &self.backend {
+            details += &match backend.file_access() {
+                FileAccess::FullSystem => "  ·  Full file access".into(),
+                FileAccess::Jailed(folder) => format!("  ·  Files in {}", folder.display()),
+            };
+        }
+        let mut items = self.sharing_items(cx);
+        // The port cannot change while sharing.
+        if stopped && !by_service {
+            let edit = cx.listener(|this, _, window, cx| {
+                let port = this.config.host_port.to_string();
+                let edit = InlineEdit::start((), "Port", &port, Self::save_port, window, cx);
+                this.port = Some(edit);
+                this.rename = None;
+                cx.notify();
+            });
+            items.push(MenuItem::new("edit-port", "Edit port", edit));
+        }
+        let menu = (!items.is_empty()).then(|| {
+            overflow_menu("sharing-menu", "this device", items, window, cx)
+                .debug_selector(|| "sharing-menu".into())
+        });
+        let port = self.port.as_ref().filter(|_| stopped && !by_service);
         card()
             .child(
                 row(true)
                     .py_5()
-                    .child(dot(status_color(&self.state)))
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
                             .flex_1()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(status)
-                            .when(shared_by_service, |status| {
-                                status.child(ui::muted(SERVICE_ACTIVE))
-                            }),
+                            .min_w_0()
+                            .items_start()
+                            .gap_1()
+                            .child(self.device_id(cx))
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(self.device_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .max_w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(dot(status_color(&self.state)))
+                                    .child(ui::muted(details).min_w_0().truncate()),
+                            ),
                     )
                     .child(
                         button("toggle-sharing", label, kind, enabled)
                             .debug_selector(|| "toggle-sharing".into())
-                            .h(px(44.))
-                            .px_6()
+                            .h(px(40.))
+                            .px_5()
                             .text_size(px(15.))
                             .when(enabled, |button| {
                                 button.on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_sharing(cx);
                                 }))
                             }),
-                    ),
+                    )
+                    .children(menu),
             )
-            .child(detail("Device ID", self.device_id.to_string()))
-            .child(detail("Name", self.device_name.clone()))
-            .children(self.backend.as_ref().map(|backend| {
-                let access = match backend.file_access() {
-                    FileAccess::FullSystem => "Full system access (all drives & folders)".into(),
-                    FileAccess::Jailed(folder) => folder.display().to_string(),
-                };
-                detail("File transfer", access)
+            .children(port.map(|port| {
+                row(false)
+                    .child(div().flex_none().text_size(px(15.)).child("Port"))
+                    .child(port.editor(Self::save_port, Self::cancel_port, cx))
             }))
-            .child(row(false).child(label_cell("Port")).child(port))
-    }
-
-    /// Remote users can click here, so what decides about them is in windows of its own.
-    fn window_row(
-        &self,
-        index: usize,
-        name: Div,
-        label: &'static str,
-        shows: HostWindow,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        row(index == 0).child(name).child(
-            button((label, index), label, ButtonKind::Secondary, true)
-                .debug_selector(|| format!("{label}-{index}"))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(WindowRequested(shows)))),
-        )
     }
 
     fn pairing_requests(&self, cx: &mut Context<Self>) -> Div {
         let requests = self.state.pending.iter().enumerate();
         card()
+            .flex_none()
             .border_color(rgb(theme::WARNING))
             .children(requests.map(|(index, peer)| {
                 let shows = HostWindow::Pairing(peer.public_key);
-                self.window_row(index, peer_name(peer), "Review", shows, cx)
+                let detail = format!("Wants to connect  ·  {}", peer.device_id());
+                // In a window of its own for the same reason as the sessions.
+                row(index == 0)
+                    .child(title_and_detail(peer.name.clone(), detail))
+                    .child(
+                        button(("review", index), "Review", ButtonKind::Primary, true).on_click(
+                            cx.listener(move |_, _, _, cx| {
+                                cx.emit(WindowRequested(shows));
+                            }),
+                        ),
+                    )
             }))
     }
 
-    fn active_sessions(&self, cx: &mut Context<Self>) -> Div {
-        let sessions = self.state.sessions.iter().enumerate();
-        card().children(sessions.map(|(index, session)| {
-            let name = title_and_detail(session.device_name.clone(), session.device_id.clone());
-            let shows = HostWindow::Session(session.session_id);
-            self.window_row(index, name, "Manage", shows, cx)
-        }))
+    /// What keeps viewers from seeing or using this device.
+    fn problems(&self) -> Option<Div> {
+        let mut problems = missing_permissions();
+        if self.service == Some(ServiceState::Stopped) {
+            problems.push(("The Remote Unlock service is not running", None));
+        }
+        if problems.is_empty() {
+            return None;
+        }
+        let problems = problems.into_iter().enumerate();
+        let rows = problems.map(|(index, (text, grant))| {
+            row(index == 0)
+                .child(icon(icons::SHIELD_ALERT, 18., theme::WARNING))
+                .child(div().flex_1().min_w_0().child(text))
+                .children(grant.map(|grant| {
+                    button(("grant", index), "Grant Access", ButtonKind::Warning, true)
+                        .aria_description(text)
+                        .on_click(move |_, _, cx| grant(cx))
+                }))
+        });
+        Some(
+            card()
+                .flex_none()
+                .border_color(rgb(0x6B4A12))
+                .bg(rgb(0x221A0E))
+                .children(rows),
+        )
     }
 
-    fn trusted_clients(&self, cx: &mut Context<Self>) -> Div {
+    fn access_list(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let blocked = (!self.blocked.is_empty()).then_some(("blocked", "Blocked", true));
+        let tabs = [("trusted", "Trusted", false)].into_iter().chain(blocked);
+        let tabs = tabs.map(|(id, label, blocked)| {
+            let count = if blocked {
+                self.blocked.len()
+            } else {
+                self.state.trusted.len()
+            };
+            let selected = self.show_blocked == blocked;
+            segment(id, label, Some(count), selected)
+                .role(Role::Tab)
+                .aria_selected(selected)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_blocked = blocked;
+                    cx.notify();
+                }))
+        });
+        let tabs = segments().children(tabs);
+        let list = if self.show_blocked {
+            self.blocked_clients(window, cx)
+        } else {
+            self.trusted_clients(window, cx)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_3()
+            .child(div().flex().child(tabs))
+            .child(list)
+    }
+
+    fn trusted_clients(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if self.state.trusted.is_empty() {
-            return ui::empty("Devices you approve can connect without asking again.");
+            return ui::empty("Devices you approve appear here.");
         }
         card().children(self.state.trusted.iter().enumerate().map(|(index, peer)| {
             let key = peer.public_key;
@@ -429,120 +635,49 @@ impl HostView {
                     cx,
                 ));
             }
+            let id = peer.device_id().to_string();
             let name = peer.name.clone();
+            let rename = cx.listener(move |this, _, window, cx| {
+                let edit = InlineEdit::start(key, "Name", &name, Self::save_name, window, cx);
+                this.rename = Some(edit);
+                this.port = None;
+                cx.notify();
+            });
+            let revoke = cx.listener(move |this, _, _, _| {
+                if let Some(backend) = &this.backend {
+                    backend.revoke(key);
+                }
+            });
+            let name = peer.name.clone();
+            let block = cx.listener(move |this, _, _, _| this.block(key, name.clone()));
+            let items = vec![
+                MenuItem::new("rename", "Rename", rename),
+                MenuItem::new("revoke", "Revoke", revoke).danger(),
+                MenuItem::new("block", "Block", block).danger(),
+            ];
+            let menu = overflow_menu(format!("trusted-{id}"), &peer.name, items, window, cx)
+                .debug_selector(|| format!("trusted-menu-{index}"));
             row(index == 0)
-                .child(peer_name(peer))
-                .child(
-                    button(("rename", index), "Rename", ButtonKind::Secondary, true)
-                        .debug_selector(|| format!("rename-{index}"))
-                        .aria_description(peer.name.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let rename = Rename::start(key, &name, Self::save_name, window, cx);
-                            this.rename = Some(rename);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    button(("revoke", index), "Revoke", ButtonKind::Danger, true)
-                        .aria_description(peer.name.clone())
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            if let Some(backend) = &this.backend {
-                                backend.revoke(key);
-                            }
-                        })),
-                )
-                .child(
-                    button(("block", index), "Block", ButtonKind::Danger, true)
-                        .debug_selector(|| format!("block-{index}"))
-                        .aria_description(peer.name.clone())
-                        .on_click(cx.listener({
-                            let name = peer.name.clone();
-                            move |this, _, _, _| this.block(key, name.clone())
-                        })),
-                )
+                .child(title_and_detail(peer.name.clone(), id))
+                .child(menu)
         }))
     }
 
-    fn blocked_clients(&self, cx: &mut Context<Self>) -> Div {
+    fn blocked_clients(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         card().children(self.blocked.iter().enumerate().map(|(index, client)| {
             let id = client.device_id.clone();
+            let unblock = cx.listener(move |this, _, _, _| {
+                if let Some(backend) = &this.backend {
+                    backend.unblock(id.clone());
+                }
+            });
+            let items = vec![MenuItem::new("unblock", "Unblock", unblock)];
+            let id = client.device_id.clone();
+            let menu = overflow_menu(format!("blocked-{id}"), &client.name, items, window, cx)
+                .debug_selector(|| format!("blocked-menu-{index}"));
             row(index == 0)
-                .child(title_and_detail(client.name.clone(), id.clone()))
-                .child(
-                    button(("unblock", index), "Unblock", ButtonKind::Secondary, true)
-                        .debug_selector(|| format!("unblock-{index}"))
-                        .aria_description(client.name.clone())
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            if let Some(backend) = &this.backend {
-                                backend.unblock(id.clone());
-                            }
-                        })),
-                )
-        }))
-    }
-
-    fn unlock_button(&self, installed: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (label, kind) = match (self.state.changing_unlock, installed) {
-            (true, _) => ("Waiting for an administrator…", ButtonKind::Secondary),
-            (false, true) => ("Disable Remote Unlock", ButtonKind::Danger),
-            (false, false) => ("Enable Remote Unlock", ButtonKind::Primary),
-        };
-        let enabled = !self.state.changing_unlock;
-        button("remote-unlock", label, kind, enabled)
-            .debug_selector(|| "remote-unlock".into())
-            .when(enabled, |button| {
-                button.on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_remote_unlock(!installed, cx);
-                }))
-            })
-    }
-
-    /// Shown after an update that was declined or failed.
-    fn update_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        button(
-            "update-service",
-            "Update Service",
-            ButtonKind::Primary,
-            true,
-        )
-        .debug_selector(|| "update-service".into())
-        .on_click(cx.listener(|this, _, _, cx| this.set_remote_unlock(true, cx)))
-    }
-
-    fn readiness(&self, cx: &mut Context<Self>) -> Div {
-        let checks = platform_checks(self.service);
-        card().children(checks.into_iter().enumerate().map(|(index, check)| {
-            let (color, status) = match check.ready {
-                Some(true) => (theme::ONLINE, "Ready"),
-                Some(false) => (theme::WARNING, "Needs attention"),
-                None => (theme::FAINT, "Unknown"),
-            };
-            row(index == 0)
-                .child(dot(color))
-                .child(title_and_detail(check.name, check.detail))
-                .child(ui::muted(status))
-                .children(
-                    check
-                        .grant
-                        .filter(|_| check.ready == Some(false))
-                        .map(|grant| {
-                            button("grant-access", "Grant Access", ButtonKind::Primary, true)
-                                .aria_description(check.name)
-                                .on_click(move |_, _, cx| grant(cx))
-                        }),
-                )
-                .children(
-                    (check.installed == Some(true)
-                        && self.state.service_outdated
-                        && !self.state.changing_unlock)
-                        .then(|| self.update_button(cx)),
-                )
-                .children(
-                    check
-                        .installed
-                        .filter(|_| self.backend.is_some())
-                        .map(|installed| self.unlock_button(installed, cx)),
-                )
+                .child(title_and_detail(client.name.clone(), id))
+                .child(menu)
         }))
     }
 }
@@ -556,63 +691,16 @@ pub fn status_color(state: &HostPanelState) -> u32 {
     }
 }
 
-fn label_cell(label: &'static str) -> Div {
-    div()
-        .w(px(96.))
-        .flex_none()
-        .text_color(rgb(theme::MUTED))
-        .child(label)
-}
-
-fn detail(label: &'static str, value: String) -> Div {
-    row(false)
-        .child(label_cell(label))
-        .child(div().flex_1().min_w_0().child(value))
-}
-
-fn peer_name(peer: &PeerInfo) -> Div {
-    title_and_detail(peer.name.clone(), peer.device_id().to_string())
-}
-
-struct Check {
-    name: &'static str,
-    detail: &'static str,
-    /// `None` when nothing can tell.
-    ready: Option<bool>,
-    /// For remote unlock, if known.
-    installed: Option<bool>,
-    /// Asks the user for what is missing.
-    grant: Option<fn(&mut App)>,
-}
-
-fn remote_unlock_check(service: Option<ServiceState>) -> Check {
-    let detail = match service {
-        Some(ServiceState::Running) => SERVICE_ACTIVE,
-        Some(ServiceState::Stopped) => "The service is installed but not running",
-        Some(ServiceState::NotInstalled) if cfg!(target_os = "macos") => {
-            "Lets a service share the desktop and the lock screen while Iris is open"
-        }
-        Some(ServiceState::NotInstalled) => {
-            "Lets approved devices see and use the lock screen and UAC prompts"
-        }
-        None => "Could not find out about the service",
-    };
-    Check {
-        name: "Remote unlock",
-        detail,
-        ready: service.map(|s| s == ServiceState::Running),
-        installed: service.map(|s| s != ServiceState::NotInstalled),
-        grant: None,
-    }
-}
+/// What Iris still needs, and how to ask the user for it.
+type Problem = (&'static str, Option<fn(&mut App)>);
 
 #[cfg(not(target_os = "macos"))]
-fn platform_checks(service: Option<ServiceState>) -> Vec<Check> {
-    vec![remote_unlock_check(service)]
+fn missing_permissions() -> Vec<Problem> {
+    Vec::new()
 }
 
 #[cfg(target_os = "macos")]
-fn platform_checks(service: Option<ServiceState>) -> Vec<Check> {
+fn missing_permissions() -> Vec<Problem> {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
@@ -625,44 +713,41 @@ fn platform_checks(service: Option<ServiceState>) -> Vec<Check> {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
         );
     }
-    vec![
-        Check {
-            name: "Screen Recording",
-            detail: "Lets viewers see this screen",
-            // SAFETY: no preconditions.
-            ready: Some(unsafe { CGPreflightScreenCaptureAccess() }),
-            installed: None,
-            grant: Some(grant_screen_recording),
-        },
-        Check {
-            name: "Accessibility",
-            detail: "Lets viewers use the keyboard and pointer",
-            ready: Some(iris_input_capture::accessibility_permission_granted()),
-            installed: None,
-            grant: None,
-        },
-        remote_unlock_check(service),
-    ]
+    fn grant_accessibility(cx: &mut App) {
+        // Also adds Iris to the list in the settings.
+        iris_input_capture::request_accessibility_permission();
+        cx.open_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        );
+    }
+    let mut missing: Vec<Problem> = Vec::new();
+    // SAFETY: no preconditions.
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        missing.push((
+            "Viewers cannot see this screen without Screen Recording",
+            Some(grant_screen_recording),
+        ));
+    }
+    if !iris_input_capture::accessibility_permission_granted() {
+        missing.push((
+            "Viewers cannot use the keyboard and pointer without Accessibility",
+            Some(grant_accessibility),
+        ));
+    }
+    missing
 }
 
 impl Render for HostView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sharing = self.sharing_card(cx);
-        let trusted = self.trusted_clients(cx);
-        let pairing = (!self.state.pending.is_empty())
-            .then(|| ui::section("Waiting for your approval").child(self.pairing_requests(cx)));
-        let sessions = (!self.state.sessions.is_empty())
-            .then(|| ui::section("Connected now").child(self.active_sessions(cx)));
-        let blocked = (!self.blocked.is_empty())
-            .then(|| ui::section("Blocked devices").child(self.blocked_clients(cx)));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sharing = self.sharing_card(window, cx);
+        let access = self.access_list(window, cx);
+        let pairing = (!self.state.pending.is_empty()).then(|| self.pairing_requests(cx));
         ui::page("Share this device")
             .children(self.state.error.clone().map(|e| notice(e, theme::DANGER)))
             .children(pairing)
-            .children(sessions)
+            .children(self.problems())
             .child(sharing.flex_none())
-            .child(ui::section("Trusted clients").child(trusted))
-            .children(blocked)
-            .child(ui::section("Readiness").child(self.readiness(cx)))
+            .child(access)
     }
 }
 
@@ -674,6 +759,7 @@ mod tests {
     use iris_proto::auth::DeviceIdentity;
 
     use super::*;
+    use crate::state::PeerInfo;
     use crate::text_input::bind_keys;
 
     type Renames = Rc<RefCell<Vec<([u8; 32], String)>>>;
@@ -681,7 +767,7 @@ mod tests {
     type BlockedSender = Rc<RefCell<Option<mpsc::UnboundedSender<Vec<BlockedClient>>>>>;
 
     /// The port of each start, with `None` for each stop, the renames, the changes of remote
-    /// unlock, who was blocked and unblocked, and where to send the list of blocked devices.
+    /// unlock, who was revoked, blocked and unblocked, and where to send the list of blocked devices.
     #[derive(Clone, Default)]
     struct Calls(
         Rc<RefCell<Vec<Option<u16>>>>,
@@ -703,7 +789,11 @@ mod tests {
             self.0.borrow_mut().push(None);
         }
         fn decide_pairing(&self, _: [u8; 32], _: bool) {}
-        fn revoke(&self, _: [u8; 32]) {}
+        fn revoke(&self, public_key: [u8; 32]) {
+            self.3
+                .borrow_mut()
+                .push(format!("revoke {}", public_key[0]));
+        }
         fn subscribe_blocked(&self, blocked: mpsc::UnboundedSender<Vec<BlockedClient>>) {
             self.4.replace(Some(blocked));
         }
@@ -746,12 +836,14 @@ mod tests {
             cx.run_until_parked();
         };
 
-        click(cx, "rename-1");
+        click(cx, "trusted-menu-1");
+        click(cx, "rename");
         cx.simulate_input(" x");
         cx.simulate_keystrokes("escape");
         assert!(view.read_with(cx, |view, _| view.rename.is_none()));
 
-        click(cx, "rename-1");
+        click(cx, "trusted-menu-1");
+        click(cx, "rename");
         for _ in 0.."laptop".len() {
             cx.simulate_keystrokes("backspace");
         }
@@ -761,15 +853,16 @@ mod tests {
         cx.simulate_keystrokes("enter");
         assert_eq!(*calls.1.borrow(), [([2; 32], "work".to_owned())]);
 
-        click(cx, "rename-0");
+        click(cx, "trusted-menu-0");
+        click(cx, "rename");
         cx.simulate_input(" 1");
-        click(cx, "rename-save");
+        click(cx, "edit-save");
         assert_eq!(calls.1.borrow()[1], ([1; 32], "laptop 1".to_owned()));
         assert!(view.read_with(cx, |view, _| view.rename.is_none()));
     }
 
     #[gpui::test]
-    fn devices_are_blocked_and_unblocked(cx: &mut TestAppContext) {
+    fn devices_are_revoked_blocked_and_unblocked(cx: &mut TestAppContext) {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::at(folder.path().into());
         let calls = Calls::default();
@@ -791,9 +884,13 @@ mod tests {
             cx.run_until_parked();
         };
         cx.run_until_parked();
-        assert!(cx.debug_bounds("unblock-0").is_none());
-        click(cx, "block-0");
-        assert_eq!(*calls.3.borrow(), ["block laptop"]);
+        assert!(cx.debug_bounds("blocked").is_none());
+        for item in ["revoke", "block"] {
+            click(cx, "trusted-menu-0");
+            click(cx, item);
+            assert!(cx.debug_bounds("menu").is_none());
+        }
+        assert_eq!(*calls.3.borrow(), ["revoke 1", "block laptop"]);
 
         let sender = calls.4.borrow().clone().unwrap();
         let phone = BlockedClient {
@@ -803,11 +900,69 @@ mod tests {
         };
         sender.send(vec![phone]).unwrap();
         cx.run_until_parked();
-        click(cx, "unblock-0");
-        assert_eq!(calls.3.borrow()[1], "unblock phone-id");
+        click(cx, "blocked");
+        click(cx, "blocked-menu-0");
+        click(cx, "unblock");
+        assert_eq!(calls.3.borrow()[2], "unblock phone-id");
         sender.send(Vec::new()).unwrap();
         cx.run_until_parked();
-        assert!(cx.debug_bounds("unblock-0").is_none());
+        assert!(cx.debug_bounds("blocked").is_none());
+        assert!(cx.debug_bounds("trusted-menu-0").is_some());
+    }
+
+    #[gpui::test]
+    fn the_device_id_is_copied_and_the_port_edited(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let calls = Calls::default();
+        let backend = Box::new(calls.clone());
+        let id = DeviceIdentity::generate().device_id();
+        let views = store.clone();
+        let shown = id.to_string();
+        let (view, cx) =
+            cx.add_window_view(|_, cx| HostView::new(views, Some(backend), id, "desk".into(), cx));
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        click(cx, "device-id");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied, Some(shown));
+        assert!(view.read_with(cx, |view, _| view.copied));
+        cx.executor().advance_clock(COPIED);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| !view.copied));
+
+        click(cx, "sharing-menu");
+        click(cx, "edit-port");
+        cx.simulate_input("0");
+        // 78900 is not a port, so neither of these takes it.
+        cx.simulate_keystrokes("enter");
+        click(cx, "toggle-sharing");
+        assert!(calls.0.borrow().is_empty());
+        assert!(view.read_with(cx, |view, _| view.state.error.is_some()));
+        click(cx, "edit-cancel");
+        click(cx, "sharing-menu");
+        click(cx, "edit-port");
+        cx.simulate_keystrokes("backspace");
+        click(cx, "edit-save");
+        assert_eq!(store.load_config().unwrap().host_port, 789);
+        assert!(view.read_with(cx, |view, _| view.state.error.is_none()));
+
+        // Without saving it first.
+        click(cx, "sharing-menu");
+        click(cx, "edit-port");
+        cx.simulate_input("1");
+        click(cx, "toggle-sharing");
+        assert_eq!(*calls.0.borrow(), [Some(7891)]);
+        view.update(cx, |view, cx| {
+            view.host_event(HostEvent::Listening { port: 7891 }, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sharing-menu").is_none());
     }
 
     /// The button needs a service state, which only these systems report.
@@ -834,14 +989,18 @@ mod tests {
         };
         let click = |cx: &mut gpui::VisualTestContext| {
             cx.run_until_parked();
-            let bounds = cx.debug_bounds("remote-unlock").unwrap();
-            cx.simulate_click(bounds.center(), Modifiers::none());
-            cx.run_until_parked();
+            for selector in ["sharing-menu", "remote-unlock"] {
+                let bounds = cx.debug_bounds(selector).unwrap();
+                cx.simulate_click(bounds.center(), Modifiers::none());
+                cx.run_until_parked();
+            }
+            // One that cannot be chosen leaves the menu open.
+            cx.simulate_keystrokes("escape");
         };
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("remote-unlock").is_none());
 
         tell(cx, HostEvent::Listening { port: 9000 });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sharing-menu").is_none());
         let service = |state| HostEvent::Service(Some(state));
         assert!(calls.0.borrow().is_empty());
         tell(cx, service(ServiceState::NotInstalled));
@@ -898,6 +1057,18 @@ mod tests {
         };
         cx.run_until_parked();
         assert!(cx.debug_bounds("toggle-sharing").is_some());
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        let offers_update = |cx: &mut gpui::VisualTestContext| {
+            click(cx, "sharing-menu");
+            let offered = cx.debug_bounds("update-service").is_some();
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            offered
+        };
 
         tell(cx, HostEvent::Service(Some(ServiceState::Running)));
         let shared = |cx: &gpui::VisualTestContext| {
@@ -908,39 +1079,35 @@ mod tests {
         assert!(shared(cx));
         // The backend has connected to it unasked.
         assert!(calls.0.borrow().is_empty());
-        assert!(cx.debug_bounds("update-service").is_none());
+        assert!(!offers_update(cx));
 
         tell(cx, HostEvent::ServiceOutdated);
         assert_eq!(*calls.2.borrow(), [true]);
-        assert!(cx.debug_bounds("update-service").is_none());
 
         // Declined.
         tell(cx, HostEvent::RemoteUnlockChanged(Err("canceled".into())));
         assert_eq!(*calls.2.borrow(), [true]);
         assert!(view.read_with(cx, |view, _| view.state.error.is_none()));
-        let update = cx.debug_bounds("update-service").unwrap();
-        cx.simulate_click(update.center(), Modifiers::none());
+        assert!(offers_update(cx));
+        click(cx, "sharing-menu");
+        click(cx, "update-service");
         assert_eq!(*calls.2.borrow(), [true, true]);
 
         // This time the user asked.
         tell(cx, HostEvent::RemoteUnlockChanged(Err("canceled".into())));
         assert!(view.read_with(cx, |view, _| view.state.error.is_some()));
         tell(cx, HostEvent::RemoteUnlockChanged(Ok(())));
-        assert!(cx.debug_bounds("update-service").is_none());
+        assert!(!offers_update(cx));
         assert!(calls.0.borrow().is_empty());
 
-        let toggle = |cx: &mut gpui::VisualTestContext| {
-            let bounds = cx.debug_bounds("toggle-sharing").unwrap();
-            cx.simulate_click(bounds.center(), Modifiers::none());
-            cx.run_until_parked();
-        };
+        let toggle = |cx: &mut gpui::VisualTestContext| click(cx, "toggle-sharing");
         toggle(cx);
         assert_eq!(*calls.0.borrow(), [None]);
         tell(cx, HostEvent::Stopped);
         // As the sidebar and the tray see it.
         assert!(!shared(cx));
         let label = view.read_with(cx, |view, _| view.state.status_label());
-        assert_eq!(label, "Stopped");
+        assert_eq!(label, "Not sharing");
         // Still the service's to share, whatever else is heard.
         tell(cx, HostEvent::Viewers(0));
         toggle(cx);

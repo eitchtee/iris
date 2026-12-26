@@ -56,7 +56,7 @@ pub enum Entry {
 
 pub fn menu(host: &HostPanelState, devices: &[SavedDevice]) -> Vec<Entry> {
     let sharing = match host.status {
-        _ if host.shared_by_service() => Entry::Online(host.status_label()),
+        _ if host.shared_by_service() => Entry::Online("Sharing (Service)".into()),
         HostStatus::Stopped => Entry::Label("Sharing: Off".into()),
         HostStatus::Starting => Entry::Label("Sharing: Starting…".into()),
         HostStatus::Listening { port } => Entry::Label(format!("Sharing: Active (:{port})")),

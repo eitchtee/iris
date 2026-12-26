@@ -849,13 +849,14 @@ impl HostPanelState {
 
     pub fn status_label(&self) -> String {
         if self.shared_by_service() {
-            return "Sharing (Service)".into();
+            return "Sharing".into();
         }
         match self.status {
-            HostStatus::Stopped => "Stopped".into(),
+            HostStatus::Stopped => "Not sharing".into(),
             HostStatus::Starting => "Starting…".into(),
-            HostStatus::Listening { port } if self.viewers == 0 => format!("Listening on :{port}"),
-            HostStatus::Listening { .. } => format!("Connected viewers: {}", self.viewers),
+            HostStatus::Listening { .. } if self.viewers == 0 => "Sharing".into(),
+            HostStatus::Listening { .. } if self.viewers == 1 => "Sharing with 1 viewer".into(),
+            HostStatus::Listening { .. } => format!("Sharing with {} viewers", self.viewers),
         }
     }
 }
@@ -1259,9 +1260,9 @@ mod tests {
         let mut panel = HostPanelState::default();
         panel.starting();
         panel.apply(HostEvent::Listening { port: 7890 });
-        assert_eq!(panel.status_label(), "Listening on :7890");
+        assert_eq!(panel.status_label(), "Sharing");
         panel.apply(HostEvent::Viewers(2));
-        assert_eq!(panel.status_label(), "Connected viewers: 2");
+        assert_eq!(panel.status_label(), "Sharing with 2 viewers");
 
         // A client that retries is asked about once.
         for key in [1, 2, 1] {
@@ -1292,7 +1293,7 @@ mod tests {
             panel.starting();
             events.into_iter().for_each(|event| panel.apply(event));
             assert_eq!(panel.error, None);
-            assert_eq!(panel.status_label(), "Sharing (Service)");
+            assert_eq!(panel.status_label(), "Sharing");
         }
 
         let mut panel = HostPanelState::default();
@@ -1301,7 +1302,7 @@ mod tests {
         assert!(panel.error.is_some());
 
         panel.apply(HostEvent::Service(Some(ServiceState::Stopped)));
-        assert_eq!(panel.status_label(), "Stopped");
+        assert_eq!(panel.status_label(), "Not sharing");
         panel.apply(port_taken());
         assert!(panel.error.is_some());
     }

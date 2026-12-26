@@ -7,9 +7,10 @@ screens. `IrisHostService` runs the host as `LocalSystem` instead, which may do 
 
 ## Install
 
-1. In Iris, open **Share this device**, start sharing, and approve each device that should be able
+1. In Iris, open **Share**, start sharing, and approve each device that should be able
    to connect.
-2. Under **Readiness**, click **Enable Remote Unlock** and confirm the UAC prompt.
+2. From the **⋮** menu next to **Stop sharing**, choose **Enable Remote Unlock** and confirm the UAC
+   prompt.
 
 Iris stops sharing, because the service takes over the port, and copies itself to
 `%ProgramFiles%\Iris`. It does not need any other file.
@@ -28,11 +29,11 @@ stopped or can't be reached, the app warns that the client may still connect to 
 **Disable Remote Unlock** and enable it again, which gives the service the app's list. **Block**, which
 also refuses the client from then on without asking, and **Unblock** work the same way.
 
-While the service runs, the app does not share by itself and shows **Sharing via Remote Unlock
-Service**. **Stop sharing** pauses the service until you click **Start sharing** or open Iris again.
+While the service runs, the app does not share by itself and shows **Sharing via the Remote
+Unlock service**. **Stop sharing** pauses the service until you click **Start sharing** or open Iris again.
 When you start a version of Iris other than the one the service runs, it asks once with a UAC prompt
 to replace it, and takes over the app's identity and paired clients again. If you decline, **Update
-Service** under **Readiness** does the same later.
+Service** in the **⋮** menu does the same later.
 
 **Disable Remote Unlock** removes the service. It keeps `%ProgramData%\Iris` and the
 `SoftwareSASGeneration` policy, which other programs may rely on.

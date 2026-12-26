@@ -20,6 +20,7 @@ icons! {
     CHEVRON_RIGHT = "chevron-right.svg";
     CHEVRON_UP = "chevron-up.svg";
     CLOSE = "x.svg";
+    COPY = "copy.svg";
     DOWNLOAD = "download.svg";
     FOLDER = "folder.svg";
     GAMEPAD = "gamepad.svg";
@@ -28,6 +29,10 @@ icons! {
     MAXIMIZE = "maximize-2.svg";
     MINIMIZE = "minimize-2.svg";
     MONITOR = "monitor.svg";
+    MORE = "more-vertical.svg";
+    OS_APPLE = "os-apple.svg";
+    OS_GENERIC = "os-generic.svg";
+    OS_WINDOWS = "os-windows.svg";
     POWER = "power.svg";
     SETTINGS = "settings.svg";
     SHARE = "share.svg";

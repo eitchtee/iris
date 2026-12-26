@@ -30,7 +30,7 @@ const RECONNECT: Duration = Duration::from_secs(1);
 const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
 
 const NOT_PAUSED_BY_SERVICE: &str = "This version of the Remote Unlock Service cannot stop \
-    sharing. Update or disable it under Readiness.";
+    sharing. Update or disable it in the menu under Share.";
 
 const NOT_REVOKED_BY_SERVICE: &str = "This device was revoked in the app, but the Remote Unlock \
     Service did not confirm it and may still let the device connect. To revoke it there too, \

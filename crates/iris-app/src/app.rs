@@ -25,7 +25,7 @@ use crate::state::{HostStatus, Store};
 use crate::text_input;
 use crate::toolbar_prefs::ToolbarPrefsStore;
 use crate::tray::{self, Command, Entry, Tray};
-use crate::ui::{dot, icon, muted, navigate_focus, theme, window_frame};
+use crate::ui::{button, dot, icon, muted, navigate_focus, theme, window_frame, ButtonKind};
 use crate::updater;
 use crate::views::devices::{ConnectRequested, DevicesView, SessionTarget};
 use crate::views::host::{status_color, HostView};
@@ -682,7 +682,7 @@ impl IrisApp {
 
     fn rail(&self, cx: &mut Context<Self>) -> Div {
         div()
-            .w(px(220.))
+            .w(px(208.))
             .h_full()
             .flex_none()
             .flex()
@@ -716,7 +716,7 @@ impl IrisApp {
                     .child(muted(concat!("v", env!("CARGO_PKG_VERSION")))),
             )
             .child(self.tab("tab-devices", icons::MONITOR, "Devices", Tab::Devices, cx))
-            .child(self.tab("tab-host", icons::SHARE, "Share this device", Tab::Host, cx))
+            .child(self.tab("tab-host", icons::SHARE, "Share", Tab::Host, cx))
             .child(self.tab(
                 "tab-settings",
                 icons::SETTINGS,
@@ -726,7 +726,7 @@ impl IrisApp {
             ))
             .children(self.open_sessions(cx))
             .child(div().flex_1())
-            .children(self.update_pill(cx))
+            .children(self.update_card(cx))
             .child(self.host_pill(cx))
     }
 
@@ -778,43 +778,51 @@ impl IrisApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .pt_4()
-                .child(muted("Open sessions").px_3())
+                .mt_3()
+                .pt_3()
+                .border_t_1()
+                .border_color(rgb(theme::BORDER))
                 .children(items)
         })
     }
 
-    fn update_pill(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn update_card(&self, cx: &mut Context<Self>) -> Option<Div> {
         let version = self.settings.read(cx).update()?.version();
-        let text = format!("Update v{version} available");
         Some(
-            rail_item("update", text.clone())
-                .debug_selector(|| "update".into())
-                .role(Role::Button)
-                .text_size(px(12.))
-                .child(dot(theme::ACCENT))
-                .child(div().min_w_0().truncate().child(text))
-                .on_click(cx.listener(|this, _, window, cx| this.show(Tab::Settings, window, cx))),
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_2()
+                .mb_1()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(0x3D3470))
+                .bg(rgb(0x1B1833))
+                .text_size(px(13.))
+                .child(format!("Update v{version} available"))
+                .child(
+                    button("update", "Update", ButtonKind::Primary, true)
+                        .debug_selector(|| "update".into())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.show(Tab::Settings, window, cx)),
+                        ),
+                ),
         )
     }
 
     fn host_pill(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let state = self.host.read(cx).state();
         let (color, text) = match state.pending.len() {
-            0 => (
-                status_color(state),
-                match state.status_label() {
-                    label if label == "Stopped" => "Not sharing".into(),
-                    label => label,
-                },
-            ),
+            0 => (status_color(state), state.status_label()),
             1 => (theme::WARNING, "1 pairing request".into()),
             count => (theme::WARNING, format!("{count} pairing requests")),
         };
         rail_item("host-status", text.clone())
             .role(Role::Button)
             .border_color(rgb(theme::BORDER))
-            .text_size(px(12.))
+            .text_size(px(13.))
             .child(dot(color))
             .child(text)
             .on_click(cx.listener(|this, _, window, cx| this.show(Tab::Host, window, cx)))
@@ -835,7 +843,7 @@ fn rail_item(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statef
         .flex_none()
         .items_center()
         .gap_2()
-        .h(px(34.))
+        .h(px(38.))
         .px_3()
         .rounded_md()
         .border_1()

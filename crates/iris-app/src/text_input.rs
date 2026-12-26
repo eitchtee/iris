@@ -701,7 +701,7 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .h(px(36.))
+            .h(px(40.))
             .px_3()
             .flex()
             .items_center()
@@ -710,7 +710,7 @@ impl Render for TextInput {
             .border_1()
             .border_color(rgb(theme::BORDER))
             .bg(rgb(theme::BACKGROUND))
-            .text_size(px(14.))
+            .text_size(px(15.))
             .focus(|style| style.border_color(rgb(theme::ACCENT)))
             .child(TextElement { input: cx.entity() })
     }

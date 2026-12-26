@@ -23,9 +23,9 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 
 ## Screenshots
 
-![The Devices page, with saved devices and others found on the network](docs/assets/screenshot-devices.png)
+![The Devices page, with a card for each saved device](docs/assets/screenshot-devices.png)
 
-![The Share this device page, with trusted clients and Remote Unlock](docs/assets/screenshot-share.png)
+![The Share page, with the device ID and the trusted devices](docs/assets/screenshot-share.png)
 
 ## Features
 
@@ -101,7 +101,7 @@ service behind. Your settings and pairings stay in `%APPDATA%\Iris`.
 
 ## Quick start
 
-1. **Share.** On the computer to control, open **Share this device** and click **Start sharing**. On
+1. **Share.** On the computer to control, open **Share** and click **Start sharing**. On
    macOS, first allow Iris under Screen Recording and Accessibility; the page shows what is missing.
 2. **Connect.** On the other computer, pick it from the list or enter its address.
 3. **Approve.** Compare the device ID, then approve the request on the first computer.
@@ -110,8 +110,8 @@ Closing the main window leaves Iris, and sharing, running in the system tray or 
 from the menu of that icon. **Stop sharing** ends sharing; otherwise it resumes the next time Iris
 opens.
 
-To also reach the lock screen, approve your devices, then click **Enable Remote Unlock** under
-**Readiness** on the same page. Read the guide for [Windows](docs/WINDOWS_UNLOCK.md) or
+To also reach the lock screen, approve your devices, then choose **Enable Remote Unlock** from the
+**⋮** menu next to **Stop sharing**. Read the guide for [Windows](docs/WINDOWS_UNLOCK.md) or
 [macOS](docs/MACOS_UNLOCK.md) first: the service gives paired devices more access.
 
 ## Build from source
