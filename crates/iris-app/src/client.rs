@@ -797,7 +797,7 @@ fn micros(since: Instant) -> u64 {
     deprecated,
     reason = "iris hosts use ring too; its successor needs a C toolchain"
 )]
-fn ring_provider() -> Arc<CryptoProvider> {
+pub(crate) fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

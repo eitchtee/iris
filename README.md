@@ -44,6 +44,11 @@ Open `Iris-macos-arm64.dmg` from the [releases](../../releases) and drag Iris to
 needs a Mac with Apple silicon and macOS 13 or newer. Iris is not notarized, so macOS blocks it the
 first time: allow it in System Settings > Privacy & Security.
 
+## Updates
+
+Iris looks for a newer release when it starts, and **Settings > Updates** installs it. Turn off
+**Check for updates automatically** there to look only when you ask.
+
 ## Build and run
 
 Iris needs Rust 1.101 or newer.

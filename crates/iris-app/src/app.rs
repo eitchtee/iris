@@ -26,12 +26,13 @@ use crate::text_input;
 use crate::toolbar_prefs::ToolbarPrefsStore;
 use crate::tray::{self, Command, Entry, Tray};
 use crate::ui::{dot, icon, muted, navigate_focus, theme, window_frame};
+use crate::updater;
 use crate::views::devices::{ConnectRequested, DevicesView, SessionTarget};
 use crate::views::host::{status_color, HostView};
 use crate::views::host_session::HostSessionView;
 use crate::views::pairing_popup::PairingPopup;
 use crate::views::session::{session_title, SessionEnv, SessionEvent, SessionView};
-use crate::views::settings::SettingsView;
+use crate::views::settings::{SettingsView, UpdateReady};
 
 actions!(iris, [Quit, CloseWindow]);
 
@@ -64,6 +65,8 @@ pub fn run(store: Store, runtime: Handle, integrations: Integrations, minimized:
         // The settings page shows the error once the user turns it on again.
         let _ = autostart::set_enabled(true);
     }
+    // On its own thread, because the previous version may still be ending.
+    std::thread::spawn(updater::cleanup_old_binary);
     // A click on the Dock icon while no window is open.
     application.on_reopen(|cx| {
         let Some(Running(app)) = cx.try_global() else {
@@ -87,6 +90,8 @@ pub fn run(store: Store, runtime: Handle, integrations: Integrations, minimized:
                         app.show_tray(tray, received, cx);
                     }
                     app.start(minimized, cx);
+                    app.settings
+                        .update(cx, |settings, cx| settings.check_on_launch(cx));
                 });
                 cx.set_global(Running(app));
             }
@@ -281,7 +286,7 @@ struct IrisApp {
     settings: Entity<SettingsView>,
     sessions: Vec<OpenSession>,
     focus: FocusHandle,
-    _subscriptions: [Subscription; 6],
+    _subscriptions: [Subscription; 8],
 }
 
 impl IrisApp {
@@ -321,7 +326,8 @@ impl IrisApp {
         let device_name = env.device_name.clone();
         let devices = cx.new(|cx| DevicesView::new(store.clone(), discovery, cx));
         let host = cx.new(|cx| HostView::new(store.clone(), host, device_id, device_name, cx));
-        let settings = cx.new(|cx| SettingsView::new(store, env.toolbar.clone(), cx));
+        let settings =
+            cx.new(|cx| SettingsView::new(store, env.toolbar.clone(), env.runtime.clone(), cx));
         Self {
             _subscriptions: [
                 cx.subscribe(&devices, |this, _, ConnectRequested(target), cx| {
@@ -333,6 +339,19 @@ impl IrisApp {
                     this.refresh_tray(cx);
                     this.finish_quit(cx);
                     cx.notify();
+                }),
+                // The rail shows an update.
+                cx.observe(&settings, |_, _, cx| cx.notify()),
+                cx.subscribe(&settings, |this, _, UpdateReady(launch), cx| {
+                    let launch = launch.clone();
+                    // Only then are the port and the program's file free.
+                    cx.on_app_quit(move |_, _| {
+                        // The update is installed all the same, and nothing could show the error.
+                        let _ = launch.start();
+                        async {}
+                    })
+                    .detach();
+                    this.quit(cx);
                 }),
                 cx.on_window_closed({
                     let app = cx.weak_entity();
@@ -707,6 +726,7 @@ impl IrisApp {
             ))
             .children(self.open_sessions(cx))
             .child(div().flex_1())
+            .children(self.update_pill(cx))
             .child(self.host_pill(cx))
     }
 
@@ -762,6 +782,20 @@ impl IrisApp {
                 .child(muted("Open sessions").px_3())
                 .children(items)
         })
+    }
+
+    fn update_pill(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let version = self.settings.read(cx).update()?.version();
+        let text = format!("Update v{version} available");
+        Some(
+            rail_item("update", text.clone())
+                .debug_selector(|| "update".into())
+                .role(Role::Button)
+                .text_size(px(12.))
+                .child(dot(theme::ACCENT))
+                .child(div().min_w_0().truncate().child(text))
+                .on_click(cx.listener(|this, _, window, cx| this.show(Tab::Settings, window, cx))),
+        )
     }
 
     fn host_pill(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1291,6 +1325,28 @@ mod tests {
         cx.run_until_parked();
         assert!(shows(Entry::Label("Sharing: Off".into())));
         assert!(shows(desk("attic")));
+    }
+
+    #[gpui::test]
+    fn an_update_leads_to_the_settings_and_quits_once_installed(cx: &mut TestAppContext) {
+        let tray = InTray::open(true, cx);
+        let mut rail = VisualTestContext::from_window(tray.main, cx);
+        assert!(rail.debug_bounds("update").is_none());
+        let settings = tray.app.read_with(cx, |app, _| app.settings.clone());
+        let found = Ok(Some(updater::tests::update("v9.9.9")));
+        settings.update(cx, |settings, cx| settings.checked(found, false, cx));
+        cx.run_until_parked();
+        let pill = rail.debug_bounds("update").unwrap();
+        rail.simulate_click(pill.center(), Modifiers::none());
+        rail.run_until_parked();
+        assert!(rail.debug_bounds("install-update").is_some());
+
+        assert!(!tray.quitting(cx));
+        let launch = updater::Launch::new("iris-test-no-such-program", []);
+        settings.update(cx, |_, cx| cx.emit(UpdateReady(launch)));
+        cx.run_until_parked();
+        assert!(tray.quitting(cx));
+        assert_eq!(*tray.host.calls.borrow(), ["start", "stop"]);
     }
 
     #[gpui::test]

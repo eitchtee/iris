@@ -36,6 +36,9 @@ pub struct AppConfig {
     /// Whether signing in starts the app in the background, see `autostart`.
     #[serde(default)]
     pub start_on_login: bool,
+    /// Whether opening the app looks for a newer version, see `updater`.
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
 }
 
 fn default_true() -> bool {
@@ -49,6 +52,7 @@ impl Default for AppConfig {
             auto_share: false,
             close_to_tray: true,
             start_on_login: false,
+            check_for_updates: true,
         }
     }
 }
@@ -924,6 +928,7 @@ mod tests {
             auto_share: true,
             close_to_tray: false,
             start_on_login: true,
+            check_for_updates: false,
         };
         let devices = vec![device("a:1", Some(HostOs::MacOs)), device("b:2", None)];
         store.save_config(&config).unwrap();
@@ -944,6 +949,7 @@ mod tests {
             auto_share: false,
             close_to_tray: true,
             start_on_login: false,
+            check_for_updates: true,
         };
         assert_eq!(Store::at(dir.path().into()).load_config().unwrap(), old);
     }
