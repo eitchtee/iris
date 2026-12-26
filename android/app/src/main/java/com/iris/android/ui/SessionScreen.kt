@@ -1,0 +1,147 @@
+package com.iris.android.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.iris.android.IrisViewModel
+import com.iris.android.MainActivity
+import com.iris.android.session.Phase
+import com.iris.android.session.RemoteView
+import com.iris.android.session.SessionController
+import com.iris.android.session.SessionState
+import com.iris.android.session.touchModeFor
+
+@Composable
+fun SessionScreen(model: IrisViewModel, session: SessionController) {
+    val state by session.state.collectAsStateWithLifecycle()
+    val settings by model.settings.collectAsStateWithLifecycle()
+    val touchMode = touchModeFor(state.prefs, settings.touchMode, isTablet())
+    val activity = LocalActivity.current as MainActivity
+    var view by remember(session) { mutableStateOf<RemoteView?>(null) }
+    var options by remember { mutableStateOf(false) }
+    var leaving by remember { mutableStateOf(false) }
+    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    FullScreen(activity)
+    BackHandler {
+        if (state.phase == Phase.Live) leaving = true else model.endSession()
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black).imePadding()) {
+        AndroidView(
+            factory = { RemoteView(it, session).also { created -> view = created } },
+            modifier = Modifier.fillMaxSize(),
+            update = { it.update(state, touchMode) },
+        )
+        if (state.phase == Phase.Live) {
+            SessionToolbar(
+                state = state,
+                touchMode = touchMode,
+                keyboard = keyboard,
+                onDisplay = session::selectDisplay,
+                onKeyboard = { view?.toggleKeyboard(!keyboard) },
+                onTouchMode = { mode -> session.change { it.copy(touchMode = mode) } },
+                onOptions = { options = true },
+                onDisconnect = model::endSession,
+            )
+            if (keyboard) ModifierBar(session, state.softModifiers, Modifier.align(Alignment.BottomCenter))
+            state.problem?.let { Notice(it, Modifier.align(Alignment.BottomCenter)) }
+        } else {
+            Status(model, state)
+        }
+    }
+
+    DisposableEffect(view) {
+        activity.remoteView = view
+        onDispose { activity.remoteView = null }
+    }
+    if (options) SessionOptions(session, state, touchMode, onDismiss = { options = false })
+    if (leaving) {
+        AlertDialog(
+            onDismissRequest = { leaving = false },
+            title = { Text("Disconnect from ${state.hostName}?") },
+            confirmButton = { TextButton(model::endSession) { Text("Disconnect") } },
+            dismissButton = { TextButton({ leaving = false }) { Text("Stay") } },
+        )
+    }
+}
+
+/** Hides the bars of the system for as long as the session shows. */
+@Composable
+private fun FullScreen(activity: MainActivity) = DisposableEffect(activity) {
+    val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+    controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    controller.hide(WindowInsetsCompat.Type.systemBars())
+    onDispose { controller.show(WindowInsetsCompat.Type.systemBars()) }
+}
+
+@Composable
+private fun Notice(text: String, modifier: Modifier) = Surface(
+    modifier.padding(16.dp),
+    shape = RoundedCornerShape(12.dp),
+    color = Palette.Glass,
+) { Text(text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) }
+
+/** What the user waits for, or why the session is over. */
+@Composable
+private fun Status(model: IrisViewModel, state: SessionState) = Box(
+    Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.7f)),
+    contentAlignment = Alignment.Center,
+) {
+    Column(
+        Modifier.padding(24.dp).widthIn(max = 420.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        val phase = state.phase
+        val (title, detail) = when (phase) {
+            Phase.Connecting, Phase.Live -> "Connecting to ${state.hostName}" to null
+            Phase.AwaitingApproval ->
+                "Waiting for approval on ${state.hostName}" to "Check that it shows this device ID:"
+            Phase.Reconnecting -> "Reconnecting to ${state.hostName}" to null
+            is Phase.Ended -> phase.reason to null
+        }
+        if (phase !is Phase.Ended) CircularProgressIndicator()
+        Text(title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+        detail?.let { Text(it, color = Palette.Muted, textAlign = TextAlign.Center) }
+        if (phase == Phase.AwaitingApproval) {
+            Text(model.deviceId, fontFamily = FontFamily.Monospace)
+        }
+        Button(model::endSession) { Text(if (phase is Phase.Ended) "Close" else "Cancel") }
+    }
+}

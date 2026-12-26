@@ -1,0 +1,264 @@
+package com.iris.android.input
+
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+
+/** Where a finger is, in dp of the view. */
+data class Finger(val x: Float, val y: Float)
+
+enum class TouchPhase { DOWN, MOVE, UP, CANCEL }
+
+/** [fingers] are those on the screen after a finger came or left. */
+class TouchFrame(val phase: TouchPhase, val time: Long, val fingers: List<Finger>)
+
+/** Runs something later, and returns how to call that off. */
+typealias Scheduler = (delayMs: Long, action: () -> Unit) -> () -> Unit
+
+interface TouchGestures {
+    fun onTouch(frame: TouchFrame)
+}
+
+/** Movement up to this many dp is still a tap. */
+private const val SLOP = 8f
+private const val TAP_MS = 300L
+private const val DOUBLE_TAP_MS = 300L
+private const val LONG_PRESS_MS = 500L
+
+/** Fingers move this far for one notch of the wheel. */
+private const val DP_PER_NOTCH = 40f
+
+private val List<Finger>.center: Finger
+    get() = Finger(map { it.x }.average().toFloat(), map { it.y }.average().toFloat())
+
+private fun distance(a: Finger, b: Finger) = hypot(a.x - b.x, a.y - b.y)
+
+/** The picture follows the fingers, as on every touch screen. */
+private fun RemoteInput.scrollWith(from: Finger, to: Finger) =
+    mouseScroll(-(to.x - from.x) / DP_PER_NOTCH, (to.y - from.y) / DP_PER_NOTCH)
+
+/** The screen as the touchpad of a laptop. */
+class TrackpadGestures(private val pointer: RemotePointer, private val out: RemoteInput) : TouchGestures {
+    private var mostFingers = 0
+    private var startedAt = 0L
+    private var start = Finger(0f, 0f)
+    private var last = Finger(0f, 0f)
+    private var lastTime = 0L
+    private var moved = false
+    private var lastTapAt: Long? = null
+
+    /** The finger came right after a tap, so moving it drags. */
+    private var followsTap = false
+    private var dragging = false
+
+    override fun onTouch(frame: TouchFrame) {
+        when (frame.phase) {
+            TouchPhase.DOWN -> {
+                if (frame.fingers.size == 1) {
+                    startedAt = frame.time
+                    mostFingers = 0
+                    moved = false
+                    followsTap = lastTapAt?.let { frame.time - it <= DOUBLE_TAP_MS } ?: false
+                    lastTapAt = null
+                }
+                mostFingers = max(mostFingers, frame.fingers.size)
+                rebase(frame)
+            }
+            TouchPhase.MOVE -> move(frame)
+            TouchPhase.UP -> if (frame.fingers.isEmpty()) lifted(frame.time) else rebase(frame)
+            TouchPhase.CANCEL -> {
+                stopDragging()
+                mostFingers = 0
+            }
+        }
+    }
+
+    /** The middle of the fingers jumps when one comes or leaves. */
+    private fun rebase(frame: TouchFrame) {
+        start = frame.fingers.center
+        last = start
+        lastTime = frame.time
+    }
+
+    private fun move(frame: TouchFrame) {
+        // What the fingers do that stay after others have left belongs to no gesture.
+        if (frame.fingers.size != mostFingers && !dragging) return
+        val now = frame.fingers.center
+        if (!moved) {
+            if (distance(start, now) <= SLOP) return
+            moved = true
+            if (followsTap && mostFingers == 1) {
+                dragging = true
+                out.mouseButton(Buttons.LEFT, true)
+            }
+            // From here on, so that the pointer doesn't leap over the tolerance.
+            last = now
+            lastTime = frame.time
+            return
+        }
+        if (mostFingers == 1 || dragging) {
+            val (dx, dy) = now.x - last.x to now.y - last.y
+            val speed = hypot(dx, dy) / max(1L, frame.time - lastTime)
+            val gain = PIXELS_PER_DP * (SLOWEST + ACCELERATION * speed).coerceAtMost(FASTEST)
+            pointer.moveBy(dx * gain, dy * gain)
+        } else if (mostFingers == 2) {
+            out.scrollWith(last, now)
+        }
+        last = now
+        lastTime = frame.time
+    }
+
+    private fun lifted(time: Long) {
+        if (dragging) {
+            stopDragging()
+        } else if (!moved && time - startedAt <= TAP_MS) {
+            when (mostFingers) {
+                1 -> {
+                    out.click(Buttons.LEFT)
+                    lastTapAt = time
+                }
+                2 -> out.click(Buttons.RIGHT)
+                3 -> out.click(Buttons.MIDDLE)
+            }
+        }
+        mostFingers = 0
+    }
+
+    private fun stopDragging() {
+        if (dragging) out.mouseButton(Buttons.LEFT, false)
+        dragging = false
+    }
+
+    private companion object {
+        const val PIXELS_PER_DP = 1.8f
+
+        /** Precise when slow, and across the display in one swipe when fast. Speeds are in dp per ms. */
+        const val SLOWEST = 0.6f
+        const val ACCELERATION = 1.2f
+        const val FASTEST = 3.5f
+    }
+}
+
+/** Fingers touch what is under them. */
+class DirectGestures(
+    private val pointer: RemotePointer,
+    private val out: RemoteInput,
+    /** In dp, as the fingers. */
+    private val viewport: Viewport,
+    private val schedule: Scheduler,
+    private val onZoom: () -> Unit,
+) : TouchGestures {
+    private enum class State { IDLE, PRESSED, DRAGGING, TWO_FINGERS, SCROLLING, ZOOMING, DONE }
+
+    private var state = State.IDLE
+    private var start = Finger(0f, 0f)
+    private var last = Finger(0f, 0f)
+    private var startSpan = 0f
+    private var lastSpan = 0f
+    private var lastTap: Pair<Finger, Long>? = null
+    private var cancelLongPress = {}
+
+    override fun onTouch(frame: TouchFrame) {
+        when (frame.phase) {
+            TouchPhase.DOWN -> down(frame)
+            TouchPhase.MOVE -> move(frame)
+            TouchPhase.UP -> up(frame)
+            TouchPhase.CANCEL -> {
+                cancelLongPress()
+                if (state == State.DRAGGING) out.mouseButton(Buttons.LEFT, false)
+                state = State.IDLE
+            }
+        }
+    }
+
+    private fun down(frame: TouchFrame) {
+        if (frame.fingers.size == 1) {
+            start = frame.fingers[0]
+            state = State.PRESSED
+            cancelLongPress = schedule(LONG_PRESS_MS) {
+                if (state == State.PRESSED) {
+                    state = State.DONE
+                    point(start)
+                    out.click(Buttons.RIGHT)
+                }
+            }
+        } else if (state == State.PRESSED) {
+            cancelLongPress()
+            state = State.TWO_FINGERS
+            start = frame.fingers.center
+            startSpan = span(frame)
+        }
+    }
+
+    private fun move(frame: TouchFrame) {
+        val now = frame.fingers.center
+        when (state) {
+            State.PRESSED -> if (distance(start, now) > SLOP) {
+                cancelLongPress()
+                state = State.DRAGGING
+                point(start)
+                out.mouseButton(Buttons.LEFT, true)
+                point(now)
+            }
+            State.DRAGGING -> point(frame.fingers[0])
+            State.TWO_FINGERS -> if (frame.fingers.size >= 2) {
+                val stretched = abs(span(frame) - startSpan)
+                val travelled = distance(start, now)
+                if (max(stretched, travelled) > SLOP) {
+                    state = if (stretched > travelled) State.ZOOMING else State.SCROLLING
+                    // The wheel turns what is under the pointer.
+                    if (state == State.SCROLLING) point(start)
+                }
+                last = now
+                lastSpan = span(frame)
+            }
+            State.SCROLLING -> if (frame.fingers.size >= 2) {
+                out.scrollWith(last, now)
+                last = now
+            }
+            State.ZOOMING -> if (frame.fingers.size >= 2) {
+                val span = span(frame)
+                viewport.pinch(span / max(1f, lastSpan), last.x, last.y, now.x - last.x, now.y - last.y)
+                onZoom()
+                last = now
+                lastSpan = span
+            }
+            State.IDLE, State.DONE -> {}
+        }
+    }
+
+    private fun up(frame: TouchFrame) {
+        if (frame.fingers.isNotEmpty()) {
+            when (state) {
+                // The finger that stays would make the picture jump.
+                State.TWO_FINGERS, State.SCROLLING, State.ZOOMING -> state = State.DONE
+                State.DRAGGING -> {
+                    out.mouseButton(Buttons.LEFT, false)
+                    state = State.DONE
+                }
+                else -> {}
+            }
+            return
+        }
+        cancelLongPress()
+        when (state) {
+            State.PRESSED -> {
+                // Fingers miss by more than hosts allow for a double click.
+                val again = lastTap?.takeIf { (at, time) ->
+                    frame.time - time <= DOUBLE_TAP_MS && distance(at, start) <= 3 * SLOP
+                }
+                val at = again?.first ?: start
+                point(at)
+                out.click(Buttons.LEFT)
+                lastTap = at to frame.time
+            }
+            State.DRAGGING -> out.mouseButton(Buttons.LEFT, false)
+            else -> {}
+        }
+        state = State.IDLE
+    }
+
+    private fun point(at: Finger) = pointer.moveTo(viewport.remoteX(at.x), viewport.remoteY(at.y))
+
+    private fun span(frame: TouchFrame) = distance(frame.fingers[0], frame.fingers[1])
+}
