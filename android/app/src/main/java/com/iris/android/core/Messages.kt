@@ -188,6 +188,7 @@ object Capabilities {
     const val GAME_MODE = 1 shl 0
     const val AUTO_FOLLOW = 1 shl 2
     const val CLIPBOARD = 1 shl 3
+    const val FILE_TRANSFER = 1 shl 4
     const val REMOTE_UNLOCK_SAS = 1 shl 5
     const val HOST_AUDIO_MUTE = 1 shl 10
     const val HOST_CURSOR = 1 shl 11

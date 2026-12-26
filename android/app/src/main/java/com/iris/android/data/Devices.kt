@@ -66,6 +66,9 @@ data class HostSessionPrefs(
     val hostAudioMuted: Boolean = false,
     val keepClientAwake: Boolean = true,
     val keepHostAwake: Boolean = true,
+    val showStats: Boolean = false,
+    /** For touch as a trackpad, and for mice. 1 leaves mice to Android. */
+    val pointerSensitivity: Float = 1f,
 )
 
 /** A host that has accepted this device. Its certificate identifies it. */

@@ -14,6 +14,7 @@ import com.iris.android.data.NearbyHost
 import com.iris.android.data.SavedDevice
 import com.iris.android.data.Store
 import com.iris.android.data.TouchMode
+import com.iris.android.data.Updater
 import com.iris.android.data.candidates
 import com.iris.android.data.nearbyHosts
 import com.iris.android.data.resolveTyped
@@ -30,6 +31,7 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
     val deviceId: String = IrisCore.initIdentity(application.filesDir.path)
     val devices: StateFlow<List<SavedDevice>> = store.devices.value
     val settings = store.settings.value
+    val updater = Updater(application, viewModelScope)
 
     /** Looked for only while the screen shows. */
     val nearby: StateFlow<List<NearbyHost>> = nearbyHosts(application, deviceId)
@@ -37,6 +39,10 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
 
     private val mutableSession = MutableStateFlow<SessionController?>(null)
     val session: StateFlow<SessionController?> = mutableSession
+
+    init {
+        if (settings.value.checkForUpdates) updater.check(quiet = true)
+    }
 
     /** Returns whether it is an address at all. */
     fun connect(input: String): Boolean {
@@ -101,6 +107,8 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
         store.devices.update { list -> list.filter { it.certSha256 != device.certSha256 } }
 
     fun setTouchMode(mode: TouchMode) = store.settings.update { it.copy(touchMode = mode) }
+
+    fun setCheckForUpdates(on: Boolean) = store.settings.update { it.copy(checkForUpdates = on) }
 
     override fun onCleared() = endSession()
 

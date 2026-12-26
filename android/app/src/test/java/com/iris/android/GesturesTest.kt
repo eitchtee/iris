@@ -80,6 +80,48 @@ class GesturesTest {
     }
 
     @Test
+    fun `the sensitivity scales movement but not positions`() {
+        pointer.width = 1000
+        for (sensitivity in listOf(0.5f, 1f, 2.5f)) {
+            pointer.sensitivity = sensitivity
+            pointer.game = false
+            pointer.moveTo(0.1f, 0.5f)
+            assertEquals(0.1f, pointer.x, 0f)
+            pointer.moveBy(100f, 0f)
+            assertEquals(0.1f + 0.1f * sensitivity, pointer.x, 0.001f)
+            out.take()
+            pointer.game = true
+            pointer.moveBy(100f, -20f)
+            assertEquals(listOf("relative ${(100 * sensitivity).toInt()} ${(-20 * sensitivity).toInt()}"), out.take())
+        }
+    }
+
+    @Test
+    fun `two fingers on a captured touchpad scroll or zoom, and pressing it is no tap`() {
+        val pad = TrackpadGestures(pointer, out, viewport, hardware = true) { zooms++ }
+        pad.touch(DOWN, 0, 100 to 100)
+        pad.touch(DOWN, 10, 100 to 100, 200 to 100)
+        pad.touch(MOVE, 20, 100 to 110, 200 to 110)
+        pad.touch(MOVE, 30, 100 to 150, 200 to 150)
+        pad.touch(UP, 40)
+        assertEquals(listOf("scroll 0.00 1.00"), out.take().map { it.replace("-0.00", "0.00") })
+        assertEquals(1f, viewport.zoom)
+
+        pad.touch(DOWN, 1000, 100 to 100)
+        pad.touch(DOWN, 1010, 100 to 100, 200 to 100)
+        pad.touch(MOVE, 1020, 90 to 100, 210 to 100)
+        pad.touch(MOVE, 1030, 30 to 100, 270 to 100)
+        pad.touch(UP, 1040)
+        assertEquals(2f, viewport.zoom, 0.01f)
+        assertEquals(emptyList<String>(), out.take())
+
+        pad.touch(DOWN, 2000, 100 to 100)
+        pad.pressed()
+        pad.touch(UP, 2050)
+        assertEquals(emptyList<String>(), out.take())
+    }
+
+    @Test
     fun `a tap and a drag drag, and a cancelled drag lets go`() {
         trackpad.tap(0, 10 to 10)
         out.take()

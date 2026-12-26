@@ -7,7 +7,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -38,8 +40,10 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import com.iris.android.IrisViewModel
 import com.iris.android.MainActivity
+import com.iris.android.session.FileBrowser
 import com.iris.android.session.Phase
 import com.iris.android.session.RemoteView
 import com.iris.android.session.SessionController
@@ -53,6 +57,8 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
     val touchMode = touchModeFor(state.prefs, settings.touchMode, isTablet())
     val activity = LocalActivity.current as MainActivity
     var view by remember(session) { mutableStateOf<RemoteView?>(null) }
+    val files = remember(session) { FileBrowser(activity.applicationContext, model.viewModelScope) }
+    var browsing by remember { mutableStateOf(false) }
     var options by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -76,11 +82,15 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
                 onDisplay = session::selectDisplay,
                 onKeyboard = { view?.toggleKeyboard(!keyboard) },
                 onTouchMode = { mode -> session.change { it.copy(touchMode = mode) } },
+                onFiles = { browsing = true },
                 onOptions = { options = true },
                 onDisconnect = model::endSession,
             )
-            if (keyboard) ModifierBar(session, state.softModifiers, Modifier.align(Alignment.BottomCenter))
-            state.problem?.let { Notice(it, Modifier.align(Alignment.BottomCenter)) }
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+                if (state.prefs.showStats) streamDetails(state)?.let { StatsHud(it) }
+                state.problem?.let { Notice(it, Modifier.align(Alignment.CenterHorizontally)) }
+                if (keyboard) ModifierBar(session, state.softModifiers, Modifier.align(Alignment.CenterHorizontally))
+            }
         } else {
             Status(model, state)
         }
@@ -90,6 +100,7 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
         activity.remoteView = view
         onDispose { activity.remoteView = null }
     }
+    if (browsing) FilesSheet(files, onDismiss = { browsing = false })
     if (options) SessionOptions(session, state, touchMode, onDismiss = { options = false })
     if (leaving) {
         AlertDialog(
@@ -109,6 +120,18 @@ private fun FullScreen(activity: MainActivity) = DisposableEffect(activity) {
     controller.hide(WindowInsetsCompat.Type.systemBars())
     onDispose { controller.show(WindowInsetsCompat.Type.systemBars()) }
 }
+
+/** Not a Surface, which would keep touches from the remote screen. */
+@Composable
+private fun StatsHud(text: String) = Text(
+    text,
+    Modifier
+        .displayCutoutPadding()
+        .padding(8.dp)
+        .background(Palette.Glass.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+        .padding(horizontal = 10.dp, vertical = 4.dp),
+    style = MaterialTheme.typography.labelSmall,
+)
 
 @Composable
 private fun Notice(text: String, modifier: Modifier) = Surface(
