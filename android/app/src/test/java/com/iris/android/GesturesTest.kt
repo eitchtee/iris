@@ -3,6 +3,7 @@ package com.iris.android
 import com.iris.android.input.DirectGestures
 import com.iris.android.input.Finger
 import com.iris.android.input.RemotePointer
+import com.iris.android.input.Scheduler
 import com.iris.android.input.TouchFrame
 import com.iris.android.input.TouchGestures
 import com.iris.android.input.TouchPhase
@@ -31,13 +32,14 @@ class GesturesTest {
     /** A display of 1000x500 in a view of the same shape. */
     private val viewport = Viewport().apply { resize(1000f, 500f, 2000, 1000) }
     private var zooms = 0
-    private val trackpad = TrackpadGestures(pointer, out, viewport) { zooms++ }
-    private val touchpad = TouchpadGestures(pointer, out, viewport) { zooms++ }
-    private var longPress: (() -> Unit)? = null
-    private val direct = DirectGestures(pointer, out, viewport, { _, action ->
-        longPress = action
-        { longPress = null }
-    }, {})
+    private val scheduled = mutableListOf<() -> Unit>()
+    private val schedule: Scheduler = { _, action ->
+        scheduled += action
+        { scheduled -= action }
+    }
+    private val trackpad = TrackpadGestures(pointer, out, viewport, schedule) { zooms++ }
+    private val touchpad = TouchpadGestures(pointer, out, viewport, schedule) { zooms++ }
+    private val direct = DirectGestures(pointer, out, viewport, schedule, {})
 
     private fun TouchGestures.touch(phase: TouchPhase, time: Long, vararg fingers: Pair<Int, Int>) =
         onTouch(TouchFrame(phase, time, fingers.map { (x, y) -> Finger(x.toFloat(), y.toFloat()) }))
@@ -80,6 +82,24 @@ class GesturesTest {
     }
 
     @Test
+    fun `the trackpad moves the pointer as fast on the screen at any zoom`() {
+        fun swipe(time: Long): Float {
+            pointer.moveTo(0f, 0.5f)
+            trackpad.touch(DOWN, time, 200 to 200)
+            trackpad.touch(MOVE, time + 10, 210 to 200)
+            trackpad.touch(MOVE, time + 20, 250 to 200)
+            trackpad.touch(UP, time + 30)
+            return pointer.x
+        }
+        val zoomedOut = swipe(0)
+        viewport.pinch(3f, 500f, 250f, 0f, 0f)
+        assertEquals(3f, viewport.zoom)
+        val zoomedIn = swipe(1000)
+        assertTrue(zoomedOut > 0)
+        assertEquals(zoomedOut / 3, zoomedIn, 0.0001f)
+    }
+
+    @Test
     fun `the sensitivity scales movement but not positions`() {
         pointer.width = 1000
         for (sensitivity in listOf(0.5f, 1f, 2.5f)) {
@@ -98,13 +118,13 @@ class GesturesTest {
 
     @Test
     fun `two fingers on a captured touchpad scroll or zoom, and pressing it is no tap`() {
-        val pad = TrackpadGestures(pointer, out, viewport, hardware = true) { zooms++ }
+        val pad = TrackpadGestures(pointer, out, viewport, schedule, hardware = true) { zooms++ }
         pad.touch(DOWN, 0, 100 to 100)
         pad.touch(DOWN, 10, 100 to 100, 200 to 100)
         pad.touch(MOVE, 20, 100 to 110, 200 to 110)
         pad.touch(MOVE, 30, 100 to 150, 200 to 150)
         pad.touch(UP, 40)
-        assertEquals(listOf("scroll 0.00 1.00"), out.take().map { it.replace("-0.00", "0.00") })
+        assertEquals(listOf("scroll 0.00 2.22"), out.take().map { it.replace("-0.00", "0.00") })
         assertEquals(1f, viewport.zoom)
 
         pad.touch(DOWN, 1000, 100 to 100)
@@ -150,7 +170,7 @@ class GesturesTest {
         trackpad.touch(MOVE, 30, 100 to 150, 200 to 150, 300 to 150)
         trackpad.touch(MOVE, 40, 140 to 150, 240 to 150, 340 to 150)
         // The picture follows the fingers: down is wheel up, and right is wheel left.
-        assertEquals(listOf("scroll 0.00 1.00", "scroll -1.00 0.00"), out.take().map { it.replace("-0.00", "0.00") })
+        assertEquals(listOf("scroll 0.00 2.22", "scroll -2.22 0.00"), out.take().map { it.replace("-0.00", "0.00") })
         trackpad.touch(UP, 50, 140 to 150, 240 to 150)
         trackpad.touch(MOVE, 60, 140 to 150, 440 to 350)
         trackpad.touch(UP, 70, 140 to 150)
@@ -219,7 +239,7 @@ class GesturesTest {
     @Test
     fun `a long press is a right click and nothing else`() {
         direct.touch(DOWN, 0, 500 to 250)
-        longPress!!()
+        scheduled.removeAt(0)()
         assertEquals(listOf("move 0.50 0.50") + RIGHT_CLICK, out.take())
         direct.touch(MOVE, 600, 700 to 250)
         direct.touch(UP, 700)
@@ -227,7 +247,7 @@ class GesturesTest {
 
         direct.touch(DOWN, 1000, 500 to 250)
         direct.touch(MOVE, 1010, 600 to 250)
-        assertEquals(null, longPress)
+        assertTrue(scheduled.isEmpty())
     }
 
     @Test
@@ -245,7 +265,7 @@ class GesturesTest {
         direct.touch(UP, 60, 300 to 310)
         direct.touch(UP, 70)
         val scrolled = out.take().map { it.replace("-0.00", "0.00") }
-        assertEquals(listOf("move 0.50 0.50", "scroll 0.00 1.00", "scroll 0.00 0.00"), scrolled)
+        assertEquals(listOf("move 0.50 0.50", "scroll 0.00 2.22", "scroll 0.00 0.00"), scrolled)
         assertEquals(1f, viewport.zoom)
 
         direct.touch(DOWN, 1000, 400 to 250)
@@ -278,8 +298,10 @@ class GesturesTest {
         at: Pair<Int, Int> = 500 to 250,
         scrolled: Pair<Int, Int> = 0 to 0,
         scale: Float = 0f,
+        time: Long = 0,
     ) = touchpad.onTouch(
         phase,
+        time,
         gesture,
         Finger(at.first.toFloat(), at.second.toFloat()),
         Finger(scrolled.first.toFloat(), scrolled.second.toFloat()),
@@ -297,7 +319,7 @@ class GesturesTest {
         assertTrue(touchpad(MOVE, SCROLL, at = 540 to 310))
         assertTrue(touchpad(UP, SCROLL, at = 540 to 310))
         assertEquals(
-            listOf("scroll 0.00 1.00", "scroll -1.00 0.00", "scroll 0.00 0.50"),
+            listOf("scroll 0.00 2.22", "scroll -2.22 0.00", "scroll 0.00 1.11"),
             out.take().map { it.replace("-0.00", "0.00") },
         )
     }
@@ -328,6 +350,107 @@ class GesturesTest {
         touchpad(UP, PINCH)
         assertEquals(2f, viewport.zoom, 0.01f)
         assertEquals(1, zooms)
+        assertEquals(emptyList<String>(), out.take())
+    }
+
+    /** Runs one tick, and returns how far up the wheel turned. */
+    private fun tick(): Float {
+        scheduled.removeAt(0)()
+        return out.take().single().substringAfterLast(' ').toFloat()
+    }
+
+    private fun assertCoasts(first: Float) {
+        val ticks = mutableListOf<Float>()
+        while (scheduled.isNotEmpty()) ticks += tick()
+        assertEquals(first, ticks.first(), 0.01f)
+        assertEquals(first * 0.88f, ticks[1], 0.01f)
+        assertTrue("$ticks", ticks.zipWithNext().all { (before, after) -> after <= before })
+        assertEquals(0.03f, ticks.last(), 0.01f)
+        assertTrue("${ticks.size}", ticks.size <= 75)
+    }
+
+    /** Three fingers move down by [step] dp every 10 ms, and leave one after the other after [pause]. */
+    private fun TouchGestures.flick(time: Long, step: Int, pause: Long = 5) {
+        fun row(y: Int) = arrayOf(100 to y, 200 to y, 300 to y)
+        for (count in 1..3) touch(DOWN, time, *row(100).take(count).toTypedArray())
+        touch(MOVE, time + 10, *row(110))
+        for (count in 1..5) touch(MOVE, time + 10 + 10 * count, *row(110 + step * count))
+        val end = time + 60 + pause
+        for (count in 2 downTo 0) touch(UP, end + 10 * (2 - count), *row(110 + step * 5).take(count).toTypedArray())
+    }
+
+    @Test
+    fun `a flick of three fingers goes on scrolling and slows to a stop`() {
+        for (gestures in listOf(trackpad, direct)) {
+            gestures.flick(0, step = 18)
+            out.take()
+            // One notch every 10 ms.
+            assertCoasts(first = 1.6f)
+        }
+    }
+
+    @Test
+    fun `fingers that rest before they leave, or move slowly, scroll no further`() {
+        for (gestures in listOf(trackpad, direct)) {
+            gestures.flick(0, step = 18, pause = 130)
+            assertTrue(scheduled.isEmpty())
+            gestures.flick(1000, step = 1)
+            assertTrue(scheduled.isEmpty())
+        }
+        // Fingers that rest still tremble.
+        trackpad.touch(DOWN, 2000, 100 to 100)
+        trackpad.touch(DOWN, 2000, 100 to 100, 200 to 100)
+        trackpad.touch(DOWN, 2000, 100 to 100, 200 to 100, 300 to 100)
+        trackpad.touch(MOVE, 2010, 100 to 120, 200 to 120, 300 to 120)
+        trackpad.touch(MOVE, 2020, 100 to 200, 200 to 200, 300 to 200)
+        trackpad.touch(MOVE, 2150, 100 to 201, 200 to 201, 300 to 201)
+        trackpad.touch(UP, 2160)
+        assertTrue(scheduled.isEmpty())
+    }
+
+    @Test
+    fun `a touch, a cancel and the view end the momentum at once`() {
+        for (gestures in listOf(trackpad, direct)) {
+            val ends = listOf<() -> Unit>(
+                { gestures.touch(DOWN, 200, 500 to 250) },
+                { gestures.touch(CANCEL, 200) },
+                { gestures.stopMomentum() },
+            )
+            for (end in ends) {
+                gestures.flick(0, step = 18)
+                out.take()
+                val coasting = scheduled.single()
+                assertTrue(tick() > 0)
+                assertFalse(coasting in scheduled)
+                val next = scheduled.single()
+                end()
+                assertFalse(next in scheduled)
+                assertEquals(emptyList<String>(), out.take())
+                gestures.touch(CANCEL, 300)
+            }
+        }
+    }
+
+    @Test
+    fun `a flick on a hardware touchpad goes on until the next event`() {
+        fun flick(pause: Long = 5) {
+            touchpad(DOWN, SCROLL, time = 0)
+            for (time in 10L..50L step 10) touchpad(MOVE, SCROLL, scrolled = 0 to -18, time = time)
+            touchpad(UP, SCROLL, time = 50 + pause)
+            out.take()
+        }
+        flick()
+        assertCoasts(first = 1.6f)
+
+        flick(pause = 130)
+        assertTrue(scheduled.isEmpty())
+
+        for ((phase, gesture) in listOf(DOWN to SCROLL, DOWN to null, MOVE to null, CANCEL to null)) {
+            flick()
+            assertTrue(tick() > 0)
+            touchpad(phase, gesture, time = 100)
+            assertTrue(scheduled.isEmpty())
+        }
         assertEquals(emptyList<String>(), out.take())
     }
 

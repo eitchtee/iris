@@ -47,10 +47,10 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     /** In dp. */
     private val viewport = Viewport()
 
-    private val trackpad = TrackpadGestures(session.pointer, CoreInput, viewport, onZoom = ::place)
-    private val capturedPad = TrackpadGestures(session.pointer, CoreInput, viewport, hardware = true, onZoom = ::place)
+    private val trackpad = TrackpadGestures(session.pointer, CoreInput, viewport, ::schedule, onZoom = ::place)
+    private val capturedPad = TrackpadGestures(session.pointer, CoreInput, viewport, ::schedule, hardware = true, onZoom = ::place)
     private val direct = DirectGestures(session.pointer, CoreInput, viewport, ::schedule, ::place)
-    private val touchpad = TouchpadGestures(session.pointer, CoreInput, viewport, ::place)
+    private val touchpad = TouchpadGestures(session.pointer, CoreInput, viewport, ::schedule, ::place)
     private val palm = PalmRejection()
     private val stylus = StylusInput(session.pointer, CoreInput)
     private val mouse = MouseButtons(CoreInput)
@@ -89,6 +89,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     }
 
     fun update(state: SessionState, touchMode: TouchMode) {
+        if (state.phase != Phase.Live || touchMode != this.touchMode || state.gameMode != gameMode) stopMomentum()
         this.touchMode = touchMode
         val wasLive = live
         live = state.phase == Phase.Live
@@ -121,6 +122,20 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         val runnable = Runnable(action)
         main.postDelayed(runnable, delayMs)
         return { main.removeCallbacks(runnable) }
+    }
+
+    private fun stopMomentum() {
+        trackpad.stopMomentum()
+        capturedPad.stopMomentum()
+        direct.stopMomentum()
+        touchpad.stopMomentum()
+    }
+
+    /** Whichever device scrolled last, any other that is used now ends it. */
+    private fun stopMomentumOn(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_SCROLL -> stopMomentum()
+        }
     }
 
     // Layout
@@ -180,6 +195,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
 
     private fun pointerEvent(event: MotionEvent): Boolean {
         if (!live) return true
+        stopMomentumOn(event)
         if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
             wheel(event)
             return true
@@ -200,6 +216,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     }
 
     private fun stylusEvent(event: MotionEvent, index: Int) {
+        stopMomentum()
         // The hand was there first.
         touching?.onTouch(TouchFrame(TouchPhase.CANCEL, event.eventTime, emptyList()))
         touching = null
@@ -283,6 +300,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         }
         return touchpad.onTouch(
             phase,
+            event.eventTime,
             gesture,
             at = Finger(event.x / density, event.y / density),
             scrolled = Finger(scrollX / density, scrollY / density),
@@ -322,6 +340,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
 
     override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
         if (!live) return true
+        stopMomentumOn(event)
         if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
             wheel(event)
             return true
@@ -349,6 +368,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     }
 
     override fun onDetachedFromWindow() {
+        stopMomentum()
         // The window would keep the pointer after the session.
         releasePointerCapture()
         super.onDetachedFromWindow()
@@ -358,6 +378,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         super.onWindowFocusChanged(hasWindowFocus)
         session.focusChanged(hasWindowFocus)
         if (!hasWindowFocus) {
+            stopMomentum()
             // The host has let go of the buttons with the keys.
             mouse.forget()
             stylus.cancel()
@@ -375,6 +396,8 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         // Some mice send Back for their buttons, which are handled as buttons.
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) return true
         if (!live) return false
+        // With Ctrl, what is left of it would zoom.
+        if (event.action == KeyEvent.ACTION_DOWN) stopMomentum()
         val escapes = event.keyCode == KeyEvent.KEYCODE_G && event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
         if (wantsCapture && escapes) {
             if (event.action == KeyEvent.ACTION_DOWN) {

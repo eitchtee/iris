@@ -17,6 +17,9 @@ typealias Scheduler = (delayMs: Long, action: () -> Unit) -> () -> Unit
 
 interface TouchGestures {
     fun onTouch(frame: TouchFrame)
+
+    /** Ends what goes on after the fingers have left. */
+    fun stopMomentum()
 }
 
 /** Movement up to this many dp is still a tap. */
@@ -26,7 +29,7 @@ private const val DOUBLE_TAP_MS = 300L
 private const val LONG_PRESS_MS = 500L
 
 /** Fingers move this far for one notch of the wheel. */
-private const val DP_PER_NOTCH = 40f
+private const val DP_PER_NOTCH = 18f
 
 private val List<Finger>.center: Finger
     get() = Finger(map { it.x }.average().toFloat(), map { it.y }.average().toFloat())
@@ -37,10 +40,6 @@ private fun distance(a: Finger, b: Finger) = hypot(a.x - b.x, a.y - b.y)
 private val List<Finger>.span: Float
     get() = distance(this[0], this[1])
 
-/** The picture follows the fingers, as on every touch screen. */
-private fun RemoteInput.scrollWith(from: Finger, to: Finger) =
-    mouseScroll(-(to.x - from.x) / DP_PER_NOTCH, (to.y - from.y) / DP_PER_NOTCH)
-
 /** What is between the fingers stays there. */
 private fun Viewport.pinchWith(from: Finger, to: Finger, fromSpan: Float, toSpan: Float) =
     pinch(toSpan / max(1f, fromSpan), from.x, from.y, to.x - from.x, to.y - from.y)
@@ -49,16 +48,78 @@ private fun Viewport.pinchWith(from: Finger, to: Finger, fromSpan: Float, toSpan
 private fun Viewport.pinchAt(pointer: RemotePointer, scale: Float) =
     pinch(scale, left + pointer.x * width, top + pointer.y * height, 0f, 0f)
 
+/** Scrolls with the fingers, and slows down smoothly once they have left. */
+private class ScrollMomentum(private val out: RemoteInput, private val schedule: Scheduler) {
+    /** In notches since the sample before. */
+    private class Sample(val time: Long, val dx: Float, val dy: Float)
+
+    private val samples = ArrayDeque<Sample>()
+    private var cancelTick = {}
+
+    /** The fingers start to scroll here, without having scrolled yet. */
+    fun begin(time: Long) {
+        stop()
+        samples += Sample(time, 0f, 0f)
+    }
+
+    /** The picture follows the fingers, as on every touch screen. */
+    fun scroll(from: Finger, to: Finger, time: Long) {
+        val sample = Sample(time, -(to.x - from.x) / DP_PER_NOTCH, (to.y - from.y) / DP_PER_NOTCH)
+        samples += sample
+        while (time - samples.first().time > WINDOW_MS) samples.removeFirst()
+        out.mouseScroll(sample.dx, sample.dy)
+    }
+
+    /** The last finger left. Goes on only if they were still moving. */
+    fun release(time: Long) {
+        val recent = samples.toList()
+        stop()
+        if (recent.size < 2 || time - recent.last().time > WINDOW_MS) return
+        // The first one tells only when the others began. Samples can come in bursts, hence at least a tick.
+        val ticks = max(TICK_MS, recent.last().time - recent.first().time) / TICK_MS.toFloat()
+        val dx = recent.drop(1).sumOf { it.dx.toDouble() }.toFloat() / ticks
+        val dy = recent.drop(1).sumOf { it.dy.toDouble() }.toFloat() / ticks
+        if (hypot(dx, dy) >= START_SPEED) coast(dx, dy, MAX_TICKS)
+    }
+
+    fun stop() {
+        cancelTick()
+        cancelTick = {}
+        samples.clear()
+    }
+
+    private fun coast(dx: Float, dy: Float, ticksLeft: Int) {
+        if (ticksLeft == 0 || hypot(dx, dy) < STOP_SPEED) return
+        cancelTick = schedule(TICK_MS) {
+            out.mouseScroll(dx, dy)
+            coast(dx * FRICTION, dy * FRICTION, ticksLeft - 1)
+        }
+    }
+
+    private companion object {
+        const val WINDOW_MS = 100L
+        const val TICK_MS = 16L
+        const val MAX_TICKS = 75
+        const val FRICTION = 0.88f
+
+        /** Speeds are in notches per tick. */
+        const val START_SPEED = 0.16f
+        const val STOP_SPEED = 0.03f
+    }
+}
+
 /** The screen as the touchpad of a laptop. */
 class TrackpadGestures(
     private val pointer: RemotePointer,
     private val out: RemoteInput,
     /** In dp, as the fingers. */
     private val viewport: Viewport,
+    schedule: Scheduler,
     /** A real touchpad, where two fingers scroll or zoom. On the screen they zoom and pan. */
     private val hardware: Boolean = false,
     private val onZoom: () -> Unit,
 ) : TouchGestures {
+    private val momentum = ScrollMomentum(out, schedule)
     private var mostFingers = 0
     private var startedAt = 0L
     private var start = Finger(0f, 0f)
@@ -76,6 +137,7 @@ class TrackpadGestures(
     override fun onTouch(frame: TouchFrame) {
         when (frame.phase) {
             TouchPhase.DOWN -> {
+                momentum.stop()
                 if (frame.fingers.size == 1) {
                     startedAt = frame.time
                     mostFingers = 0
@@ -90,6 +152,7 @@ class TrackpadGestures(
             TouchPhase.MOVE -> move(frame)
             TouchPhase.UP -> if (frame.fingers.isEmpty()) lifted(frame.time) else rebase(frame)
             TouchPhase.CANCEL -> {
+                momentum.stop()
                 stopDragging()
                 mostFingers = 0
             }
@@ -99,7 +162,10 @@ class TrackpadGestures(
     /** The pad itself was pressed, so lifting the fingers is no tap. */
     fun pressed() {
         moved = true
+        momentum.stop()
     }
+
+    override fun stopMomentum() = momentum.stop()
 
     /** The middle of the fingers jumps when one comes or leaves. */
     private fun rebase(frame: TouchFrame) {
@@ -126,26 +192,28 @@ class TrackpadGestures(
             last = now
             lastSpan = span
             lastTime = frame.time
+            momentum.begin(frame.time)
             return
         }
         when {
             mostFingers == 1 || dragging -> {
                 val (dx, dy) = now.x - last.x to now.y - last.y
                 val speed = hypot(dx, dy) / max(1L, frame.time - lastTime)
-                val gain = PIXELS_PER_DP * (SLOWEST + ACCELERATION * speed).coerceAtMost(FASTEST)
+                // As fast on the screen whatever the zoom, and so more precise when zoomed in.
+                val gain = PIXELS_PER_DP * (SLOWEST + ACCELERATION * speed).coerceAtMost(FASTEST) / viewport.zoom
                 pointer.moveBy(dx * gain, dy * gain)
             }
             mostFingers == 2 && hardware -> if (zooms) {
                 viewport.pinchAt(pointer, span / max(1f, lastSpan))
                 onZoom()
             } else {
-                out.scrollWith(last, now)
+                momentum.scroll(last, now, frame.time)
             }
             mostFingers == 2 -> {
                 viewport.pinchWith(last, now, lastSpan, span)
                 onZoom()
             }
-            mostFingers == 3 -> out.scrollWith(last, now)
+            mostFingers == 3 -> momentum.scroll(last, now, frame.time)
         }
         last = now
         lastSpan = span
@@ -165,6 +233,7 @@ class TrackpadGestures(
                 3 -> out.click(Buttons.MIDDLE)
             }
         }
+        momentum.release(time)
         mostFingers = 0
     }
 
@@ -174,7 +243,7 @@ class TrackpadGestures(
     }
 
     private companion object {
-        const val PIXELS_PER_DP = 1.8f
+        const val PIXELS_PER_DP = 2.6f
 
         /** Precise when slow, and across the display in one swipe when fast. Speeds are in dp per ms. */
         const val SLOWEST = 0.6f
@@ -192,8 +261,10 @@ class TouchpadGestures(
     private val out: RemoteInput,
     /** In dp. */
     private val viewport: Viewport,
+    schedule: Scheduler,
     private val onZoom: () -> Unit,
 ) {
+    private val momentum = ScrollMomentum(out, schedule)
     private var active: TouchpadGesture? = null
     private var last = Finger(0f, 0f)
 
@@ -201,8 +272,16 @@ class TouchpadGestures(
      * Returns whether the event belongs to a gesture. [scrolled] is in dp and against the movement of
      * the fingers, and [scale] is 0 when unknown. Both are since the last event.
      */
-    fun onTouch(phase: TouchPhase, gesture: TouchpadGesture?, at: Finger, scrolled: Finger, scale: Float): Boolean {
+    fun onTouch(
+        phase: TouchPhase,
+        time: Long,
+        gesture: TouchpadGesture?,
+        at: Finger,
+        scrolled: Finger,
+        scale: Float,
+    ): Boolean {
         if (phase == TouchPhase.DOWN || active == null) {
+            momentum.stop()
             active = gesture
             last = at
         }
@@ -210,20 +289,29 @@ class TouchpadGestures(
         when (phase) {
             TouchPhase.MOVE -> when (current) {
                 TouchpadGesture.SCROLL -> when {
-                    scrolled.x != 0f || scrolled.y != 0f -> out.scrollWith(scrolled, Finger(0f, 0f))
-                    at != last -> out.scrollWith(last, at)
+                    scrolled.x != 0f || scrolled.y != 0f -> momentum.scroll(scrolled, Finger(0f, 0f), time)
+                    at != last -> momentum.scroll(last, at, time)
                 }
                 TouchpadGesture.PINCH -> if (scale > 0) {
                     viewport.pinchAt(pointer, scale)
                     onZoom()
                 }
             }
-            TouchPhase.UP, TouchPhase.CANCEL -> active = null
+            TouchPhase.UP -> {
+                active = null
+                momentum.release(time)
+            }
+            TouchPhase.CANCEL -> {
+                active = null
+                momentum.stop()
+            }
             TouchPhase.DOWN -> {}
         }
         last = at
         return true
     }
+
+    fun stopMomentum() = momentum.stop()
 }
 
 /** Fingers touch what is under them. */
@@ -237,6 +325,7 @@ class DirectGestures(
 ) : TouchGestures {
     private enum class State { IDLE, PRESSED, DRAGGING, SEVERAL_FINGERS, SCROLLING, ZOOMING, DONE }
 
+    private val momentum = ScrollMomentum(out, schedule)
     private var state = State.IDLE
     private var start = Finger(0f, 0f)
     private var last = Finger(0f, 0f)
@@ -251,6 +340,7 @@ class DirectGestures(
             TouchPhase.MOVE -> move(frame)
             TouchPhase.UP -> up(frame)
             TouchPhase.CANCEL -> {
+                momentum.stop()
                 cancelLongPress()
                 if (state == State.DRAGGING) out.mouseButton(Buttons.LEFT, false)
                 state = State.IDLE
@@ -258,7 +348,10 @@ class DirectGestures(
         }
     }
 
+    override fun stopMomentum() = momentum.stop()
+
     private fun down(frame: TouchFrame) {
+        momentum.stop()
         if (frame.fingers.size == 1) {
             start = frame.fingers[0]
             state = State.PRESSED
@@ -295,13 +388,16 @@ class DirectGestures(
                 if (max(stretched, distance(start, now)) > SLOP) {
                     state = if (zooms) State.ZOOMING else State.SCROLLING
                     // The wheel turns what is under the pointer.
-                    if (state == State.SCROLLING) point(start)
+                    if (state == State.SCROLLING) {
+                        point(start)
+                        momentum.begin(frame.time)
+                    }
                 }
                 last = now
                 lastSpan = frame.fingers.span
             }
             State.SCROLLING -> if (frame.fingers.size >= 2) {
-                out.scrollWith(last, now)
+                momentum.scroll(last, now, frame.time)
                 last = now
             }
             State.ZOOMING -> if (frame.fingers.size >= 2) {
@@ -343,6 +439,7 @@ class DirectGestures(
             State.DRAGGING -> out.mouseButton(Buttons.LEFT, false)
             else -> {}
         }
+        momentum.release(frame.time)
         state = State.IDLE
     }
 
