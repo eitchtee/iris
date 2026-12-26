@@ -403,6 +403,7 @@ impl SessionView {
         self.hud.capture_hotkeys = prefs.capture_hotkeys && has(Capabilities::FULL_HOTKEY_CAPTURE);
         self.hud.auto_game_mode = prefs.auto_game_mode;
         self.hud.show_host_cursor = prefs.show_host_cursor;
+        self.set_swap_ctrl_cmd(prefs.swap_ctrl_cmd);
         // A session starts without it.
         if prefs.show_host_cursor && has(Capabilities::HOST_CURSOR) {
             self.client.send(ClientCommand::SetShowHostCursor(true));
@@ -626,6 +627,21 @@ impl SessionView {
         self.change_prefs(|prefs| prefs.capture_hotkeys = on);
         self.back_to_screen(window, cx);
         self.sync_capture(window, cx);
+    }
+
+    /// Starts over with nothing held on the host, so neither key stays down there.
+    fn set_swap_ctrl_cmd(&mut self, on: bool) {
+        self.forget_held();
+        self.keys.swap_ctrl_cmd = on;
+        self.capture.set_swap_ctrl_cmd(on, &self.client);
+    }
+
+    fn toggle_swap_ctrl_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.keys.swap_ctrl_cmd;
+        self.set_swap_ctrl_cmd(on);
+        self.change_prefs(|prefs| prefs.swap_ctrl_cmd = on);
+        self.back_to_screen(window, cx);
+        cx.notify();
     }
 
     fn start_game_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1721,6 +1737,15 @@ impl SessionView {
                     .into_any_element(),
             );
         }
+        items.push(
+            check_row(
+                "swap-ctrl-cmd",
+                "Swap Ctrl & Cmd/Win",
+                self.keys.swap_ctrl_cmd,
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_swap_ctrl_cmd(window, cx)))
+            .into_any_element(),
+        );
         if has(Capabilities::AUTO_GAME_MODE) {
             items.push(
                 check_row("auto-game-mode", "Auto Game Mode", hud.auto_game_mode)
@@ -2851,6 +2876,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn swapping_ctrl_and_cmd_leaves_nothing_held_and_the_escape_chord_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(false, false, &capture, cx);
+        const CONTROL_L: u32 = 0xFFE3;
+        const SUPER_L: u32 = 0xFFEB;
+        let control = Modifiers::control();
+        cx.simulate_modifiers_change(control);
+        assert_eq!(sent(&mut receiver), [sym(CONTROL_L, true)]);
+
+        // Ctrl is still down on this device.
+        view.update_in(cx, |view, window, cx| view.toggle_swap_ctrl_cmd(window, cx));
+        assert_eq!(sent(&mut receiver), [InputEvent::ReleaseAllKeys]);
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(sent(&mut receiver), []);
+
+        cx.simulate_modifiers_change(control);
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(
+            sent(&mut receiver),
+            [sym(SUPER_L, true), sym(SUPER_L, false)]
+        );
+
+        view.update_in(cx, |view, window, cx| view.start_game_mode(window, cx));
+        cx.simulate_keystrokes("cmd-alt-shift-g");
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+        cx.simulate_keystrokes("ctrl-alt-shift-g");
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+    }
+
+    #[gpui::test]
     fn toggles_drive_the_capture_and_the_host(cx: &mut TestAppContext) {
         use CaptureCall::{Attached, Focused, Mode};
         let capture = FakeCapture::default();
@@ -3028,6 +3085,7 @@ mod tests {
             view.toggle_clipboard(cx);
             view.toggle_hotkeys(window, cx);
             view.toggle_auto_game_mode(window, cx);
+            view.toggle_swap_ctrl_cmd(window, cx);
             view.toggle_mute(cx);
             view.hud.collapsed = false;
         });
@@ -3048,6 +3106,7 @@ mod tests {
             host_audio_muted: true,
             fullscreen: true,
             show_host_cursor: true,
+            swap_ctrl_cmd: true,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
         // The escape chord is not a choice for the next session.
@@ -3070,7 +3129,7 @@ mod tests {
             assert_eq!(view.hud.follow_mode, FollowMode::Cursor);
             assert_eq!(view.hud.capture_mode(), CaptureMode::HotkeysOnly);
             assert!(!view.hud.auto_game_mode && view.hud.host_audio_muted);
-            assert!(view.hud.show_host_cursor);
+            assert!(view.hud.show_host_cursor && view.keys.swap_ctrl_cmd);
             assert!(!view.clipboard_enabled() && view.muted.load(Relaxed));
         });
 
@@ -3712,15 +3771,22 @@ mod tests {
                     view.hud.show_host_cursor,
                     view.muted.load(Relaxed),
                     view.hud.host_audio_muted,
+                    view.keys.swap_ctrl_cmd,
                 ]
             })
         };
-        assert_eq!(state(cx), [false, true, true, false, false, false]);
+        assert_eq!(state(cx), [false, true, true, false, false, false, false]);
         click("input-menu", cx);
-        for item in ["hotkeys", "auto-game-mode", "clipboard", "host-cursor"] {
+        for item in [
+            "hotkeys",
+            "swap-ctrl-cmd",
+            "auto-game-mode",
+            "clipboard",
+            "host-cursor",
+        ] {
             click(item, cx);
         }
-        assert_eq!(state(cx), [true, false, false, true, false, false]);
+        assert_eq!(state(cx), [true, false, false, true, false, false, true]);
         commands(&mut receiver);
         click("follow-Window", cx);
         let follow = ClientCommand::SetFollowMode(FollowMode::ActiveWindow);
@@ -3729,7 +3795,7 @@ mod tests {
         for item in ["mute", "host-mute"] {
             click(item, cx);
         }
-        assert_eq!(state(cx), [true, false, false, true, true, true]);
+        assert_eq!(state(cx), [true, false, false, true, true, true, true]);
         assert!(cx.debug_bounds("menu").is_some());
 
         // The locked pointer could not close it.

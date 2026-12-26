@@ -13,6 +13,10 @@ const SUPER_L: u32 = 0xFFEB;
 /// Remembers what is held on the host, so every press gets the matching release.
 #[derive(Default)]
 pub struct KeyForwarder {
+    /// Sends Ctrl as Super (Cmd or Win), and the other way round. Change it only while nothing is
+    /// held on the host.
+    pub swap_ctrl_cmd: bool,
+    /// The physical ones.
     modifiers: Modifiers,
     /// GPUI key name to the keysym sent for its press. The name of a key can stay the same while
     /// its symbol changes with the modifiers.
@@ -65,11 +69,16 @@ impl KeyForwarder {
                 !symbol
             });
         }
+        let (control, platform) = if self.swap_ctrl_cmd {
+            (SUPER_L, CONTROL_L)
+        } else {
+            (CONTROL_L, SUPER_L)
+        };
         let changed = [
-            (before.control, now.control, CONTROL_L),
+            (before.control, now.control, control),
             (before.alt, now.alt, ALT_L),
             (before.shift, now.shift, SHIFT_L),
-            (before.platform, now.platform, SUPER_L),
+            (before.platform, now.platform, platform),
         ]
         .into_iter()
         .filter(|(before, now, _)| before != now)
@@ -80,7 +89,10 @@ impl KeyForwarder {
 
     /// Forgets everything held; the caller sends `ReleaseAllKeys`.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            swap_ctrl_cmd: self.swap_ctrl_cmd,
+            ..Self::default()
+        };
     }
 }
 
@@ -166,6 +178,36 @@ mod tests {
         assert_eq!(
             keys.modifiers_changed(Modifiers::none()),
             [sym(CONTROL_L, false).unwrap()]
+        );
+    }
+
+    #[test]
+    fn swapped_shortcuts_press_and_release_the_other_modifier() {
+        let mut keys = KeyForwarder {
+            swap_ctrl_cmd: true,
+            ..Default::default()
+        };
+        for (source, modifier, key) in [("ctrl-c", SUPER_L, 0x63), ("cmd-v", CONTROL_L, 0x76)] {
+            // The swap outlives a reset.
+            keys.reset();
+            assert_eq!(
+                keys.key_down(&stroke(source)).unwrap(),
+                [sym(modifier, true).unwrap(), sym(key, true).unwrap()]
+            );
+            assert_eq!(keys.key_up(&stroke(source)), sym(key, false));
+            assert_eq!(
+                keys.modifiers_changed(Modifiers::none()),
+                [sym(modifier, false).unwrap()]
+            );
+        }
+        let others = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::none()
+        };
+        assert_eq!(
+            keys.modifiers_changed(others),
+            [sym(ALT_L, true).unwrap(), sym(SHIFT_L, true).unwrap()]
         );
     }
 

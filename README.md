@@ -14,6 +14,7 @@ account or a relay server.
 | **Follow mode** | The stream moves to the display with the cursor, the active window, or whichever changed last |
 | **Game mode** | Pointer lock, raw mouse movement and physical keys (HID scancodes). Starts and ends by itself when a game on the host takes or releases the mouse |
 | **Hotkey capture** | Alt+Tab, Cmd+Space and other OS shortcuts go to the host; Ctrl+Alt+Shift+G gives them back |
+| **Swap Ctrl & Cmd/Win** | For each host: Ctrl+C on Windows copies on a Mac as Cmd+C, and the other way round |
 | **Sound** | Plays the host's sound, and can mute its speakers meanwhile |
 | **Clipboard** | Text and images, in both directions |
 | **File transfer** | Browse all drives and folders of the host, and upload and download anywhere on it |

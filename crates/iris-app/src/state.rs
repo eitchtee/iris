@@ -81,6 +81,9 @@ pub struct HostSessionPrefs {
     /// Shows the host's own cursor in the picture instead of this device's.
     #[serde(default)]
     pub show_host_cursor: bool,
+    /// Sends Ctrl as Cmd or Win, and the other way round.
+    #[serde(default)]
+    pub swap_ctrl_cmd: bool,
 }
 
 impl Default for HostSessionPrefs {
@@ -95,6 +98,7 @@ impl Default for HostSessionPrefs {
             host_audio_muted: false,
             fullscreen: false,
             show_host_cursor: false,
+            swap_ctrl_cmd: false,
         }
     }
 }
@@ -785,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn prefs_from_before_fullscreen_and_the_host_cursor_load() {
+    fn prefs_from_before_newer_choices_load() {
         let old = r#"{"audio_muted":true}"#;
         let expected = HostSessionPrefs {
             audio_muted: true,
@@ -795,7 +799,7 @@ mod tests {
             serde_json::from_str::<HostSessionPrefs>(old).unwrap(),
             expected
         );
-        assert!(!expected.fullscreen && !expected.show_host_cursor);
+        assert!(!expected.fullscreen && !expected.show_host_cursor && !expected.swap_ctrl_cmd);
     }
 
     #[test]
@@ -814,6 +818,7 @@ mod tests {
             host_audio_muted: true,
             fullscreen: true,
             show_host_cursor: true,
+            swap_ctrl_cmd: true,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();
         assert_eq!(store.load_host_prefs("a:1"), prefs);
