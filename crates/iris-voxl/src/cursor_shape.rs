@@ -87,6 +87,49 @@ fn custom(width: usize, height: usize, hotspot: (i32, i32), rgba: Vec<u8>) -> Cu
     }
 }
 
+/// How much two pictures of a cursor differ, from 0.0 to 1.0, relative to what they cover. `None`
+/// if they can't be the same one. macOS doesn't draw its own cursors the same way every time.
+#[cfg(any(target_os = "macos", test))]
+fn difference(a: &CursorShape, b: &CursorShape) -> Option<f64> {
+    let picture = |shape: &CursorShape| match shape {
+        CursorShape::Custom {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            rgba,
+            ..
+        } => Some((
+            [*width as i32, *height as i32, *hotspot_x, *hotspot_y],
+            rgba.clone(),
+        )),
+        _ => None,
+    };
+    let ((a_size, a), (b_size, b)) = (picture(a)?, picture(b)?);
+    if a_size.iter().zip(b_size).any(|(a, b)| a.abs_diff(b) > 1) {
+        return None;
+    }
+    // Premultiplied, with the alpha. Nothing is outside the picture.
+    let pixel = |[width, height, ..]: [i32; 4], rgba: &[u8], x: i32, y: i32| {
+        if x >= width || y >= height {
+            return [0; 4];
+        }
+        let at = (y * width + x) as usize * 4;
+        let [r, g, b, a] = [0, 1, 2, 3].map(|i| i32::from(rgba[at + i]));
+        [r * a / 255, g * a / 255, b * a / 255, a]
+    };
+    let (mut apart, mut covered) = (0, 0);
+    for y in 0..a_size[1].max(b_size[1]) {
+        for x in 0..a_size[0].max(b_size[0]) {
+            let (a, b) = (pixel(a_size, &a, x, y), pixel(b_size, &b, x, y));
+            let most = a.iter().zip(b).map(|(a, b)| (a - b).abs()).max();
+            apart += i64::from(most.unwrap_or(0));
+            covered += i64::from(a[3].max(b[3]));
+        }
+    }
+    (covered > 0).then_some(apart as f64 / covered as f64)
+}
+
 #[cfg(windows)]
 mod platform {
     use super::{custom, CursorShape, StandardCursor, ARROW};
@@ -160,64 +203,53 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{custom, CursorShape, StandardCursor, ARROW};
-    use crate::mac::{desktop::render, ffi::CGMainDisplayID, native_scale};
+    use super::{custom, difference, CursorShape, StandardCursor, ARROW};
+    use crate::mac::desktop::render;
     use objc2::{msg_send, rc::Retained, ClassType};
     use objc2_app_kit::NSCursor;
     use parking_lot::Mutex;
 
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGCursorIsVisible() -> u32;
-    }
+    /// Two pictures that differ by less show the same cursor.
+    // shortcut: an estimate, measure it on a Mac if cursors are mixed up or sent as pictures.
+    const ALIKE: f64 = 0.25;
 
-    /// The system's own cursors as they look at one scale.
-    struct Standards {
-        scale: f64,
-        looks: Vec<(CursorShape, StandardCursor)>,
-    }
+    /// What the system's own cursors look like.
+    static STANDARDS: Mutex<Vec<(CursorShape, StandardCursor)>> = Mutex::new(Vec::new());
 
-    static STANDARDS: Mutex<Option<Standards>> = Mutex::new(None);
-
+    /// Doesn't ask whether the cursor is visible: macOS hides it whenever somebody types, but the
+    /// client's pointer has to stay. Game mode hides that one by itself.
     #[allow(deprecated)]
     pub fn sample() -> CursorShape {
-        if unsafe { CGCursorIsVisible() } == 0 {
-            return CursorShape::Hidden;
-        }
         objc2::rc::autoreleasepool(|_| {
-            // shortcut: the main display's scale, use that of the cursor's display if custom
-            // cursors have the wrong size on mixed displays.
-            let scale = native_scale(unsafe { CGMainDisplayID() });
             let cursor = NSCursor::currentSystemCursor();
-            let Some(shape) = cursor.and_then(|cursor| look(&cursor, scale)) else {
+            let Some(shape) = cursor.and_then(|cursor| look(&cursor)) else {
                 return ARROW;
             };
             let mut standards = STANDARDS.lock();
             let cursors = standard_cursors();
             // Again while some are missing, as AppKit may have them later.
-            let usable = |s: &Standards| s.scale == scale && s.looks.len() == cursors.len();
-            if !standards.as_ref().is_some_and(usable) {
-                let looks = cursors
+            if standards.len() < cursors.len() {
+                *standards = cursors
                     .into_iter()
-                    .filter_map(|(cursor, standard)| {
-                        Some((look(cursor.as_deref()?, scale)?, standard))
-                    })
+                    .filter_map(|(cursor, standard)| Some((look(cursor.as_deref()?)?, standard)))
                     .collect();
-                *standards = Some(Standards { scale, looks });
             }
-            let looks = standards.iter().flat_map(|s| &s.looks);
-            match looks.into_iter().find(|(look, _)| *look == shape) {
-                Some((_, cursor)) => CursorShape::Standard { cursor: *cursor },
-                None => shape,
+            let closest = standards
+                .iter()
+                .filter_map(|(look, cursor)| Some((difference(look, &shape)?, *cursor)))
+                .min_by(|(a, _), (b, _)| a.total_cmp(b));
+            match closest {
+                Some((apart, cursor)) if apart < ALIKE => CursorShape::Standard { cursor },
+                _ => shape,
             }
         })
     }
 
-    fn look(cursor: &NSCursor, scale: f64) -> Option<CursorShape> {
-        let (width, height, rgba) = render(cursor, scale)?;
+    /// One pixel for every point, whatever the display's scale is.
+    pub(super) fn look(cursor: &NSCursor) -> Option<CursorShape> {
+        let (width, height, rgba) = render(cursor, 1.0)?;
         let hotspot = cursor.hotSpot();
-        let pixels = |points: f64| (points * scale).round() as i32;
-        let hotspot = (pixels(hotspot.x), pixels(hotspot.y));
+        let hotspot = (hotspot.x.round() as i32, hotspot.y.round() as i32);
         Some(custom(width, height, hotspot, rgba))
     }
 
@@ -331,6 +363,76 @@ mod tests {
         };
         assert_ne!(hash, moved);
         assert_eq!(custom(1, 1, (0, 0), vec![9, 9, 9, 0]), CursorShape::Hidden);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn cursors_drawn_a_little_differently_are_the_same() {
+        // An upright or a flat bar, whose edge is as opaque as given.
+        let bar = |upright: bool, hotspot, edge: u8| {
+            let rgba = (0..16 * 16).flat_map(|i| {
+                let across = if upright { i % 16 } else { i / 16 };
+                let alpha = match across {
+                    4 | 11 => edge,
+                    5..=10 => 255,
+                    _ => 0,
+                };
+                [0, 0, 0, alpha]
+            });
+            custom(16, 16, (hotspot, 8), rgba.collect())
+        };
+        let upright = bar(true, 8, 100);
+        assert_eq!(difference(&upright, &upright), Some(0.0));
+        assert!(difference(&upright, &bar(true, 9, 160)).unwrap() < 0.1);
+        assert!(difference(&upright, &bar(false, 8, 100)).unwrap() > 0.5);
+        assert_eq!(difference(&upright, &bar(true, 2, 100)), None);
+        assert_eq!(difference(&upright, &CursorShape::Hidden), None);
+    }
+
+    /// As on a Retina display: 64 pixels a side for 32 points.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retina_cursors_are_sent_in_points() {
+        use objc2::{msg_send, rc::Retained, AnyThread};
+        use objc2_app_kit::{NSCursor, NSImage};
+        use objc2_foundation::{NSData, NSPoint, NSSize};
+
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 64, 64);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[255, 0, 0, 255].repeat(64 * 64))
+            .unwrap();
+        writer.finish().unwrap();
+        let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&file)).unwrap();
+        image.setSize(NSSize::new(32.0, 32.0));
+        let hotspot = NSPoint::new(5.0, 7.0);
+        // SAFETY: returns a cursor or nil.
+        let cursor: Option<Retained<NSCursor>> =
+            unsafe { msg_send![NSCursor::alloc(), initWithImage: &*image, hotSpot: hotspot] };
+        let shape = super::platform::look(&cursor.unwrap()).unwrap();
+        let CursorShape::Custom {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            ..
+        } = shape
+        else {
+            panic!("{shape:?}");
+        };
+        assert_eq!((width, height, hotspot_x, hotspot_y), (32, 32, 5, 7));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn typing_does_not_hide_the_cursor() {
+        objc2_app_kit::NSCursor::setHiddenUntilMouseMoves(true);
+        let shape = sample_cursor_shape();
+        objc2_app_kit::NSCursor::setHiddenUntilMouseMoves(false);
+        assert_ne!(shape, Some(CursorShape::Hidden));
     }
 
     #[cfg(windows)]

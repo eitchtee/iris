@@ -865,6 +865,8 @@ mod win {
 mod mac {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut, NonNull};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use objc2_core_foundation::{
         kCFBooleanFalse, kCFBooleanTrue, CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained,
@@ -885,21 +887,30 @@ mod mac {
         kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
         kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_DataRateLimits,
         kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxFrameDelayCount,
-        kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
-        kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+        kVTCompressionPropertyKey_MaxKeyFrameInterval,
+        kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+        kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
+        kVTCompressionPropertyKey_TransferFunction,
+        kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
         kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
-        kVTProfileLevel_H264_High_AutoLevel, VTCompressionSession, VTEncodeInfoFlags,
-        VTSessionSetProperty,
+        kVTProfileLevel_H264_High_AutoLevel,
+        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, VTCompressionSession,
+        VTEncodeInfoFlags, VTSessionCopyProperty, VTSessionSetProperty,
     };
 
     use super::{avcc_to_annex_b, frame_to_nv12, leading_nal_types, NAL_IDR};
     use crate::encoder_trait::{EncodedPacket, EncoderConfig, Frame, FrameFormat, VideoEncoder};
+
+    /// How long a packet may take before the encoder is told to finish it.
+    const PATIENCE: Duration = Duration::from_millis(200);
 
     /// H.264 from VideoToolbox, one packet for every frame.
     pub struct VideoToolboxEncoder {
         cfg: EncoderConfig,
         session: Session,
         keyframe: bool,
+        /// The encoder waits for further frames before it hands over a packet.
+        holds_back: bool,
         /// Where pictures in main memory are converted.
         nv12: Vec<u8>,
         /// When the last frame was, in microseconds.
@@ -932,13 +943,12 @@ mod mac {
         _info: VTEncodeInfoFlags,
         sample: *mut CMSampleBuffer,
     ) {
-        // SAFETY: `output` is the `Output` that `encode` keeps alive until every callback has
-        // run, and VideoToolbox passes a valid sample, which we retain to keep.
+        // SAFETY: `output` is the sender that `encode` boxed for this frame, whose callback runs
+        // only once. VideoToolbox passes a valid sample, which we retain to keep.
         unsafe {
-            if let Some(output) = output.cast::<Output>().as_mut() {
-                output.status = status;
-                output.sample = NonNull::new(sample).map(|s| CFRetained::retain(s));
-            }
+            let output = Box::from_raw(output.cast::<mpsc::Sender<Output>>());
+            let sample = NonNull::new(sample).map(|s| CFRetained::retain(s));
+            let _ = output.send(Output { status, sample });
         }
     }
 
@@ -953,12 +963,15 @@ mod mac {
         fn open(cfg: &EncoderConfig) -> Result<Self, String> {
             let mut session = null_mut();
             let status = unsafe {
+                let hardware = kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder;
+                let encoder =
+                    CFDictionary::<CFString, CFBoolean>::from_slices(&[hardware], &[yes()]);
                 VTCompressionSession::create(
                     None,
                     cfg.width as i32,
                     cfg.height as i32,
                     kCMVideoCodecType_H264,
-                    None,
+                    Some(encoder.as_opaque()),
                     None,
                     None,
                     Some(on_output),
@@ -979,6 +992,12 @@ mod mac {
                     kVTCompressionPropertyKey_ProfileLevel,
                     kVTProfileLevel_H264_High_AutoLevel,
                 )?;
+                // Apple's hardware prefers quality unless told otherwise, which takes too long
+                // for 60 Retina pictures a second.
+                session.try_set(
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                    yes(),
+                );
                 // Not every encoder has it, and `encode` waits for each packet anyway.
                 let one = CFNumber::new_i32(1);
                 session.try_set(kVTCompressionPropertyKey_MaxFrameDelayCount, &one);
@@ -1001,8 +1020,33 @@ mod mac {
                     kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                 )?;
             }
-            log::info!("encoding {}x{} with VideoToolbox", cfg.width, cfg.height);
+            let kind = match session.uses_hardware() {
+                Some(true) => "hardware",
+                Some(false) => "software",
+                None => "unknown",
+            };
+            log::info!(
+                "encoding {}x{} with VideoToolbox ({kind} encoder)",
+                cfg.width,
+                cfg.height
+            );
             Ok(session)
+        }
+
+        /// `None` if the encoder doesn't say.
+        fn uses_hardware(&self) -> Option<bool> {
+            let mut value: *mut CFBoolean = null_mut();
+            let status = unsafe {
+                VTSessionCopyProperty(
+                    &self.0,
+                    kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                    None,
+                    (&raw mut value).cast(),
+                )
+            };
+            // SAFETY: a Copy function returned it, so the reference is ours.
+            let value = unsafe { CFRetained::from_raw(NonNull::new(value)?) };
+            (status == 0).then(|| value.as_bool())
         }
 
         fn set(&self, key: &CFString, value: &CFType) -> Result<(), String> {
@@ -1104,6 +1148,7 @@ mod mac {
                 cfg: cfg.clone(),
                 session: Session::open(cfg)?,
                 keyframe: true,
+                holds_back: false,
                 nv12: Vec::new(),
                 last_time: -1,
             })
@@ -1128,25 +1173,39 @@ mod mac {
                 let key = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
                 CFDictionary::<CFString, CFBoolean>::from_slices(&[key], &[yes()])
             });
-            let mut output = Output::default();
+            let (sender, packets) = mpsc::channel::<Output>();
+            // The callback frees it. If VideoToolbox refuses the frame, it may never run; the few
+            // bytes are lost then.
+            let sender = Box::into_raw(Box::new(sender));
             let status = unsafe {
-                let status = self.session.0.encode_frame(
+                self.session.0.encode_frame(
                     &picture,
                     CMTime::new(self.last_time, 1_000_000),
                     kCMTimeInvalid,
                     options.as_ref().map(|o| o.as_opaque()),
-                    (&raw mut output).cast(),
+                    sender.cast(),
                     null_mut(),
-                );
-                // Encodes everything it holds, so the callback is done with `output`.
-                let completed = self.session.0.complete_frames(kCMTimeInvalid);
-                if status == 0 {
-                    completed
-                } else {
-                    status
-                }
+                )
             };
             check("VTCompressionSessionEncodeFrame", status)?;
+            // Only for this packet: finishing all frames also empties the encoder's pipeline.
+            let ready = if self.holds_back {
+                None
+            } else {
+                packets.recv_timeout(PATIENCE).ok()
+            };
+            let output = match ready {
+                Some(output) => output,
+                None => {
+                    if !self.holds_back {
+                        log::warn!("VideoToolbox holds packets back; finishing each frame");
+                        self.holds_back = true;
+                    }
+                    let status = unsafe { self.session.0.complete_frames(kCMTimeInvalid) };
+                    check("VTCompressionSessionCompleteFrames", status)?;
+                    packets.try_recv().unwrap_or_default()
+                }
+            };
             check("encoding a frame", output.status)?;
             // A frame the encoder dropped to keep its bitrate.
             let Some(sample) = output.sample else {

@@ -1221,6 +1221,16 @@ mod tests {
         assert_eq!(press(HidUsage::CAPS_LOCK, Down), (true, 0));
     }
 
+    /// Keysyms press the same modifier keys as physical ones, so the same flags follow.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modifier_keysyms_have_flags() {
+        for keysym in (0xffe1..=0xffe4).chain(0xffe7..=0xffec) {
+            let (keycode, flag) = crate::mac::input::modifier(keysym).unwrap();
+            assert_eq!(MacModifiers::flag(keycode), Some(flag), "{keysym:#x}");
+        }
+    }
+
     #[test]
     fn macos_keys_carry_the_flags_of_their_kind() {
         let flags = |usage| MacModifiers::own_flags(hid_to_macos_keycode(usage).unwrap());

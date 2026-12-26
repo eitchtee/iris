@@ -1,6 +1,6 @@
 //! Windows backend: low-level keyboard hook, Raw Input and cursor clipping.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -23,9 +23,10 @@ use crate::{CaptureError, CapturedEvent, WindowHandle};
 
 const WM_SYNC: u32 = WM_APP;
 const USAGE_MOUSE: u16 = 0x02;
-const USAGE_KEYBOARD: u16 = 0x06;
-/// Raw Input reports a key this long after the hook last ran: Windows has dropped the hook.
-const HOOK_SILENCE: Duration = Duration::from_millis(500);
+/// How often the keyboard hook is renewed. Windows silently drops one that once answered too
+/// slowly. Raw Input could tell, but a program that gets the keyboard from it has its own hooks
+/// skipped while its window is in front.
+const HOOK_INTERVAL_MS: u32 = 2000;
 /// How often the clip is renewed, because Windows drops it on focus and display changes.
 const CLIP_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -37,7 +38,6 @@ thread_local! {
 struct HookContext {
     shared: Shared,
     waker: Waker,
-    last_call: Cell<Option<Instant>>,
 }
 
 /// Wakes the worker through its message-only window.
@@ -72,7 +72,6 @@ pub(crate) fn run(
         hook.get_or_init(|| HookContext {
             shared: shared.clone(),
             waker,
-            last_call: Cell::new(None),
         });
     });
     // Declared after `window` so that hooks and locks go first, also on unwind.
@@ -82,9 +81,10 @@ pub(crate) fn run(
         target: window.0,
         pointer_lock: None,
         raw_mouse: None,
-        raw_keyboard: None,
         hook: None,
     };
+    // SAFETY: the timer goes away with its window.
+    unsafe { SetTimer(Some(window.0), 1, HOOK_INTERVAL_MS, None) };
     let _ = ready.send(Ok(waker));
 
     let mut message = MSG::default();
@@ -92,6 +92,7 @@ pub(crate) fn run(
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
         match message.message {
             WM_SYNC if service(&requests, &mut session).is_break() => return,
+            WM_TIMER => session.renew_hook(),
             WM_INPUT => session.raw_input(HRAWINPUT(message.lParam.0 as *mut c_void)),
             _ => {}
         }
@@ -140,26 +141,18 @@ pub(crate) struct Session {
     target: HWND,
     pointer_lock: Option<PointerLock>,
     raw_mouse: Option<RawDevice>,
-    raw_keyboard: Option<RawDevice>,
     hook: Option<Owned<HHOOK>>,
 }
 
 impl Session {
     pub fn apply(&mut self) -> Result<(), CaptureError> {
-        let (capturing, locked, needs_keyboard) = {
+        let (locked, needs_keyboard) = {
             let state = lock(&self.shared);
-            (
-                state.capturing(),
-                state.pointer_locked(),
-                state.needs_keyboard(Instant::now()),
-            )
+            (state.pointer_locked(), state.needs_keyboard(Instant::now()))
         };
         if !locked {
             self.pointer_lock = None;
             self.raw_mouse = None;
-        }
-        if !capturing {
-            self.raw_keyboard = None;
         }
         if !needs_keyboard {
             self.hook = None;
@@ -168,9 +161,6 @@ impl Session {
         // The hook comes before the pointer lock, so the escape chord always works.
         if needs_keyboard && self.hook.is_none() {
             self.hook = Some(install_hook()?);
-        }
-        if capturing && self.raw_keyboard.is_none() {
-            self.raw_keyboard = Some(RawDevice::register(USAGE_KEYBOARD, self.target)?);
         }
         if locked {
             let WindowHandle::WindowsHwnd(window) = self.window else {
@@ -192,13 +182,9 @@ impl Session {
         let Some(raw) = read_raw_input(handle) else {
             return;
         };
-        // SAFETY: `dwType` says which union field the OS filled in.
-        unsafe {
-            if raw.header.dwType == RIM_TYPEMOUSE.0 {
-                self.raw_mouse_input(&raw.data.mouse);
-            } else if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
-                self.raw_keyboard_input(&raw.data.keyboard);
-            }
+        if raw.header.dwType == RIM_TYPEMOUSE.0 {
+            // SAFETY: `dwType` says that the OS filled in this union field.
+            self.raw_mouse_input(unsafe { &raw.data.mouse });
         }
     }
 
@@ -215,23 +201,13 @@ impl Session {
         }
     }
 
-    /// Keys normally come from the hook. Windows silently removes a hook that once answered
-    /// too slowly, so a key that only Raw Input saw means the hook must be reinstalled.
-    fn raw_keyboard_input(&mut self, keyboard: &RAWKEYBOARD) {
-        HOOK.with(|hook| {
-            let Some(context) = hook.get() else { return };
-            let hook_alive = context
-                .last_call
-                .get()
-                .is_some_and(|last| last.elapsed() < HOOK_SILENCE);
-            if hook_alive {
-                return;
+    fn renew_hook(&mut self) {
+        if self.hook.is_some() {
+            // The old one goes only once the new one is there, so no key slips through.
+            if let Ok(hook) = install_hook() {
+                self.hook = Some(hook);
             }
-            self.hook = install_hook().ok();
-            if let Some((usage, down)) = raw_key(keyboard) {
-                context.key(Some(usage), down, false);
-            }
-        });
+        }
     }
 }
 
@@ -260,7 +236,6 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 
 impl HookContext {
     fn hook_key(&self, info: &KBDLLHOOKSTRUCT) -> Verdict {
-        self.last_call.set(Some(Instant::now()));
         // Injected text: the scancode field holds a character, not a key.
         if info.vkCode == u32::from(VK_PACKET.0) {
             return Verdict::Pass;
@@ -363,21 +338,6 @@ fn mouse_events(mouse: &RAWMOUSE, mut emit: impl FnMut(CapturedEvent)) {
             dy: 0.0,
         });
     }
-}
-
-fn raw_key(keyboard: &RAWKEYBOARD) -> Option<(HidUsage, bool)> {
-    // Filler around PrintScreen, Pause and the navigation keys.
-    if keyboard.VKey == 0xFF {
-        return None;
-    }
-    let flags = u32::from(keyboard.Flags);
-    let usage = match (keyboard.MakeCode, flags & (RI_KEY_E0 | RI_KEY_E1)) {
-        // Raw Input reports these two differently from the hook, which the shared table follows.
-        (0x1D, RI_KEY_E1) => HidUsage::PAUSE,
-        (0x45, 0) => HidUsage::NUM_LOCK,
-        (code, prefix) => win_scancode_to_hid(code, prefix == RI_KEY_E0)?,
-    };
-    Some((usage, flags & RI_KEY_BREAK == 0))
 }
 
 /// Hides the cursor and confines it to a window's client area until dropped.
@@ -577,29 +537,6 @@ mod tests {
         assert_eq!(parse_mouse(MOUSE_MOVE_ABSOLUTE, 0, 0), []);
     }
 
-    #[test]
-    fn keyboard_packets_map_to_physical_keys() {
-        for (make, flags, vkey, expected) in [
-            (0x1E, 0, 0x41, Some((HidUsage::A, true))),
-            (0x1E, RI_KEY_BREAK, 0x41, Some((HidUsage::A, false))),
-            (0x1D, RI_KEY_E0, 0x11, Some((HidUsage::RIGHT_CTRL, true))),
-            (0x5B, RI_KEY_E0, 0x5B, Some((HidUsage::LEFT_META, true))),
-            (0x45, 0, 0x90, Some((HidUsage::NUM_LOCK, true))),
-            (0x1D, RI_KEY_E1, 0x13, Some((HidUsage::PAUSE, true))),
-            // Second half of Pause, and the fake Shift around PrintScreen.
-            (0x45, 0, 0xFF, None),
-            (0x2A, RI_KEY_E0, 0xFF, None),
-        ] {
-            let packet = RAWKEYBOARD {
-                MakeCode: make,
-                Flags: flags as u16,
-                VKey: vkey,
-                ..Default::default()
-            };
-            assert_eq!(raw_key(&packet), expected, "{make:#x} {flags:#x}");
-        }
-    }
-
     /// Takes over the real keyboard and pointer for a moment and injects input:
     /// `cargo test -p iris-input-capture -- --ignored`.
     #[test]
@@ -751,5 +688,102 @@ mod tests {
         assert!(cursor_visible());
         assert_eq!(clip(), free);
         unsafe { DestroyWindow(window) }.unwrap();
+    }
+
+    /// The window has to be in front: Windows treats hooks differently there.
+    #[test]
+    #[ignore = "needs an interactive desktop"]
+    fn live_keys_stay_hidden_while_the_window_is_in_front() {
+        use crate::{CaptureConfig, CaptureMode, InputCapture};
+        use ::windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+        fn pump(time: Duration) {
+            let end = Instant::now() + time;
+            let mut message = MSG::default();
+            while Instant::now() < end {
+                while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&message) };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn send_f24(up: KEYBD_EVENT_FLAGS) {
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: 0x76,
+                        dwFlags: KEYEVENTF_SCANCODE | up,
+                        ..Default::default()
+                    },
+                },
+            };
+            assert_eq!(unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }, 1);
+            pump(Duration::from_millis(50));
+        }
+
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        // Windows only lets the program that made the last input come to the front.
+        send_f24(KEYBD_EVENT_FLAGS(0));
+        send_f24(KEYEVENTF_KEYUP);
+        let _ = unsafe { SetForegroundWindow(window) };
+        pump(Duration::from_millis(100));
+        assert_eq!(unsafe { GetForegroundWindow() }, window, "not in front");
+
+        let (tx, rx) = channel();
+        let capture = InputCapture::new(CaptureConfig::default(), move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        capture.set_focused(true).unwrap();
+        capture
+            .attach_window(WindowHandle::WindowsHwnd(window.0 as isize))
+            .unwrap();
+        let mut leaks = Vec::new();
+        for (mode, wait) in [
+            (CaptureMode::HotkeysOnly, 0),
+            // Long enough for the hook to be renewed.
+            (CaptureMode::HotkeysOnly, HOOK_INTERVAL_MS + 500),
+            (CaptureMode::GameMode, 0),
+        ] {
+            capture.set_mode(mode).unwrap();
+            pump(Duration::from_millis(wait.into()));
+            send_f24(KEYBD_EVENT_FLAGS(0));
+            leaks.push(unsafe { GetAsyncKeyState(i32::from(VK_F24.0)) } < 0);
+            send_f24(KEYEVENTF_KEYUP);
+        }
+        drop(capture);
+        unsafe { DestroyWindow(window) }.unwrap();
+        pump(Duration::from_millis(50));
+
+        assert_eq!(leaks, [false; 3], "the local OS saw captured keys");
+        let f24 = |down| CapturedEvent::RawKey {
+            hid_usage: HidUsage::F24,
+            down,
+        };
+        let mut expected = [f24(true), f24(false)].repeat(3);
+        expected.push(CapturedEvent::ReleaseAllKeys);
+        // Not what a real mouse does meanwhile.
+        let events: Vec<_> = rx
+            .try_iter()
+            .filter(|event| !matches!(event, RawMouseDelta { .. }))
+            .collect();
+        assert_eq!(events, expected);
     }
 }

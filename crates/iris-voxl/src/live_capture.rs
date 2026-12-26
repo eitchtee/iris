@@ -1484,9 +1484,9 @@ mod platform {
                     // Clients show their own pointer, unless they ask for this one.
                     cfg.setShowsCursor(false);
                     cfg.setCaptureResolution(SCCaptureResolutionType::Best);
-                    // One to encode, one waiting and one to draw on. While all are in use,
-                    // macOS skips pictures.
-                    cfg.setQueueDepth(3);
+                    // One to encode, one that the encoder still refers to, one waiting and the
+                    // rest to draw on. While all are in use, macOS skips pictures.
+                    cfg.setQueueDepth(6);
                 },
                 move |sample, kind| {
                     if kind != OutputType::Screen {
