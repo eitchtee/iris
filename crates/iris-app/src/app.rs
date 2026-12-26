@@ -21,7 +21,7 @@ use crate::toolbar_prefs::ToolbarPrefsStore;
 use crate::tray::{self, Command, Entry, Tray};
 use crate::ui::{dot, icon, muted, navigate_focus, theme, window_frame};
 use crate::views::devices::{ConnectRequested, DevicesView, SessionTarget};
-use crate::views::host::{status_color, HostView};
+use crate::views::host::{status_color, HostView, PairingRequested};
 use crate::views::session::{session_title, SessionEnv, SessionEvent, SessionView};
 use crate::views::settings::SettingsView;
 
@@ -189,7 +189,7 @@ struct IrisApp {
     settings: Entity<SettingsView>,
     sessions: Vec<OpenSession>,
     focus: FocusHandle,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl IrisApp {
@@ -242,6 +242,7 @@ impl IrisApp {
                     this.finish_quit(cx);
                     cx.notify();
                 }),
+                cx.subscribe(&host, |this, _, PairingRequested, cx| this.show_request(cx)),
                 cx.on_window_closed({
                     let app = cx.weak_entity();
                     move |cx, closed| {
@@ -293,6 +294,15 @@ impl IrisApp {
         cx.activate(true);
     }
 
+    /// Brings the main window back for the approval if it was closed.
+    fn show_request(&mut self, cx: &mut Context<Self>) {
+        if self.quitting || !matches!(self.main, MainState::Closed) {
+            return;
+        }
+        self.tab = Tab::Host;
+        self.open_main(cx);
+    }
+
     fn show_tray(
         &mut self,
         tray: Tray,
@@ -328,8 +338,8 @@ impl IrisApp {
 
     fn refresh_tray(&mut self, cx: &App) {
         let Some(tray) = &self.tray else { return };
-        let sharing = self.host.read(cx).state().status;
-        let menu = tray::menu(sharing, self.devices.read(cx).saved());
+        let host = self.host.read(cx).state();
+        let menu = tray::menu(host, self.devices.read(cx).saved());
         // The views change more often than what the menu shows of them.
         if menu != self.tray_menu {
             tray(&menu);
@@ -643,7 +653,9 @@ mod tests {
 
     use super::*;
     use crate::integration::HostBackendBridge;
-    use crate::state::{AppConfig, HostEvent, HostSessionPrefs, SavedDevice};
+    use crate::state::{
+        AppConfig, HostEvent, HostSessionPrefs, PeerInfo, SavedDevice, ServiceState,
+    };
     use crate::toolbar_prefs::ToolbarEdge;
 
     fn open_app(
@@ -705,6 +717,7 @@ mod tests {
             &FileAccess::FullSystem
         }
         fn subscribe(&self, events: UnboundedSender<HostEvent>) {
+            let _ = events.send(HostEvent::WindowsService(Some(ServiceState::NotInstalled)));
             self.events.replace(Some(events));
         }
         fn start(&self, port: u16) {
@@ -820,6 +833,33 @@ mod tests {
         assert_eq!(*tray.host.calls.borrow(), ["start", "stop"]);
         // The next start shares again.
         assert!(tray.store.load_config().unwrap().auto_share);
+    }
+
+    #[gpui::test]
+    fn a_pairing_request_brings_the_window_back(cx: &mut TestAppContext) {
+        let tray = InTray::open(true, cx);
+        let ask = |cx: &mut TestAppContext| {
+            let peer = PeerInfo {
+                name: "laptop".into(),
+                public_key: [1; 32],
+            };
+            let events = tray.host.events.borrow();
+            let events = events.as_ref().unwrap();
+            events.send(HostEvent::PairingRequested(peer)).unwrap();
+            cx.run_until_parked();
+        };
+        let on_host_tab =
+            |cx: &TestAppContext| tray.app.read_with(cx, |app, _| app.tab == Tab::Host);
+
+        // The rail tells of it while the window is there.
+        ask(cx);
+        assert!(!on_host_tab(cx));
+
+        dispatch(CloseWindow, tray.main, cx);
+        assert!(cx.windows().is_empty());
+        ask(cx);
+        assert!(main_window(&tray.app, cx).is_some());
+        assert!(on_host_tab(cx));
     }
 
     #[gpui::test]

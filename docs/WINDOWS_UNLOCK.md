@@ -16,8 +16,13 @@ Iris stops sharing, because the service takes over the port, and copies itself t
 
 The service has no window to ask in, so it **refuses new pairings**. It gets a copy of the app's
 identity, certificate and paired clients. To add or revoke clients later, click **Disable Remote
-Unlock**, change them in the app, and enable it again. Do the same after updating Iris. Revoking in
-the app alone does not affect the service.
+Unlock**, change them in the app, and enable it again. Revoking in the app alone does not affect the
+service.
+
+While the service runs, the app does not share by itself and shows **Sharing via Remote Unlock
+Service**. When you start a version of Iris other than the one the service runs, it asks once with a
+UAC prompt to replace it, and takes over the app's identity and paired clients again. If you decline,
+**Update Service** under **Readiness** does the same later.
 
 **Disable Remote Unlock** removes the service. It keeps `%ProgramData%\Iris` and the
 `SoftwareSASGeneration` policy, which other programs may rely on.

@@ -3,10 +3,13 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{
+    Icon as MenuIcon, IconMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem,
+};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-use crate::state::{HostStatus, SavedDevice};
+use crate::state::{HostPanelState, HostStatus, SavedDevice};
+use crate::ui::theme;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -40,18 +43,21 @@ pub enum Entry {
     Separator,
     /// Text that cannot be clicked.
     Label(String),
+    /// A label with a green dot.
+    Online(String),
     Item(String, Command),
 }
 
-pub fn menu(sharing: HostStatus, devices: &[SavedDevice]) -> Vec<Entry> {
-    let sharing = match sharing {
-        HostStatus::Stopped => "Sharing: Off".into(),
-        HostStatus::Starting => "Sharing: Starting…".into(),
-        HostStatus::Listening { port } => format!("Sharing: Active (:{port})"),
+pub fn menu(host: &HostPanelState, devices: &[SavedDevice]) -> Vec<Entry> {
+    let sharing = match host.status {
+        _ if host.shared_by_service() => Entry::Online(host.status_label()),
+        HostStatus::Stopped => Entry::Label("Sharing: Off".into()),
+        HostStatus::Starting => Entry::Label("Sharing: Starting…".into()),
+        HostStatus::Listening { port } => Entry::Label(format!("Sharing: Active (:{port})")),
     };
     let mut entries = vec![
         Entry::Item("Open Iris".into(), Command::Open),
-        Entry::Label(sharing),
+        sharing,
         Entry::Separator,
     ];
     if !devices.is_empty() {
@@ -115,6 +121,10 @@ fn native_menu(entries: &[Entry]) -> tray_icon::menu::Result<Menu> {
         match entry {
             Entry::Separator => menu.append(&PredefinedMenuItem::separator())?,
             Entry::Label(label) => menu.append(&MenuItem::new(text(label), false, None))?,
+            Entry::Online(label) => {
+                let item = IconMenuItem::new(text(label), false, green_dot(), None);
+                menu.append(&item)?;
+            }
             Entry::Item(label, command) => {
                 let item = MenuItem::with_id(command.id(), text(label), true, None);
                 menu.append(&item)?;
@@ -124,9 +134,22 @@ fn native_menu(entries: &[Entry]) -> tray_icon::menu::Result<Menu> {
     Ok(menu)
 }
 
+fn green_dot() -> Option<MenuIcon> {
+    const SIZE: u32 = 16;
+    let [_, red, green, blue] = theme::ONLINE.to_be_bytes();
+    let dot = image::RgbaImage::from_fn(SIZE, SIZE, |x, y| {
+        let [x, y] = [x, y].map(|at| at as f32 + 0.5 - SIZE as f32 / 2.0);
+        // Fades out over the last pixel.
+        let alpha = (4.5 - x.hypot(y)).clamp(0.0, 1.0) * 255.0;
+        image::Rgba([red, green, blue, alpha as u8])
+    });
+    MenuIcon::from_rgba(dot.into_raw(), SIZE, SIZE).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::ServiceState;
 
     fn device(name: &str, address: &str) -> SavedDevice {
         SavedDevice {
@@ -144,8 +167,12 @@ mod tests {
         let item = |label: &str, command| Entry::Item(label.into(), command);
         let label = |label: &str| Entry::Label(label.into());
         let devices = [device("desk", "desk:7890"), device("open", "10.0.0.2:1")];
+        let mut host = HostPanelState {
+            status: HostStatus::Listening { port: 7890 },
+            ..Default::default()
+        };
         assert_eq!(
-            menu(HostStatus::Listening { port: 7890 }, &devices),
+            menu(&host, &devices),
             [
                 item("Open Iris", Command::Open),
                 label("Sharing: Active (:7890)"),
@@ -157,8 +184,9 @@ mod tests {
                 item("Quit Iris", Command::Quit),
             ]
         );
+        host.status = HostStatus::Stopped;
         assert_eq!(
-            menu(HostStatus::Stopped, &[]),
+            menu(&host, &[]),
             [
                 item("Open Iris", Command::Open),
                 label("Sharing: Off"),
@@ -166,6 +194,12 @@ mod tests {
                 item("Quit Iris", Command::Quit),
             ]
         );
+        host.windows_service = Some(ServiceState::Running);
+        assert_eq!(
+            menu(&host, &[])[1],
+            Entry::Online("Sharing (Service)".into())
+        );
+        assert!(green_dot().is_some());
     }
 
     #[test]

@@ -101,8 +101,10 @@ mod service {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use iris_host::self_install;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::Notify;
+    use tokio::task::spawn_blocking;
     use tokio::time::interval;
 
     use crate::state::{HostEvent, ServiceState};
@@ -115,6 +117,8 @@ mod service {
 
     pub async fn watch(events: UnboundedSender<HostEvent>, changed: Arc<Notify>) {
         let mut last = None;
+        let mut told = false;
+        let mut compared = false;
         let mut checks = interval(CHECK);
         loop {
             tokio::select! {
@@ -122,10 +126,20 @@ mod service {
                 () = changed.notified() => checks.reset_after(STARTUP),
                 () = events.closed() => return,
             }
-            let state = tokio::task::spawn_blocking(query).await.ok().flatten();
-            if let Some(state) = state.filter(|_| state != last) {
-                last = Some(state);
+            let state = spawn_blocking(query).await.ok().flatten();
+            // The app waits for the first answer, even if Windows would not say.
+            if !told || (state.is_some() && state != last) {
+                told = true;
+                last = state;
                 let _ = events.send(HostEvent::WindowsService(state));
+            }
+            let installed = matches!(state, Some(ServiceState::Running | ServiceState::Stopped));
+            if installed && !compared {
+                compared = true;
+                let outdated = spawn_blocking(self_install::installed_service_needs_update);
+                if outdated.await.unwrap_or(false) {
+                    let _ = events.send(HostEvent::ServiceOutdated);
+                }
             }
         }
     }

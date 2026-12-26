@@ -524,8 +524,11 @@ pub enum HostEvent {
         public_key: [u8; 32],
     },
     TrustedClients(Vec<PeerInfo>),
-    WindowsService(ServiceState),
-    /// Installing or removing remote unlock is over.
+    /// `None` when Windows would not say.
+    WindowsService(Option<ServiceState>),
+    /// The Windows service runs another version of this program.
+    ServiceOutdated,
+    /// Installing, updating or removing remote unlock is over.
     RemoteUnlockChanged(Result<(), String>),
 }
 
@@ -537,7 +540,9 @@ pub struct HostPanelState {
     pub trusted: Vec<PeerInfo>,
     /// `None` until Windows has told.
     pub windows_service: Option<ServiceState>,
-    /// While remote unlock is being installed or removed.
+    /// The service runs another version of this program.
+    pub service_outdated: bool,
+    /// While remote unlock is being installed, updated or removed.
     pub changing_unlock: bool,
     pub error: Option<String>,
 }
@@ -566,12 +571,24 @@ impl HostPanelState {
                 self.take_pending(&public_key);
             }
             HostEvent::TrustedClients(trusted) => self.trusted = trusted,
-            HostEvent::WindowsService(service) => self.windows_service = Some(service),
+            HostEvent::WindowsService(service) => self.windows_service = service,
+            HostEvent::ServiceOutdated => self.service_outdated = true,
             HostEvent::RemoteUnlockChanged(result) => {
                 self.changing_unlock = false;
+                self.service_outdated &= result.is_err();
                 self.error = result.err().map(|error| format!("Remote unlock: {error}"));
             }
         }
+        // The service has the port, so this device is shared all the same. From `HostError::Bind`.
+        let port_taken = |error: &mut String| error.contains("cannot listen on");
+        if self.shared_by_service() {
+            self.error.take_if(port_taken);
+        }
+    }
+
+    /// The Windows service is the host, instead of this app.
+    pub fn shared_by_service(&self) -> bool {
+        self.windows_service == Some(ServiceState::Running)
     }
 
     pub fn take_pending(&mut self, public_key: &[u8; 32]) -> Option<PeerInfo> {
@@ -589,6 +606,9 @@ impl HostPanelState {
     }
 
     pub fn status_label(&self) -> String {
+        if self.shared_by_service() {
+            return "Sharing (Service)".into();
+        }
         match self.status {
             HostStatus::Stopped => "Stopped".into(),
             HostStatus::Starting => "Starting…".into(),
@@ -881,6 +901,32 @@ mod tests {
         assert_eq!(panel.error.as_deref(), Some("port in use"));
         panel.starting();
         assert!(panel.error.is_none());
+    }
+
+    #[test]
+    fn a_running_service_counts_as_sharing() {
+        let failed = |error: &str| HostEvent::Failed(format!("Could not share: {error}"));
+        let port_taken = || failed("cannot listen on 0.0.0.0:7890: in use (os error 10048)");
+        let running = || HostEvent::WindowsService(Some(ServiceState::Running));
+
+        // Whichever comes first.
+        for events in [[port_taken(), running()], [running(), port_taken()]] {
+            let mut panel = HostPanelState::default();
+            panel.starting();
+            events.into_iter().for_each(|event| panel.apply(event));
+            assert_eq!(panel.error, None);
+            assert_eq!(panel.status_label(), "Sharing (Service)");
+        }
+
+        let mut panel = HostPanelState::default();
+        panel.apply(failed("the identity is damaged"));
+        panel.apply(running());
+        assert!(panel.error.is_some());
+
+        panel.apply(HostEvent::WindowsService(Some(ServiceState::Stopped)));
+        assert_eq!(panel.status_label(), "Stopped");
+        panel.apply(port_taken());
+        assert!(panel.error.is_some());
     }
 
     #[test]

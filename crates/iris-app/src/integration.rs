@@ -65,7 +65,8 @@ pub trait HostBackendBridge {
     /// What viewers can browse, download and upload.
     fn file_access(&self) -> &FileAccess;
     /// Called once at startup. Expected right away: `TrustedClients`. On Windows,
-    /// `WindowsService` follows, and again whenever it changes.
+    /// `WindowsService` follows, and again whenever it changes. `ServiceOutdated` comes at most
+    /// once, after the service was found.
     fn subscribe(&self, events: UnboundedSender<HostEvent>);
     /// Answered by `Listening` or `Failed`.
     fn start(&self, port: u16);
@@ -76,7 +77,7 @@ pub trait HostBackendBridge {
     fn revoke(&self, public_key: [u8; 32]);
     /// Answered by `TrustedClients`.
     fn rename(&self, _public_key: [u8; 32], _label: String) {}
-    /// Installs or removes the service for remote unlock, once an administrator has agreed.
+    /// Installs, updates or removes the service for remote unlock, once an administrator has agreed.
     /// Installing first stops sharing, with `Stopped`, because the service needs the port.
     /// Answered by `RemoteUnlockChanged`.
     fn set_remote_unlock(&self, enabled: bool);

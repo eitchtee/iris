@@ -3,8 +3,11 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, Stateful, Task, Window};
-use iris_host::FileAccess;
+use gpui::{
+    div, prelude::*, px, rgb, Context, Div, Entity, EventEmitter, FontWeight, Stateful, Task,
+    Window,
+};
+use iris_host::{cli, FileAccess};
 use iris_proto::auth::DeviceId;
 use tokio::sync::mpsc;
 
@@ -15,6 +18,12 @@ use crate::ui::{self, button, card, dot, notice, row, theme, title_and_detail, B
 use crate::views::devices::Rename;
 
 const PERMISSION_CHECK: Duration = Duration::from_secs(5);
+const SERVICE_ACTIVE: &str = "Active in background — Lock Screen & UAC enabled";
+
+/// A device asks for approval.
+pub struct PairingRequested;
+
+impl EventEmitter<PairingRequested> for HostView {}
 
 pub struct HostView {
     store: Store,
@@ -22,8 +31,12 @@ pub struct HostView {
     backend: Option<Rc<dyn HostBackendBridge>>,
     state: HostPanelState,
     config: AppConfig,
+    /// Sharing starts once Windows has told that its service does not share already.
+    start_unless_service: bool,
     /// Sharing was on when remote unlock was enabled, and goes on if that fails.
     resume_sharing: bool,
+    /// Nobody asked for the update that is going on, so nobody needs to know if it fails.
+    auto_updating: bool,
     device_id: DeviceId,
     device_name: String,
     port: Entity<TextInput>,
@@ -52,7 +65,9 @@ impl HostView {
             backend.subscribe(sender);
             if config.auto_share {
                 state.starting();
-                backend.start(config.host_port);
+                if !cfg!(windows) {
+                    backend.start(config.host_port);
+                }
             }
         }
         Self {
@@ -76,11 +91,13 @@ impl HostView {
                     }
                 }
             }),
+            start_unless_service: cfg!(windows) && backend.is_some() && config.auto_share,
             store,
             backend,
             state,
             config,
             resume_sharing: false,
+            auto_updating: false,
             rename: None,
             device_id,
             device_name,
@@ -95,6 +112,7 @@ impl HostView {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        self.start_unless_service = false;
         if self.state.status == HostStatus::Stopped {
             let port = self.port.read(cx).text().trim().parse().ok();
             let Some(host_port) = port.filter(|port| *port != 0) else {
@@ -138,17 +156,50 @@ impl HostView {
     }
 
     fn host_event(&mut self, event: HostEvent, cx: &mut Context<Self>) {
-        if let HostEvent::RemoteUnlockChanged(result) = &event {
-            let resume = std::mem::take(&mut self.resume_sharing) && result.is_err();
-            if let Some(backend) = self.backend.as_ref().filter(|_| resume) {
-                self.state.starting();
-                backend.start(self.config.host_port);
-                self.config.auto_share = true;
-                self.save_config();
+        let service_told = matches!(event, HostEvent::WindowsService(_));
+        let update = event == HostEvent::ServiceOutdated && !self.state.changing_unlock;
+        let mut hide_error = false;
+        match &event {
+            HostEvent::PairingRequested(_) => cx.emit(PairingRequested),
+            HostEvent::RemoteUnlockChanged(result) => {
+                hide_error = std::mem::take(&mut self.auto_updating);
+                let resume = std::mem::take(&mut self.resume_sharing) && result.is_err();
+                if let Some(backend) = self.backend.as_ref().filter(|_| resume) {
+                    self.state.starting();
+                    backend.start(self.config.host_port);
+                    self.config.auto_share = true;
+                    self.save_config();
+                }
             }
+            _ => {}
         }
         self.state.apply(event);
+        if hide_error {
+            self.state.error = None;
+        }
+        if service_told {
+            self.make_way_or_start();
+        }
+        if update {
+            self.set_remote_unlock(true, cx);
+            self.auto_updating = true;
+        }
         cx.notify();
+    }
+
+    /// Either the Windows service shares this device or the app does, as they use the same port.
+    fn make_way_or_start(&mut self) {
+        let start = std::mem::take(&mut self.start_unless_service);
+        let Some(backend) = &self.backend else {
+            return;
+        };
+        if !self.state.shared_by_service() {
+            if start {
+                backend.start(self.config.host_port);
+            }
+        } else if self.state.status != HostStatus::Stopped {
+            backend.stop();
+        }
     }
 
     fn set_remote_unlock(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -197,6 +248,7 @@ impl HostView {
 
     fn sharing_card(&self, cx: &mut Context<Self>) -> Div {
         let stopped = self.state.status == HostStatus::Stopped;
+        let by_service = self.state.shared_by_service();
         let available = self.backend.is_some();
         let enabled = available && !self.state.changing_unlock;
         let (label, kind) = if stopped {
@@ -204,10 +256,21 @@ impl HostView {
         } else {
             ("Stop sharing", ButtonKind::Danger)
         };
-        let status = if available {
+        let status = if by_service {
+            "Sharing via Remote Unlock Service".into()
+        } else if available {
             self.state.status_label()
         } else {
             "Sharing is not available in this build".into()
+        };
+        let port = if by_service {
+            // shortcut: `install-service.ps1 -Port` can set another, ask the service if that matters.
+            div().child(cli::Options::default().port.to_string())
+        } else if stopped {
+            div().w(px(120.)).child(self.port.clone())
+        } else {
+            // The field would suggest that the port can change while sharing.
+            div().child(self.port.read(cx).text().to_owned())
         };
         card()
             .child(
@@ -219,10 +282,12 @@ impl HostView {
                             .flex_1()
                             .text_size(px(16.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(status),
+                            .child(status)
+                            .when(by_service, |status| status.child(ui::muted(SERVICE_ACTIVE))),
                     )
-                    .child(
+                    .children((!by_service).then(|| {
                         button("toggle-sharing", label, kind, enabled)
+                            .debug_selector(|| "toggle-sharing".into())
                             .h(px(44.))
                             .px_6()
                             .text_size(px(15.))
@@ -230,8 +295,8 @@ impl HostView {
                                 button.on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_sharing(cx);
                                 }))
-                            }),
-                    ),
+                            })
+                    })),
             )
             .child(detail("Device ID", self.device_id.to_string()))
             .child(detail("Name", self.device_name.clone()))
@@ -242,12 +307,7 @@ impl HostView {
                 };
                 detail("File transfer", access)
             }))
-            .child(row(false).child(label_cell("Port")).child(if stopped {
-                div().w(px(120.)).child(self.port.clone())
-            } else {
-                // The field would suggest that the port can change while sharing.
-                div().child(self.port.read(cx).text().to_owned())
-            }))
+            .child(row(false).child(label_cell("Port")).child(port))
     }
 
     fn pairing_requests(&self, cx: &mut Context<Self>) -> Div {
@@ -329,6 +389,18 @@ impl HostView {
             })
     }
 
+    /// Shown after an update that was declined or failed.
+    fn update_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        button(
+            "update-service",
+            "Update Service",
+            ButtonKind::Primary,
+            true,
+        )
+        .debug_selector(|| "update-service".into())
+        .on_click(cx.listener(|this, _, _, cx| this.set_remote_unlock(true, cx)))
+    }
+
     fn readiness(&self, cx: &mut Context<Self>) -> Div {
         let checks = platform_checks(&self.state);
         card().children(checks.into_iter().enumerate().map(|(index, check)| {
@@ -342,6 +414,12 @@ impl HostView {
                 .child(title_and_detail(check.name, check.detail))
                 .child(ui::muted(status))
                 .children(
+                    (check.installed == Some(true)
+                        && self.state.service_outdated
+                        && !self.state.changing_unlock)
+                        .then(|| self.update_button(cx)),
+                )
+                .children(
                     check
                         .installed
                         .filter(|_| self.backend.is_some())
@@ -353,6 +431,7 @@ impl HostView {
 
 pub fn status_color(state: &HostPanelState) -> u32 {
     match state.status {
+        _ if state.shared_by_service() => theme::ONLINE,
         HostStatus::Stopped => theme::FAINT,
         HostStatus::Starting => theme::WARNING,
         HostStatus::Listening { .. } => theme::ONLINE,
@@ -391,7 +470,7 @@ fn platform_checks(state: &HostPanelState) -> Vec<Check> {
     use crate::state::ServiceState;
 
     let detail = match state.windows_service {
-        Some(ServiceState::Running) => "Active — Lock Screen & UAC enabled",
+        Some(ServiceState::Running) => SERVICE_ACTIVE,
         Some(ServiceState::Stopped) => "IrisHostService is installed but not running",
         Some(ServiceState::NotInstalled) => {
             "Lets approved devices see and use the lock screen and UAC prompts"
@@ -587,7 +666,9 @@ mod tests {
         assert!(cx.debug_bounds("remote-unlock").is_none());
 
         tell(cx, HostEvent::Listening { port: 9000 });
-        tell(cx, HostEvent::WindowsService(ServiceState::NotInstalled));
+        let service = |state| HostEvent::WindowsService(Some(state));
+        assert!(calls.0.borrow().is_empty());
+        tell(cx, service(ServiceState::NotInstalled));
         click(cx);
         // Nothing more can be asked for until this is over.
         click(cx);
@@ -606,7 +687,7 @@ mod tests {
         click(cx);
         tell(cx, HostEvent::Stopped);
         tell(cx, HostEvent::RemoteUnlockChanged(Ok(())));
-        tell(cx, HostEvent::WindowsService(ServiceState::Running));
+        tell(cx, service(ServiceState::Running));
         assert_eq!(calls.0.borrow().len(), 2);
         assert_eq!(store.load_config().unwrap(), config(false));
 
@@ -615,6 +696,59 @@ mod tests {
         tell(cx, HostEvent::RemoteUnlockChanged(Err("canceled".into())));
         // Sharing was off already.
         assert_eq!(calls.0.borrow().len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn an_outdated_service_is_updated_once_unasked_and_shares_instead_of_the_app(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::state::ServiceState;
+
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let config = AppConfig {
+            auto_share: true,
+            ..Default::default()
+        };
+        store.save_config(&config).unwrap();
+        let calls = Calls::default();
+        let backend = Box::new(calls.clone());
+        let id = DeviceIdentity::generate().device_id();
+        let (view, cx) =
+            cx.add_window_view(|_, cx| HostView::new(store, Some(backend), id, "desk".into(), cx));
+        let tell = |cx: &mut gpui::VisualTestContext, event| {
+            view.update(cx, |view, cx| view.host_event(event, cx));
+            cx.run_until_parked();
+        };
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("toggle-sharing").is_some());
+
+        tell(cx, HostEvent::WindowsService(Some(ServiceState::Running)));
+        tell(cx, HostEvent::Stopped);
+        assert_eq!(*calls.0.borrow(), [None]);
+        assert!(cx.debug_bounds("toggle-sharing").is_none());
+        assert!(cx.debug_bounds("update-service").is_none());
+
+        tell(cx, HostEvent::ServiceOutdated);
+        assert_eq!(*calls.2.borrow(), [true]);
+        assert!(cx.debug_bounds("update-service").is_none());
+
+        // Declined.
+        tell(cx, HostEvent::RemoteUnlockChanged(Err("canceled".into())));
+        assert_eq!(*calls.2.borrow(), [true]);
+        assert!(view.read_with(cx, |view, _| view.state.error.is_none()));
+        let update = cx.debug_bounds("update-service").unwrap();
+        cx.simulate_click(update.center(), Modifiers::none());
+        assert_eq!(*calls.2.borrow(), [true, true]);
+
+        // This time the user asked.
+        tell(cx, HostEvent::RemoteUnlockChanged(Err("canceled".into())));
+        assert!(view.read_with(cx, |view, _| view.state.error.is_some()));
+        tell(cx, HostEvent::RemoteUnlockChanged(Ok(())));
+        assert!(cx.debug_bounds("update-service").is_none());
+        // The app never shared.
+        assert_eq!(*calls.0.borrow(), [None]);
     }
 
     #[gpui::test]
@@ -643,6 +777,11 @@ mod tests {
         assert_eq!(store.load_config().unwrap(), config(true));
 
         let (view, calls) = open(cx);
+        // Also if Windows would not say whether the service runs.
+        view.update(cx, |view, cx| {
+            view.host_event(HostEvent::WindowsService(None), cx);
+            view.host_event(HostEvent::WindowsService(None), cx);
+        });
         assert_eq!(*calls.borrow(), [Some(9000)]);
         view.update(cx, |view, cx| {
             assert_eq!(view.state.status, HostStatus::Starting);

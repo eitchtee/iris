@@ -39,6 +39,8 @@ fn current_exe() -> Result<PathBuf, String> {
 }
 
 #[cfg(windows)]
+pub use platform::installed_service_needs_update;
+#[cfg(windows)]
 pub(crate) use platform::show_error;
 
 #[cfg(windows)]
@@ -56,6 +58,7 @@ mod platform {
         time::{Duration, Instant},
     };
 
+    use sha2::{Digest, Sha256};
     use windows::{
         core::{w, GUID, HSTRING, PCWSTR, PWSTR},
         Win32::{
@@ -95,8 +98,12 @@ mod platform {
         service_manager::{ServiceManager, ServiceManagerAccess},
     };
 
-    use super::{current_exe, read_pairings};
-    use crate::{cli::Options, storage, win_service::SERVICE_NAME};
+    use super::{current_exe, read_pairings, Pairings};
+    use crate::{
+        cli::Options,
+        storage,
+        win_service::{query_service_status, SERVICE_NAME},
+    };
 
     /// Also of the rule that `install-service.ps1` makes.
     const FIREWALL_RULE: &str = "name=Iris Host";
@@ -116,6 +123,7 @@ mod platform {
         import_pairings_from: Option<&Path>,
     ) -> Result<(), String> {
         let pairings = read_pairings(import_pairings_from)?;
+        let was_running = query_service_status()?.running;
         // First, because it fails without administrator rights.
         let manager =
             manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
@@ -124,7 +132,22 @@ mod platform {
             | ServiceAccess::START
             | ServiceAccess::CHANGE_CONFIG;
         let installed = open(&manager, access)?;
-        if let Some(service) = &installed {
+        let result = replace_service(&manager, access, installed.as_ref(), exe_path, pairings);
+        if let (Err(_), true, Some(service)) = (&result, was_running, &installed) {
+            // A failed update must not take the lock screen away. Fails if it still runs.
+            let _ = service.start::<&OsStr>(&[]);
+        }
+        result
+    }
+
+    fn replace_service(
+        manager: &ServiceManager,
+        access: ServiceAccess,
+        installed: Option<&Service>,
+        exe_path: &Path,
+        pairings: Pairings,
+    ) -> Result<(), String> {
+        if let Some(service) = installed {
             stop(service)?;
         }
 
@@ -152,14 +175,20 @@ mod platform {
             account_name: None,
             account_password: None,
         };
+        let created;
         let service = match installed {
-            Some(service) => service
-                .change_config(&info)
-                .map(|()| service)
-                .map_err(describe("changing the service"))?,
-            None => manager
-                .create_service(&info, access)
-                .map_err(describe("creating the service"))?,
+            Some(service) => {
+                service
+                    .change_config(&info)
+                    .map_err(describe("changing the service"))?;
+                service
+            }
+            None => {
+                created = manager
+                    .create_service(&info, access)
+                    .map_err(describe("creating the service"))?;
+                &created
+            }
         };
         let restart = |seconds| ServiceAction {
             action_type: ServiceActionType::Restart,
@@ -283,7 +312,7 @@ mod platform {
 
     /// `None` if the service is not installed.
     fn open(manager: &ServiceManager, access: ServiceAccess) -> Result<Option<Service>, String> {
-        if !crate::win_service::query_service_status()?.installed {
+        if !query_service_status()?.installed {
             return Ok(None);
         }
         manager
@@ -338,19 +367,44 @@ mod platform {
         }
     }
 
-    fn copy_program(from: &Path, to: &Path) -> Result<(), String> {
-        let same = to.canonicalize().is_ok_and(|to| {
-            from.canonicalize()
-                .is_ok_and(|from| from.as_os_str() == to.as_os_str())
-        });
-        if same {
+    /// Whether the service runs another version of this program. `false` if there is none, or if
+    /// nothing can tell. Reads both programs whole, so don't call it on the UI thread.
+    pub fn installed_service_needs_update() -> bool {
+        match (current_exe(), installed_exe()) {
+            (Ok(current), Ok(installed)) => differs(&current, &installed).unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    pub(super) fn differs(current: &Path, installed: &Path) -> io::Result<bool> {
+        if same_file(current, installed) {
+            return Ok(false);
+        }
+        if fs::metadata(current)?.len() != fs::metadata(installed)?.len() {
+            return Ok(true);
+        }
+        let hash = |path| fs::read(path).map(Sha256::digest);
+        Ok(hash(current)? != hash(installed)?)
+    }
+
+    fn same_file(a: &Path, b: &Path) -> bool {
+        matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+
+    pub(super) fn copy_program(from: &Path, to: &Path) -> Result<(), String> {
+        if same_file(from, to) {
             return Ok(());
         }
+        // Whole before it takes the place of the old one, which stays if anything fails.
+        let staged = to.with_extension("new");
         to.parent()
             .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| when_released(|| fs::copy(from, to)))
-            .map(drop)
-            .map_err(|e| format!("copying {} to {}: {e}", from.display(), to.display()))
+            .and_then(|()| fs::copy(from, &staged))
+            .and_then(|_| when_released(|| fs::rename(&staged, to)))
+            .map_err(|e| {
+                let _ = fs::remove_file(&staged);
+                format!("copying {} to {}: {e}", from.display(), to.display())
+            })
     }
 
     /// Every user may create folders in ProgramData. One that somebody else prepared could hold
@@ -792,6 +846,29 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_service_with_another_program_is_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let [app, installed] = ["app.exe", r"Iris\iris-host.exe"].map(|name| dir.path().join(name));
+        std::fs::write(&app, "new 1").unwrap();
+        assert!(platform::differs(&app, &installed).is_err());
+
+        platform::copy_program(&app, &installed).unwrap();
+        assert!(!platform::differs(&app, &installed).unwrap());
+        assert!(!platform::differs(&app, &dir.path().join(r"Iris\..\APP.exe")).unwrap());
+        // The same size, then another.
+        for old in ["old 1", "oldest"] {
+            std::fs::write(&installed, old).unwrap();
+            assert!(platform::differs(&app, &installed).unwrap(), "{old}");
+        }
+
+        platform::copy_program(&app, &installed).unwrap();
+        assert_eq!(std::fs::read(&installed).unwrap(), b"new 1");
+        let files = std::fs::read_dir(installed.parent().unwrap()).unwrap();
+        assert_eq!(files.count(), 1);
     }
 
     #[cfg(windows)]
