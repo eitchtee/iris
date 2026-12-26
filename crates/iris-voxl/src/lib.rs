@@ -38,6 +38,7 @@ pub mod hub;
 pub mod hw_encoder;
 #[cfg(target_os = "linux")]
 pub mod input;
+pub mod keep_awake;
 pub mod live_audio;
 pub mod live_capture;
 pub mod live_input;

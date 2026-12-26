@@ -14,8 +14,8 @@ use iris_host::{
     protected_windows::protected_windows,
     tls::certificate_fingerprint,
     ActiveSessionInfo, CapturedFrame, CapturedPlane, FileAccess, FrameSource, HostBackend,
-    HostConfig, HostError, HostHandle, HostServer, HostSessionEvent, LiveHostBackend,
-    PairingPrompt, SessionPermissions, TrustStore,
+    HostConfig, HostError, HostHandle, HostServer, HostSessionEvent, KeepAwakeGuard,
+    LiveHostBackend, PairingPrompt, SessionPermissions, TrustStore,
 };
 use iris_proto::{
     auth::{content_sha256, DeviceIdentity},
@@ -549,6 +549,7 @@ async fn unknown_client_pairs_and_stays_paired_across_restarts() {
     let (mut client, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
     let promised = Capabilities::GAME_MODE | Capabilities::MULTI_MONITOR;
     let promised = promised | Capabilities::FILE_TRANSFER | Capabilities::QUIC_MEDIA;
+    let promised = promised | Capabilities::KEEP_AWAKE;
     assert_eq!(client.1, promised);
     assert_eq!(verdict["status"], "pairing_required");
     assert_eq!(f.host.status().connected_clients, 0);
@@ -1508,6 +1509,39 @@ async fn speakers_come_back_when_the_last_viewer_leaves() {
     drop(b);
     viewers(0).await;
     assert_eq!(muting(), ["muted: true", "muted: false"]);
+}
+
+/// The only test here that asks for it, because the guards of the whole process count.
+#[tokio::test]
+async fn the_host_stays_awake_while_a_viewer_asks_for_it() {
+    let f = start().await;
+    let (mut a, _) = Client::paired(&f).await;
+    let (mut b, _) = Client::paired(&f).await;
+    assert_eq!(KeepAwakeGuard::count(), 0);
+    for (enabled, count) in [(true, 1), (true, 1), (false, 0), (true, 1)] {
+        a.send(ControlMessage::SetKeepHostAwake { enabled }).await;
+        a.sync().await;
+        assert_eq!(KeepAwakeGuard::count(), count);
+    }
+    b.send(ControlMessage::SetKeepHostAwake { enabled: true })
+        .await;
+    b.sync().await;
+    assert_eq!(KeepAwakeGuard::count(), 2);
+
+    let guards = async |count| {
+        let released = async {
+            while KeepAwakeGuard::count() != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), released).await.unwrap();
+    };
+    drop(a);
+    guards(1).await;
+    b.sync().await;
+    assert_eq!(KeepAwakeGuard::count(), 1);
+    drop(b);
+    guards(0).await;
 }
 
 #[tokio::test]

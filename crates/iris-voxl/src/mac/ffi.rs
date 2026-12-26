@@ -217,7 +217,15 @@ extern "C" {
 extern "C" {
     pub fn IOPMAssertionDeclareUserActivity(name: CFStringRef, user_type: u32, id: *mut u32)
         -> i32;
+    pub fn IOPMAssertionCreateWithName(
+        kind: CFStringRef,
+        level: u32,
+        name: CFStringRef,
+        id: *mut u32,
+    ) -> i32;
+    pub fn IOPMAssertionRelease(id: u32) -> i32;
 }
+pub const kIOPMAssertionLevelOn: u32 = 255;
 /// A user in front of the Mac (`kIOPMUserActiveRemote` doesn't turn the display on).
 pub const kIOPMUserActiveLocal: u32 = 0;
 

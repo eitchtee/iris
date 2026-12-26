@@ -176,6 +176,12 @@ pub struct HostSessionPrefs {
     pub media_transport: MediaTransportPref,
     #[serde(default)]
     pub stream_quality: StreamQuality,
+    /// Keeps this device's displays on while connected.
+    #[serde(default = "default_true")]
+    pub keep_client_awake: bool,
+    /// Asks the host to keep its displays on while connected.
+    #[serde(default = "default_true")]
+    pub keep_host_awake: bool,
 }
 
 impl Default for HostSessionPrefs {
@@ -194,6 +200,8 @@ impl Default for HostSessionPrefs {
             video_codec: VideoCodecPref::Auto,
             media_transport: MediaTransportPref::Auto,
             stream_quality: StreamQuality::Balanced,
+            keep_client_awake: true,
+            keep_host_awake: true,
         }
     }
 }
@@ -516,6 +524,8 @@ pub struct SessionHudState {
     pub video_codec: VideoCodecPref,
     pub media_transport: MediaTransportPref,
     pub stream_quality: StreamQuality,
+    pub keep_client_awake: bool,
+    pub keep_host_awake: bool,
     /// What carries the media now.
     pub active_transport: MediaTransport,
     /// Whether game mode follows `host_mouse_grabbed`.
@@ -560,6 +570,8 @@ impl Default for SessionHudState {
             video_codec: VideoCodecPref::Auto,
             media_transport: MediaTransportPref::Auto,
             stream_quality: StreamQuality::Balanced,
+            keep_client_awake: true,
+            keep_host_awake: true,
             active_transport: MediaTransport::Tcp,
             auto_game_mode: true,
             host_mouse_grabbed: false,
@@ -1100,6 +1112,7 @@ mod tests {
         assert_eq!(expected.video_codec, VideoCodecPref::Auto);
         assert_eq!(expected.media_transport, MediaTransportPref::Auto);
         assert_eq!(expected.stream_quality, StreamQuality::Balanced);
+        assert!(expected.keep_client_awake && expected.keep_host_awake);
     }
 
     #[test]
@@ -1151,6 +1164,8 @@ mod tests {
             video_codec: VideoCodecPref::Hevc,
             media_transport: MediaTransportPref::Tcp,
             stream_quality: StreamQuality::Native,
+            keep_client_awake: false,
+            keep_host_awake: false,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();
         assert_eq!(store.load_host_prefs("a:1"), prefs);

@@ -41,6 +41,9 @@ impl Capabilities {
     /// The host can stream at other resolutions, for clients that ask with
     /// [`ControlMessage::SetStreamQuality`].
     pub const STREAM_QUALITY: Self = Self(1 << 15);
+    /// The host can keep its displays on, for clients that ask with
+    /// [`ControlMessage::SetKeepHostAwake`].
+    pub const KEEP_AWAKE: Self = Self(1 << 16);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -165,6 +168,11 @@ pub enum ControlMessage {
     /// Ask the host to raise the Secure Attention Sequence (Ctrl+Alt+Del).
     SendSas,
     WakeDisplay,
+    /// Keep the host's displays on while this session lasts. Only for hosts with
+    /// [`Capabilities::KEEP_AWAKE`].
+    SetKeepHostAwake {
+        enabled: bool,
+    },
 
     /// Silence the host's own speakers. Clients still get the sound.
     SetHostAudioMute {
@@ -631,6 +639,10 @@ mod tests {
             ),
             (ControlMessage::SendSas, json!({"type": "send_sas"})),
             (ControlMessage::WakeDisplay, json!({"type": "wake_display"})),
+            (
+                ControlMessage::SetKeepHostAwake { enabled: true },
+                json!({"type": "set_keep_host_awake", "enabled": true}),
+            ),
             (
                 ControlMessage::SetHostAudioMute { muted: true },
                 json!({"type": "set_host_audio_mute", "muted": true}),

@@ -111,6 +111,7 @@ Unknown bits are ignored.
 | 13 | `HEVC` (see [Video codec](#video-codec)) |
 | 14 | `QUIC_MEDIA` (see [QUIC media](#quic-media)) |
 | 15 | `STREAM_QUALITY` (see [Stream quality](#stream-quality)) |
+| 16 | `KEEP_AWAKE` (see [Keeping the host awake](#keeping-the-host-awake)) |
 
 ## Binary frames
 
@@ -273,6 +274,14 @@ stream as with `native`.
 
 A new choice starts a new generation. `display_changed` still has the size of the display, so clients
 take the size of the video from the video itself.
+
+### Keeping the host awake
+
+`set_keep_host_awake` has a boolean `enabled`: whether the host keeps its displays from going to
+sleep. Older hosts don't know the message and hang up, so clients send it only to hosts that set
+`KEEP_AWAKE`. A session starts with it off, and it ends with the session. The displays may sleep
+again once no session asks for them to stay on. It doesn't turn on a display that sleeps already;
+`wake_display` does.
 
 ### Host cursor
 

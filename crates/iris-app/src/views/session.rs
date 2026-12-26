@@ -15,6 +15,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, Role, ScrollDelta,
     ScrollEvent, SharedString, Stateful, Subscription, Task, Toggled, UTF16Selection, Window,
 };
+use iris_host::KeepAwakeGuard;
 use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
@@ -184,6 +185,8 @@ pub struct SessionView {
     clipboard_guard: SharedGuard,
     /// Set while live, if the host shares its clipboard.
     clipboard: Option<ClipboardSync>,
+    /// Set while live, if the user wants this device's displays to stay on.
+    keep_awake: Option<KeepAwakeGuard>,
     /// Followed by the thread that plays the sound.
     muted: Arc<AtomicBool>,
     _updates: Task<()>,
@@ -281,6 +284,7 @@ impl SessionView {
             notice: None,
             clipboard_guard: new_guard(true),
             clipboard: None,
+            keep_awake: None,
             muted,
             _updates: connection.updates,
             _pictures: connection.pictures,
@@ -390,6 +394,7 @@ impl SessionView {
         if first {
             self.restore_prefs();
         }
+        self.sync_keep_awake();
         // Otherwise the client tells once it has tried.
         if !host.capabilities.contains(Capabilities::QUIC_MEDIA) {
             self.check_transport();
@@ -444,6 +449,13 @@ impl SessionView {
         if prefs.stream_quality != StreamQuality::Balanced && has(Capabilities::STREAM_QUALITY) {
             self.client
                 .send(ClientCommand::SetStreamQuality(prefs.stream_quality));
+        }
+        self.hud.keep_client_awake = prefs.keep_client_awake;
+        self.hud.keep_host_awake = prefs.keep_host_awake;
+        // A session starts without it. The client remembers it for a host that lacks the feature,
+        // which may come back from the lost link in a newer version.
+        if prefs.keep_host_awake {
+            self.client.send(ClientCommand::SetKeepHostAwake(true));
         }
         // Only to mute: other clients share the host's speakers and may have muted them.
         if prefs.host_audio_muted && has(Capabilities::HOST_AUDIO_MUTE) {
@@ -514,6 +526,7 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         self.phase = Phase::Reconnecting { attempt, reason };
+        self.sync_keep_awake();
         self.clipboard = None;
         self.leave_picture();
         self.sync_focus(window, cx);
@@ -526,6 +539,7 @@ impl SessionView {
 
     fn ended(&mut self, reason: String, cx: &mut Context<Self>) {
         self.phase = Phase::Ended(reason);
+        self.sync_keep_awake();
         self.stop_capture();
         self.files = None;
         self.clipboard = None;
@@ -964,6 +978,30 @@ impl SessionView {
         self.leave_picture();
         self.client.send(ClientCommand::SetShowHostCursor(on));
         self.change_prefs(|prefs| prefs.show_host_cursor = on);
+        cx.notify();
+    }
+
+    fn sync_keep_awake(&mut self) {
+        if !self.is_live() || !self.hud.keep_client_awake {
+            self.keep_awake = None;
+        } else if self.keep_awake.is_none() {
+            self.keep_awake = Some(KeepAwakeGuard::acquire());
+        }
+    }
+
+    fn toggle_keep_client_awake(&mut self, cx: &mut Context<Self>) {
+        let on = !self.hud.keep_client_awake;
+        self.hud.keep_client_awake = on;
+        self.sync_keep_awake();
+        self.change_prefs(|prefs| prefs.keep_client_awake = on);
+        cx.notify();
+    }
+
+    fn toggle_keep_host_awake(&mut self, cx: &mut Context<Self>) {
+        let on = !self.hud.keep_host_awake;
+        self.hud.keep_host_awake = on;
+        self.client.send(ClientCommand::SetKeepHostAwake(on));
+        self.change_prefs(|prefs| prefs.keep_host_awake = on);
         cx.notify();
     }
 
@@ -1854,6 +1892,26 @@ impl SessionView {
                     hud.show_host_cursor,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_host_cursor(cx)))
+                .into_any_element(),
+            );
+        }
+        items.push(
+            check_row(
+                "keep-client-awake",
+                "Keep client screen awake",
+                hud.keep_client_awake,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_keep_client_awake(cx)))
+            .into_any_element(),
+        );
+        if has(Capabilities::KEEP_AWAKE) {
+            items.push(
+                check_row(
+                    "keep-host-awake",
+                    "Keep host screen awake",
+                    hud.keep_host_awake,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_keep_host_awake(cx)))
                 .into_any_element(),
             );
         }
@@ -3224,7 +3282,13 @@ mod tests {
         // Nothing but the defaults was saved.
         let restored = commands(&mut receiver);
         let hevc = ClientCommand::SetVideoCodec(VideoCodec::Hevc);
-        let defaults = [ClientCommand::SetFollowMode(FollowMode::Off), hevc.clone()];
+        let awake = ClientCommand::SetKeepHostAwake(true);
+        assert!(restored.contains(&awake), "{restored:?}");
+        let defaults = [
+            ClientCommand::SetFollowMode(FollowMode::Off),
+            hevc.clone(),
+            awake,
+        ];
         let sends_input = |c: &ClientCommand| matches!(c, ClientCommand::SendInput(_));
         assert!(
             restored
@@ -3244,6 +3308,8 @@ mod tests {
             view.set_video_codec(VideoCodecPref::Hevc, cx);
             view.set_media_transport(MediaTransportPref::Tcp, cx);
             view.set_stream_quality(StreamQuality::Sharp, cx);
+            view.toggle_keep_client_awake(cx);
+            view.toggle_keep_host_awake(cx);
             view.hud.collapsed = false;
         });
         click("audio-menu", &mut window);
@@ -3267,6 +3333,8 @@ mod tests {
             video_codec: VideoCodecPref::Hevc,
             media_transport: MediaTransportPref::Tcp,
             stream_quality: StreamQuality::Sharp,
+            keep_client_awake: false,
+            keep_host_awake: false,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
         // The escape chord is not a choice for the next session.
@@ -3295,6 +3363,7 @@ mod tests {
             assert!(!view.hud.auto_game_mode && view.hud.host_audio_muted);
             assert!(view.hud.show_host_cursor && view.keys.swap_ctrl_cmd);
             assert!(!view.clipboard_enabled() && view.muted.load(Relaxed));
+            assert!(!view.hud.keep_host_awake && view.keep_awake.is_none());
         });
 
         // After a lost link the session goes on as it was, whatever is saved. The client restores
@@ -3323,6 +3392,43 @@ mod tests {
         // This window never was fullscreen.
         gone.fullscreen = false;
         assert_eq!(store.load_host_prefs("desk:7890"), gone);
+    }
+
+    #[gpui::test]
+    fn the_screen_stays_awake_only_while_connected_and_wanted(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        let awake =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.keep_awake.is_some());
+        connect_with(&view, Capabilities::KEEP_AWAKE, cx);
+        assert!(awake(cx));
+        let reason = "gone".into();
+        client_event(&view, ClientEvent::Reconnecting { attempt: 1, reason }, cx);
+        assert!(!awake(cx));
+        connect_with(&view, Capabilities::KEEP_AWAKE, cx);
+        assert!(awake(cx));
+
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            cx.notify();
+        });
+        click("input-menu", cx);
+        for on in [false, true] {
+            click("keep-client-awake", cx);
+            assert_eq!(awake(cx), on);
+        }
+        commands(&mut receiver);
+        for on in [false, true] {
+            click("keep-host-awake", cx);
+            let ask = ClientCommand::SetKeepHostAwake(on);
+            assert_eq!(commands(&mut receiver), [ask]);
+        }
+        // An older host has nothing to switch.
+        connect_with(&view, Capabilities::default(), cx);
+        assert!(cx.debug_bounds("keep-client-awake").is_some());
+        assert!(cx.debug_bounds("keep-host-awake").is_none());
+
+        client_event(&view, ClientEvent::Disconnected("over".into()), cx);
+        assert!(!awake(cx));
     }
 
     #[gpui::test]

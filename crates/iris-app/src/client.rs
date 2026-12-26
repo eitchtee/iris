@@ -60,7 +60,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::HOST_CURSOR.0
         | Capabilities::CURSOR_SHAPE.0
         | Capabilities::QUIC_MEDIA.0
-        | Capabilities::STREAM_QUALITY.0,
+        | Capabilities::STREAM_QUALITY.0
+        | Capabilities::KEEP_AWAKE.0,
 );
 
 #[derive(Debug, Clone)]
@@ -151,6 +152,9 @@ pub enum ClientCommand {
     SetMediaTransport(MediaTransportPref),
     /// Not sent to hosts without [`Capabilities::STREAM_QUALITY`].
     SetStreamQuality(StreamQuality),
+    /// Whether the host keeps its displays on. Not sent to hosts without
+    /// [`Capabilities::KEEP_AWAKE`].
+    SetKeepHostAwake(bool),
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -253,7 +257,7 @@ impl IrisClient {
 
     /// Commands sent before `Connected` or after the end are ignored. While reconnecting, only
     /// the choice of display, follow mode, input mode, muted host speakers, host cursor, codec,
-    /// quality and transport is kept.
+    /// quality, transport and whether the host stays awake is kept.
     pub fn send(&self, command: ClientCommand) {
         let _ = self.commands.send(command);
     }
@@ -275,6 +279,7 @@ struct Choices {
     show_host_cursor: Option<bool>,
     video_codec: Option<VideoCodec>,
     stream_quality: Option<StreamQuality>,
+    keep_host_awake: Option<bool>,
     /// Followed by [`quic::run`].
     media_transport: watch::Sender<MediaTransportPref>,
 }
@@ -289,6 +294,7 @@ impl Choices {
             ClientCommand::SetShowHostCursor(show) => self.show_host_cursor = Some(*show),
             ClientCommand::SetVideoCodec(codec) => self.video_codec = Some(*codec),
             ClientCommand::SetStreamQuality(quality) => self.stream_quality = Some(*quality),
+            ClientCommand::SetKeepHostAwake(on) => self.keep_host_awake = Some(*on),
             ClientCommand::SetMediaTransport(pref) => {
                 self.media_transport.send_replace(*pref);
             }
@@ -304,6 +310,7 @@ impl Choices {
         let cursor = self.show_host_cursor.map(ClientCommand::SetShowHostCursor);
         let codec = self.video_codec.map(ClientCommand::SetVideoCodec);
         let quality = self.stream_quality.map(ClientCommand::SetStreamQuality);
+        let awake = self.keep_host_awake.map(ClientCommand::SetKeepHostAwake);
         display
             .into_iter()
             .chain(follow)
@@ -312,6 +319,7 @@ impl Choices {
             .chain(cursor)
             .chain(codec)
             .chain(quality)
+            .chain(awake)
     }
 }
 
@@ -694,6 +702,7 @@ fn understands(host: Capabilities, command: &ClientCommand) -> bool {
         ClientCommand::SetVideoCodec(_) => host.contains(Capabilities::HEVC),
         ClientCommand::SetMediaTransport(_) => host.contains(Capabilities::QUIC_MEDIA),
         ClientCommand::SetStreamQuality(_) => host.contains(Capabilities::STREAM_QUALITY),
+        ClientCommand::SetKeepHostAwake(_) => host.contains(Capabilities::KEEP_AWAKE),
         _ => true,
     }
 }
@@ -773,6 +782,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SetShowHostCursor(show) => ControlMessage::SetShowHostCursor { show },
         ClientCommand::SetVideoCodec(codec) => ControlMessage::SetVideoCodec { codec },
         ClientCommand::SetStreamQuality(quality) => ControlMessage::SetStreamQuality { quality },
+        ClientCommand::SetKeepHostAwake(enabled) => ControlMessage::SetKeepHostAwake { enabled },
         ClientCommand::SetMediaTransport(pref) => ControlMessage::SetMediaTransport {
             transport: match pref {
                 MediaTransportPref::Tcp => MediaTransport::Tcp,
@@ -1349,11 +1359,13 @@ mod tests {
         let sharp = ControlMessage::SetStreamQuality {
             quality: StreamQuality::Sharp,
         };
+        let awake = ControlMessage::SetKeepHostAwake { enabled: true };
         let keyframe = ControlMessage::RequestKeyframe;
         let (client, mut events) = host.connect(None);
         let mut socket = host.admit(&mut events).await;
         client.send(ClientCommand::SetVideoCodec(VideoCodec::Hevc));
         client.send(ClientCommand::SetStreamQuality(StreamQuality::Sharp));
+        client.send(ClientCommand::SetKeepHostAwake(true));
         let tcp = ClientCommand::SetMediaTransport(MediaTransportPref::Tcp);
         client.send(tcp);
         client.send(ClientCommand::RequestKeyframe);
@@ -1364,6 +1376,7 @@ mod tests {
         for (capabilities, expected) in [
             (old | Capabilities::HEVC, vec![&ask, &ask, &keyframe]),
             (old | Capabilities::STREAM_QUALITY, vec![&sharp, &keyframe]),
+            (old | Capabilities::KEEP_AWAKE, vec![&awake, &keyframe]),
             (old, vec![&keyframe]),
         ] {
             host.capabilities = capabilities;

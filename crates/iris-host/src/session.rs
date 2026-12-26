@@ -29,6 +29,7 @@ use iris_voxl::{
     cursor_shape::CursorShapeTracker,
     encoder_trait::{create_encoder, EncoderConfig, Frame, Plane, VideoEncoder},
     follow::FollowController,
+    keep_awake::KeepAwakeGuard,
     mouse_grab::MouseGrabDetector,
 };
 use parking_lot::{Condvar, Mutex};
@@ -157,6 +158,7 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
         capabilities: host.backend.capabilities()
             | Capabilities::MULTI_MONITOR
             | Capabilities::FILE_TRANSFER
+            | Capabilities::KEEP_AWAKE
             | if host.quic {
                 Capabilities::QUIC_MEDIA
             } else {
@@ -510,6 +512,8 @@ struct Session {
     mouse_grab: MouseGrabDetector,
     cursor_shape: CursorShapeTracker,
     mode: InputMode,
+    /// Set while the client wants the displays to stay on.
+    keep_awake: Option<KeepAwakeGuard>,
     /// Of the client's last update, and of ours.
     clipboard_sequence: Option<u64>,
     clipboard_sent: u64,
@@ -590,6 +594,7 @@ impl Session {
             mouse_grab: MouseGrabDetector::default(),
             cursor_shape: CursorShapeTracker::default(),
             mode: InputMode::Desktop,
+            keep_awake: None,
             clipboard_sequence: None,
             clipboard_sent: 0,
             clipboard_hash: None,
@@ -911,6 +916,9 @@ impl Session {
                 }
             }
             ControlMessage::WakeDisplay => self.host.backend.wake_display(),
+            ControlMessage::SetKeepHostAwake { enabled } => {
+                self.keep_awake = enabled.then(KeepAwakeGuard::acquire);
+            }
             ControlMessage::SetHostAudioMute { muted } => self.host.backend.set_audio_muted(muted),
             ControlMessage::SetShowHostCursor { show } => {
                 self.show_cursor = show;
