@@ -57,6 +57,31 @@ class DataTest {
     }
 
     @Test
+    fun `where a host says it can be reached is saved, and IPv6 comes last`() {
+        val (lan, tailnet) = "192.168.1.50:7890" to "100.64.0.2:7890"
+        val (home, name) = "[2001:db8::2]:7890" to "desk.tail1.ts.net:7890"
+        val connected = """{"type":"connected","name":"a","address":"$home","deviceId":"ID-a",""" +
+            """"advertisedAddresses":["$lan","$tailnet"],"capabilities":0,"certSha256":"a"}"""
+        val host = json.decodeFromString<SessionEvent>(connected) as SessionEvent.Connected
+        val reached = device("a", host.address, *host.advertisedAddresses.toTypedArray())
+        assertEquals(listOf(lan, tailnet, home), emptyList<SavedDevice>().withConnected(reached).single().addresses)
+
+        // Hosts of older versions tell no addresses.
+        val saved = listOf(device("a", tailnet, name)).withConnected(device("a", home))
+        assertEquals(listOf(tailnet, name, home), saved.single().addresses)
+        val nearby = listOf(home, lan).map { NearbyHost("ID-a", "a", null, it) }
+        assertEquals(listOf(lan, tailnet, name, home), saved.single().candidates(nearby))
+    }
+
+    @Test
+    fun `a new host takes away only the address where it answered`() {
+        val (shared, own) = "172.17.0.1:7890" to "192.168.1.60:7890"
+        val saved = listOf(device("a", shared))
+        assertEquals(listOf(device("a", shared), device("b", shared, own)), saved.withConnected(device("b", own, shared))
+            .map { it.copy(addresses = it.addresses.sorted()) })
+    }
+
+    @Test
     fun `a typed name leads to the machine`() {
         val desk = device("Desk", "192.168.1.50:7890", "desk:7890")
         // The user's name for the host that announces itself as "attic".

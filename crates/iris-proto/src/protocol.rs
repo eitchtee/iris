@@ -83,6 +83,10 @@ pub struct ServerHello {
     pub public_key: [u8; 32],
     pub device_name: String,
     pub capabilities: Capabilities,
+    /// `host:port` of where else the host may be reached, best first. Hosts before 0.1.18 leave
+    /// it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -447,9 +451,22 @@ mod tests {
                     public_key: [1; 32],
                     device_name: "desk".into(),
                     capabilities: Capabilities::HW_ENCODE,
+                    addresses: Vec::new(),
                 }),
                 json!({"type": "server_hello", "protocol_version": 1, "public_key": key,
                        "device_name": "desk", "capabilities": 128}),
+            ),
+            (
+                ControlMessage::ServerHello(ServerHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    public_key: [1; 32],
+                    device_name: "desk".into(),
+                    capabilities: Capabilities::HW_ENCODE,
+                    addresses: vec!["192.168.1.50:7890".into(), "100.64.0.2:7890".into()],
+                }),
+                json!({"type": "server_hello", "protocol_version": 1, "public_key": key,
+                       "device_name": "desk", "capabilities": 128,
+                       "addresses": ["192.168.1.50:7890", "100.64.0.2:7890"]}),
             ),
             (
                 ControlMessage::AuthChallenge { nonce: [1; 32] },

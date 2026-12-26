@@ -6,6 +6,8 @@ import kotlin.math.min
 class Viewport {
     private var viewWidth = 0f
     private var viewHeight = 0f
+    private var videoWidth = 0
+    private var videoHeight = 0
     private var fittedWidth = 0f
     private var fittedHeight = 0f
 
@@ -18,14 +20,24 @@ class Viewport {
     val width get() = fittedWidth * zoom
     val height get() = fittedHeight * zoom
 
+    /**
+     * Keeps the zoom and what is in the middle of the view, because the view also changes with the
+     * keyboard and the toolbar. Only a video of another size starts over.
+     */
     fun resize(viewWidth: Float, viewHeight: Float, videoWidth: Int, videoHeight: Int) {
-        if (videoWidth <= 0 || videoHeight <= 0) return
+        if (viewWidth <= 0 || viewHeight <= 0 || videoWidth <= 0 || videoHeight <= 0) return
+        val centerX = remoteX(this.viewWidth / 2)
+        val centerY = remoteY(this.viewHeight / 2)
+        if (videoWidth != this.videoWidth || videoHeight != this.videoHeight) zoom = 1f
+        this.videoWidth = videoWidth
+        this.videoHeight = videoHeight
         this.viewWidth = viewWidth
         this.viewHeight = viewHeight
         val scale = min(viewWidth / videoWidth, viewHeight / videoHeight)
         fittedWidth = videoWidth * scale
         fittedHeight = videoHeight * scale
-        zoom = 1f
+        left = viewWidth / 2 - centerX * width
+        top = viewHeight / 2 - centerY * height
         keepInside()
     }
 

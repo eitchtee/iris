@@ -41,7 +41,7 @@ use tokio::{
 };
 
 use crate::{
-    clean_name, quic,
+    clean_name, discovery, quic,
     server::{Host, Live},
     ActiveSessionInfo, CapturedFrame, HostBackend, HostSessionEvent, PairingPrompt,
     SessionPermissions,
@@ -164,6 +164,8 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
             } else {
                 Capabilities::default()
             },
+        // Looked up for every client, because laptops move between networks.
+        addresses: discovery::reachable_addresses(host.bind_addr),
     });
     send(socket, &hello).await?;
     if client.protocol_version != PROTOCOL_VERSION {

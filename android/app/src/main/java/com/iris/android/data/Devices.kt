@@ -80,7 +80,7 @@ data class SavedDevice(
     /** Whether the user chose [name]. Otherwise it follows the host's own. */
     val customName: Boolean = false,
     val os: HostOs? = null,
-    /** Normalized, the one that last worked first. */
+    /** Normalized, by [rank], and the one that last worked first among its equals. */
     val addresses: List<String>,
     val prefs: HostSessionPrefs = HostSessionPrefs(),
 ) {
@@ -91,19 +91,20 @@ data class SavedDevice(
 data class NearbyHost(val deviceId: String, val name: String, val os: HostOs?, val address: String)
 
 /**
- * Adds [device], or updates the entry of the same host and keeps what the user chose there. A new
- * host takes its address away from the one that had it.
+ * Adds [device], or updates the entry of the same host and keeps what the user chose there. The first
+ * address of [device] is where it answered, and a new host takes that one away from the host that had
+ * it. The others are only what the host says, and hosts on different networks can have the same.
  */
 fun List<SavedDevice>.withConnected(device: SavedDevice): List<SavedDevice> {
     val known = find { it.certSha256 == device.certSha256 }
         ?: return mapNotNull { other ->
-            val left = other.addresses - device.addresses.toSet()
+            val left = other.addresses - device.address
             if (left.isEmpty()) null else other.copy(addresses = left)
-        } + device
+        } + device.copy(addresses = device.addresses.bestFirst())
     val updated = known.copy(
         name = if (known.customName) known.name else device.name,
         os = device.os ?: known.os,
-        addresses = (device.addresses + known.addresses).distinct(),
+        addresses = (device.addresses + known.addresses).bestFirst(),
     )
     return map { if (it === known) updated else it }
 }
@@ -112,7 +113,20 @@ fun List<SavedDevice>.withConnected(device: SavedDevice): List<SavedDevice> {
 fun SavedDevice.candidates(nearby: List<NearbyHost>): List<String> {
     // Whoever connects checks the certificate, because an announced ID proves nothing.
     val announced = nearby.filter { it.deviceId == deviceId }.map { it.address }
-    return (announced + addresses).distinct()
+    return (announced + addresses).bestFirst()
+}
+
+private fun List<String>.bestFirst() = distinct().sortedBy(::rank)
+
+/**
+ * The local network, then Tailscale, then names, which may not resolve, and IPv6 last, because
+ * providers and privacy extensions keep changing it.
+ */
+private fun rank(address: String): Int {
+    val host = hostOf(address)
+    if (':' in host) return 3
+    val octets = host.split('.').map { it.toIntOrNull() ?: return 2 }
+    return if (octets[0] == 100 && octets.getOrNull(1) in 64..127) 1 else 0
 }
 
 /**

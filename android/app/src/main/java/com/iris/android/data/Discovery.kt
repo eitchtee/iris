@@ -41,8 +41,8 @@ fun nearbyHosts(context: Context, ownId: String): Flow<List<NearbyHost>> = callb
                 var host: NearbyHost? = null
                 // The IPv4 address can arrive a moment after the others.
                 for (attempt in 1..RESOLVE_ATTEMPTS) {
-                    host = manager.resolve(service)?.let(::describe)
-                    if (host != null) break
+                    host = manager.resolve(service)?.let(::describe) ?: host
+                    if (host != null && !host.address.startsWith('[')) break
                     delay(RESOLVE_INTERVAL_MS)
                 }
                 if (host != null && host.deviceId != ownId) hosts[service.serviceName] = host
@@ -91,10 +91,11 @@ private fun describe(service: NsdServiceInfo): NearbyHost? {
         @Suppress("DEPRECATION")
         listOfNotNull(service.host)
     }
-    val best = addresses
+    // Providers and privacy extensions keep changing IPv6 addresses.
+    val best = addresses.filterIsInstance<Inet4Address>().ifEmpty {
         // These lead nowhere without the name of the network interface, which is no part of an address.
-        .filterNot { it is Inet6Address && it.isLinkLocalAddress }
-        .sortedBy { it !is Inet4Address }
+        addresses.filterNot { it.isLinkLocalAddress }
+    }
     // Hosts also announce the addresses of virtual networks that only they can reach.
     val address = best.find { answers(it, service.port) } ?: best.firstOrNull() ?: return null
     return NearbyHost(

@@ -139,6 +139,8 @@ sealed interface SessionEvent {
     data class Connected(
         val name: String,
         val address: String,
+        /** Where else the host says it can be reached. */
+        val advertisedAddresses: List<String> = emptyList(),
         val deviceId: String,
         val capabilities: Int,
         val certSha256: String,

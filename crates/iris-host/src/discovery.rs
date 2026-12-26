@@ -3,7 +3,10 @@
 //! Announcements are not authenticated: anyone on the network can claim any ID or name. Only
 //! the TLS certificate and the pairing handshake prove who a host is.
 
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use iris_proto::protocol::PROTOCOL_VERSION;
 use mdns_sd::{Receiver, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -121,6 +124,38 @@ fn is_tailscale(ip: &IpAddr) -> bool {
     }
 }
 
+/// Where clients may reach a host that listens on `bound`, as `host:port` and best first.
+pub(crate) fn reachable_addresses(bound: SocketAddr) -> Vec<String> {
+    let ips = if bound.ip().is_unspecified() {
+        let interfaces = if_addrs::get_if_addrs().unwrap_or_else(|e| {
+            log::warn!("cannot list this device's addresses: {e}");
+            Vec::new()
+        });
+        let up = interfaces
+            .iter()
+            .filter(|i| i.oper_status != if_addrs::IfOperStatus::Down);
+        up.map(|i| i.ip()).collect()
+    } else {
+        vec![bound.ip()]
+    };
+    lasting(ips)
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, bound.port()).to_string())
+        .collect()
+}
+
+/// The addresses worth remembering, the LAN's before Tailscale's. IPv6 is left out, because
+/// providers and privacy extensions keep changing it.
+fn lasting(mut ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    ips.retain(|ip| match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified(),
+        IpAddr::V6(_) => false,
+    });
+    ips.sort_by_key(|ip| (is_tailscale(ip), *ip));
+    ips.dedup();
+    ips
+}
+
 /// `None` for services that aren't hosts this version can talk to.
 fn describe(service: &ResolvedService) -> Option<DiscoveredHost> {
     let text = |key| service.txt_properties.get_property_val_str(key);
@@ -170,6 +205,40 @@ mod tests {
             ]
             .map(|ip| ip.parse::<IpAddr>().unwrap())
         );
+    }
+
+    #[test]
+    fn only_lasting_addresses_are_told_to_clients() {
+        let ips = [
+            "100.64.0.1",
+            "127.0.0.1",
+            "192.168.0.2",
+            "169.254.7.7",
+            "2001:db8::2",
+            "fe80::1",
+            "::1",
+            "fd7a:115c:a1e0::1",
+            "10.0.0.2",
+            "192.168.0.2",
+            "172.16.0.2",
+            "100.127.255.254",
+        ];
+        let kept = lasting(ips.map(|ip| ip.parse().unwrap()).into());
+        let expected = [
+            "10.0.0.2",
+            "172.16.0.2",
+            "192.168.0.2",
+            "100.64.0.1",
+            "100.127.255.254",
+        ];
+        assert_eq!(kept, expected.map(|ip| ip.parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn a_host_bound_to_one_address_tells_no_other() {
+        let told = |bound: &str| reachable_addresses(bound.parse().unwrap());
+        assert_eq!(told("192.168.0.2:7900"), ["192.168.0.2:7900"]);
+        assert!(told("127.0.0.1:7890").is_empty());
     }
 
     #[tokio::test]

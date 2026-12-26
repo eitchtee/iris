@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use futures_util::stream::FuturesUnordered;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use iris_proto::auth::{content_sha256, DeviceId, DeviceIdentity};
 use iris_proto::frame::BinaryFrame;
@@ -35,8 +36,12 @@ use crate::state::{MediaTransportPref, StreamStats, DEFAULT_PORT};
 
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// For an address while there are others left to try.
+/// For an address without a pinned certificate while there are others left to try.
 const FAILOVER_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long an address is tried alone before the next one joins.
+const HEAD_START: Duration = Duration::from_millis(250);
+/// More than any host needs, so that none fills the list of saved addresses.
+const MAX_ADVERTISED: usize = 16;
 /// A dead link accepts no more data, and the system would retry for minutes before saying so.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -82,6 +87,8 @@ pub struct ConnectedHost {
     pub name: String,
     /// The one of [`ConnectOptions::addresses`] that led to the host.
     pub address: String,
+    /// Where else the host says it can be reached, normalized.
+    pub advertised_addresses: Vec<String>,
     pub device_id: DeviceId,
     /// Features both peers support.
     pub capabilities: Capabilities,
@@ -402,34 +409,54 @@ async fn cancelled(commands: &mut UnboundedReceiver<ClientCommand>, choices: &mu
     }
 }
 
-/// Connects to the first address where the host answers, and returns the hash of its certificate.
+/// Connects to the address where the host answers first, and returns the hash of its certificate.
 /// Moves that address to the front, where the next attempt starts.
 async fn open_any(
     options: &mut ConnectOptions,
     reconnecting: bool,
 ) -> Result<(Socket, [u8; 32]), ClientError> {
-    let mut failure = None;
+    let pinned_cert = options.pinned_cert;
     let last = options.addresses.len().saturating_sub(1);
-    for index in 0..options.addresses.len() {
-        let limit = if index == last {
-            CONNECT_TIMEOUT
-        } else {
-            FAILOVER_TIMEOUT
+    let mut waiting = options
+        .addresses
+        .iter()
+        .enumerate()
+        .map(|(index, address)| {
+            let limit = if pinned_cert.is_some() || index == last {
+                CONNECT_TIMEOUT
+            } else {
+                FAILOVER_TIMEOUT
+            };
+            async move { (index, open(address, pinned_cert, limit).await) }
+        });
+    let mut attempts = FuturesUnordered::from_iter(waiting.next());
+    let mut failure = None;
+    let (index, connection) = loop {
+        let result = tokio::select! {
+            result = attempts.next() => result,
+            // Without a pin, whichever answers is trusted, so the better address gets its full time.
+            () = sleep(HEAD_START), if pinned_cert.is_some() && waiting.len() > 0 => {
+                attempts.extend(waiting.next());
+                continue;
+            }
         };
-        match open(&options.addresses[index], options.pinned_cert, limit).await {
-            Ok(connection) => {
-                options.addresses[..=index].rotate_right(1);
-                return Ok(connection);
+        match result {
+            Some((index, Ok(connection))) => break (index, connection),
+            Some((_, Err(error))) => {
+                // The user has to hear of a changed certificate. But a session that was running can
+                // wait for the host to come back while another machine has one of its addresses.
+                if failure.is_none() || error.is_link_loss() == reconnecting {
+                    failure = Some(error);
+                }
+                attempts.extend(waiting.next());
             }
-            // The user has to hear of a changed certificate. But a session that was running can
-            // wait for the host to come back while another machine has one of its addresses.
-            Err(error) if failure.is_none() || error.is_link_loss() == reconnecting => {
-                failure = Some(error);
-            }
-            Err(_) => {}
+            None => return Err(failure.unwrap_or(ClientError::InvalidAddress)),
         }
-    }
-    Err(failure.unwrap_or(ClientError::InvalidAddress))
+    };
+    // Gives up on the others.
+    drop(attempts);
+    options.addresses[..=index].rotate_right(1);
+    Ok(connection)
 }
 
 async fn open(
@@ -537,10 +564,23 @@ async fn handshake(
         cert_sha256,
         session_token.as_deref(),
     );
+    let address = options.addresses[0].clone();
+    // One that is malformed would spoil the saved device.
+    let advertised = host.addresses.iter().take(MAX_ADVERTISED);
+    let advertised_addresses: Vec<_> = advertised
+        .filter_map(|address| normalize_address(address).ok())
+        .collect();
+    // For when this device changes networks during the session.
+    for address in &advertised_addresses {
+        if !options.addresses.contains(address) {
+            options.addresses.push(address.clone());
+        }
+    }
     let _ = events
         .send(ClientEvent::Connected(ConnectedHost {
             name: host.device_name,
-            address: options.addresses[0].clone(),
+            address,
+            advertised_addresses,
             device_id,
             capabilities: host.capabilities & capabilities,
             cert_sha256,
@@ -905,6 +945,8 @@ mod tests {
         cert_sha256: [u8; 32],
         identity: DeviceIdentity,
         capabilities: Capabilities,
+        /// What it says of itself.
+        addresses: Vec<String>,
     }
 
     impl TestHost {
@@ -926,6 +968,7 @@ mod tests {
                 capabilities: Capabilities::CLIPBOARD
                     | Capabilities::HW_ENCODE
                     | Capabilities::AUTO_GAME_MODE,
+                addresses: Vec::new(),
             }
         }
 
@@ -973,6 +1016,7 @@ mod tests {
                     public_key: self.identity.public_key(),
                     device_name: "desk".into(),
                     capabilities: self.capabilities,
+                    addresses: self.addresses.clone(),
                 }),
             )
             .await;
@@ -1071,6 +1115,7 @@ mod tests {
             Some(ClientEvent::Connected(ConnectedHost {
                 name: "desk".into(),
                 address: host.address(),
+                advertised_addresses: Vec::new(),
                 device_id: host.identity.device_id(),
                 capabilities: Capabilities::CLIPBOARD | Capabilities::AUTO_GAME_MODE,
                 cert_sha256: host.cert_sha256,
@@ -1202,7 +1247,8 @@ mod tests {
         let started = Instant::now();
         let (_client, mut events) = TestHost::connect_to(addresses, Some(host.cert_sha256));
         let mut socket = host.authenticate(PROTOCOL_VERSION).await;
-        assert!(started.elapsed() < CONNECT_TIMEOUT);
+        // The one that is silent costs its head start, not its whole time.
+        assert!(started.elapsed() < FAILOVER_TIMEOUT);
         say(&mut socket, accepted()).await;
         let Some(ClientEvent::Connected(connected)) = events.recv().await else {
             panic!("expected connected")
@@ -1217,6 +1263,31 @@ mod tests {
         reconnecting(&mut events, 2).await;
         host.listener = TcpListener::bind(address).await.unwrap();
         host.authenticate(PROTOCOL_VERSION).await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_host_is_found_where_it_said_it_would_be() {
+        let mut host = TestHost::start().await;
+        let elsewhere = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = elsewhere.local_addr().unwrap().to_string();
+        host.addresses = vec!["not an address".into(), other.clone()];
+        let (_client, mut events) = host.connect(None);
+        let mut socket = host.authenticate(PROTOCOL_VERSION).await;
+        say(&mut socket, accepted()).await;
+        let Some(ClientEvent::Connected(connected)) = events.recv().await else {
+            panic!("expected connected")
+        };
+        assert_eq!(connected.advertised_addresses, [other.as_str()]);
+
+        host.listener = elsewhere;
+        drop(socket);
+        reconnecting(&mut events, 1).await;
+        let mut socket = host.authenticate(PROTOCOL_VERSION).await;
+        say(&mut socket, accepted()).await;
+        let Some(ClientEvent::Connected(connected)) = events.recv().await else {
+            panic!("expected connected")
+        };
+        assert_eq!(connected.address, other);
     }
 
     #[tokio::test]

@@ -51,6 +51,12 @@ client                                  host
 Both hellos carry `protocol_version`, `public_key`, `device_name` and `capabilities`.
 A peer that receives a different `protocol_version` closes the connection.
 
+`server_hello` may also carry `addresses`, a list of `host:port` strings: the IPv4 addresses of
+the host's network interfaces, those of the LAN before those of Tailscale. The client saves them once
+it is accepted, and tries them when the host stops answering where it was. They prove nothing, so
+the client still checks the certificate wherever they lead. Hosts leave the field out when they have
+nothing to list, as do versions before 0.1.18.
+
 The client signs these bytes, concatenated:
 
 ```text

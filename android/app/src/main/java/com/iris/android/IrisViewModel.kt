@@ -89,7 +89,7 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
             deviceId = host.deviceId,
             name = host.name,
             os = found?.os ?: windows,
-            addresses = listOf(host.address),
+            addresses = listOf(host.address) + host.advertisedAddresses,
         )
         store.devices.update { it.withConnected(device) }
         return devices.value.first { it.certSha256 == host.certSha256 }.prefs

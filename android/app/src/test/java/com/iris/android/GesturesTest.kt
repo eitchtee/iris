@@ -472,6 +472,23 @@ class GesturesTest {
     }
 
     @Test
+    fun `the keyboard leaves the zoom and the middle of the picture alone`() {
+        viewport.pinch(3f, 400f, 200f, 0f, 0f)
+        val (x, y) = viewport.remoteX(500f) to viewport.remoteY(250f)
+        viewport.resize(1000f, 300f, 2000, 1000)
+        assertEquals(3f, viewport.zoom)
+        assertEquals(x, viewport.remoteX(500f), 0.001f)
+        assertEquals(y, viewport.remoteY(150f), 0.001f)
+        viewport.resize(1000f, 500f, 2000, 1000)
+        assertEquals(3f, viewport.zoom)
+        assertEquals(x, viewport.remoteX(500f), 0.001f)
+
+        viewport.resize(1000f, 500f, 1920, 1080)
+        assertEquals(1f, viewport.zoom)
+        assertEquals(0f, viewport.top, 0.01f)
+    }
+
+    @Test
     fun `the picture stays while the pointer is in view`() {
         assertFalse(viewport.followPointer(1f, 1f))
         assertEquals(0f, viewport.left)

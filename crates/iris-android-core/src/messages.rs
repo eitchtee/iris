@@ -159,6 +159,7 @@ pub enum Event {
     Connected {
         name: String,
         address: String,
+        advertised_addresses: Vec<String>,
         device_id: String,
         capabilities: u32,
         cert_sha256: String,
@@ -249,6 +250,7 @@ impl SessionState {
                 Event::Connected {
                     name: host.name,
                     address: host.address,
+                    advertised_addresses: host.advertised_addresses,
                     device_id: host.device_id.to_string(),
                     capabilities: host.capabilities.0,
                     cert_sha256: to_hex(&host.cert_sha256),

@@ -3198,6 +3198,7 @@ mod tests {
         ClientEvent::Connected(ConnectedHost {
             name: "desk".into(),
             address: "desk:7890".into(),
+            advertised_addresses: Vec::new(),
             device_id: DeviceIdentity::generate().device_id(),
             // Without the clipboard, which would be this machine's.
             capabilities: Capabilities::GAME_MODE

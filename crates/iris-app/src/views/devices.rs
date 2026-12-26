@@ -194,9 +194,11 @@ impl DevicesView {
         let device = SavedDevice {
             name: host.name.clone(),
             os,
-            alternate_addresses: Vec::from_iter(
-                Some(host.address.clone()).filter(|reached| *reached != address),
-            ),
+            alternate_addresses: std::iter::once(&host.address)
+                .chain(&host.advertised_addresses)
+                .filter(|other| **other != address)
+                .cloned()
+                .collect(),
             address,
             cert_sha256: host.cert_sha256,
             prefs: HostSessionPrefs::default(),
@@ -552,6 +554,7 @@ mod tests {
         let host = |name: &str, cert| ConnectedHost {
             name: name.into(),
             address: "a:1".into(),
+            advertised_addresses: Vec::new(),
             device_id: DeviceIdentity::generate().device_id(),
             capabilities: Capabilities::default(),
             cert_sha256: [cert; 32],
@@ -623,6 +626,7 @@ mod tests {
         let host = |address: &str| ConnectedHost {
             name: "Desk".into(),
             address: address.into(),
+            advertised_addresses: Vec::new(),
             device_id: DeviceIdentity::generate().device_id(),
             capabilities: Capabilities::default(),
             cert_sha256: [1; 32],
@@ -662,6 +666,16 @@ mod tests {
         let saved = store.load_devices().unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].alternate_addresses, [tailnet]);
+
+        let second = "10.0.0.2:7890";
+        let told = ConnectedHost {
+            advertised_addresses: [second, lan, tailnet].map(String::from).into(),
+            ..host(lan)
+        };
+        view.update(cx, |view, cx| view.remember(lan.into(), &told, cx));
+        let saved = store.load_devices().unwrap();
+        assert_eq!(saved[0].address, lan);
+        assert_eq!(saved[0].alternate_addresses, [tailnet, second]);
     }
 
     #[gpui::test]

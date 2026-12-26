@@ -169,6 +169,7 @@ impl Live {
 pub(crate) struct Host {
     pub identity: DeviceIdentity,
     pub device_name: String,
+    pub bind_addr: SocketAddr,
     pub trust: Arc<TrustStore>,
     /// A folder in it is resolved, so that resolved client paths can be compared with it.
     pub files: FileAccess,
@@ -272,6 +273,7 @@ impl HostServer {
         let host = Arc::new(Host {
             identity,
             device_name,
+            bind_addr,
             trust,
             files,
             backend: config.backend,
@@ -298,7 +300,6 @@ impl HostServer {
         }
         Ok(HostHandle {
             host,
-            bind_addr,
             tls_fingerprint: tls.fingerprint,
             advertiser,
         })
@@ -308,7 +309,6 @@ impl HostServer {
 /// A running host. Dropping it stops the host without waiting.
 pub struct HostHandle {
     host: Arc<Host>,
-    bind_addr: SocketAddr,
     tls_fingerprint: String,
     advertiser: Option<HostAdvertiser>,
 }
@@ -318,7 +318,7 @@ impl HostHandle {
         let live = self.host.live.lock();
         HostStatus {
             running: !self.host.cancel.is_cancelled(),
-            bind_addr: self.bind_addr,
+            bind_addr: self.host.bind_addr,
             device_id: self.host.identity.device_id().to_string(),
             connected_clients: live.len(),
             active_display_id: live.last().and_then(|l| l.display_id.clone()),
