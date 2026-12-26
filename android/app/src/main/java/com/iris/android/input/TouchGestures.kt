@@ -243,12 +243,12 @@ class TrackpadGestures(
     }
 
     private companion object {
-        const val PIXELS_PER_DP = 4.2f
+        const val PIXELS_PER_DP = 2.6f
 
         /** Precise when slow, and across the display in one swipe when fast. Speeds are in dp per ms. */
-        const val SLOWEST = 0.8f
-        const val ACCELERATION = 1.8f
-        const val FASTEST = 4.5f
+        const val SLOWEST = 0.6f
+        const val ACCELERATION = 1.2f
+        const val FASTEST = 3.5f
     }
 }
 

@@ -3011,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "iris-app"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "arboard",
  "bytes",
@@ -3055,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "iris-decode"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "bytes",
  "cpal",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "iris-host"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "iris-input-capture"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "iris-proto",
  "thiserror 2.0.24",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "iris-proto"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3132,7 +3132,7 @@ dependencies = [
 
 [[package]]
 name = "iris-voxl"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "axum",
  "base64 0.22.1",
