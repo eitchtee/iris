@@ -1501,7 +1501,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn media_foundation_hevc_has_a_packet_for_every_frame() {
+    fn media_foundation_hevc_decodes_to_the_same_picture() {
         let encoders = (0..)
             .take_while(|&skip| check_encoder(VideoCodec::Hevc, skip))
             .count();
@@ -1510,12 +1510,15 @@ mod tests {
         }
     }
 
-    /// The client's decoder, for what it can decode.
-    ///
-    /// shortcut: HEVC packets are checked but not decoded, until iris-decode can do that.
+    /// The client's decoder. `None` on a computer that can only encode HEVC.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn decoder(codec: VideoCodec) -> Option<Box<dyn iris_decode::video::VideoDecoder>> {
-        (codec == VideoCodec::H264).then(iris_decode::video::create_default_decoder)
+        use iris_decode::video::{create_decoder, create_default_decoder, Codec};
+
+        match codec {
+            VideoCodec::Hevc => create_decoder(Codec::Hevc).ok(),
+            _ => Some(create_default_decoder()),
+        }
     }
 
     /// Returns false if there are not that many encoders.

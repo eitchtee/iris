@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iris_app::backends::decoder::{self, hevc_decode_available};
 use iris_app::backends::files::HttpFiles;
 use iris_app::backends::host::{HostBridge, HostSettings};
 use iris_app::client::{ClientCommand, ClientEvent, ConnectOptions, IrisClient};
@@ -12,9 +13,14 @@ use iris_app::state::{HostEvent, PeerInfo};
 use iris_app::views::files_drawer::{FileEntry, FileTransferEvent, FileTransferRequest, Listing};
 use iris_app::Store;
 use iris_host::trust::{load_or_create_identity, TrustStore};
-use iris_host::{control_ipc, FileAccess, HostConfig, HostServer, SessionPermissions, StubBackend};
+use iris_host::{
+    control_ipc, FileAccess, FrameSource, HostBackend, HostConfig, HostServer, SessionPermissions,
+    StubBackend,
+};
 use iris_proto::auth::DeviceIdentity;
-use iris_proto::protocol::Capabilities;
+use iris_proto::frame::BinaryFrame;
+use iris_proto::protocol::{Capabilities, DisplayInfo, VideoCodec};
+use iris_voxl::encoder_trait::hevc_encode_available;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -318,4 +324,84 @@ async fn the_app_decides_for_the_service() {
     // The tablet's session goes with the service.
     service.abort();
     until!(host, HostEvent::SessionEnded(_) => ());
+}
+
+/// One grey display, encoded for real.
+struct GreyDisplay;
+
+impl HostBackend for GreyDisplay {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::HEVC
+    }
+
+    fn displays(&self) -> Result<Vec<DisplayInfo>, String> {
+        Ok(vec![DisplayInfo {
+            id: "grey".into(),
+            name: "Grey".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            is_primary: true,
+        }])
+    }
+
+    fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
+        StubBackend.open_display(display)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_codec_switches_while_the_video_goes_on() {
+    if !hevc_encode_available() || !hevc_decode_available() {
+        println!("skipped: this computer has no HEVC hardware");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = DeviceIdentity::generate();
+    load_or_create_identity(dir.path()).unwrap();
+    let trust = TrustStore::load(dir.path()).unwrap();
+    trust.add_trusted(&laptop.public_key(), "laptop").unwrap();
+    let (pairing, _prompts) = mpsc::channel(1);
+    let mut config = HostConfig::new(dir.path().into(), pairing);
+    config.bind_addr = (Ipv4Addr::LOCALHOST, 0).into();
+    config.files = FileAccess::Jailed(dir.path().join("files"));
+    config.backend = Arc::new(GreyDisplay);
+    let host = HostServer::start(config).await.unwrap();
+
+    let (client, mut events) = connect(host.status().bind_addr.port(), &laptop);
+    let connected = until!(events, ClientEvent::Connected(host) => host);
+    assert!(connected.capabilities.contains(Capabilities::HEVC));
+
+    let mut decoder = decoder::factory()().unwrap();
+    for wanted in [VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Hevc] {
+        client.send(ClientCommand::SetVideoCodec(wanted));
+        let (mut shown, mut reported) = (0, false);
+        while shown < 10 || !reported {
+            let event = until!(
+                events,
+                event @ (ClientEvent::VideoFrame(_) | ClientEvent::StreamStats(_)) => event
+            );
+            let frame = match event {
+                ClientEvent::VideoFrame(frame) => frame,
+                ClientEvent::StreamStats(stats) => {
+                    reported |= stats.codec == wanted;
+                    continue;
+                }
+                _ => unreachable!(),
+            };
+            let BinaryFrame::Video { codec, .. } = frame else {
+                unreachable!()
+            };
+            let picture = decoder.receive(frame);
+            let picture = picture.unwrap_or_else(|error| panic!("{codec:?}: {error:?}"));
+            let picture = picture.expect("a picture for every frame");
+            assert_eq!((picture.width, picture.height), (1280, 720));
+            let grey = &picture.bgra[picture.bgra.len() / 2..][..3];
+            assert!(grey.iter().all(|c| c.abs_diff(130) <= 4), "{grey:?}");
+            shown += usize::from(codec == wanted);
+        }
+    }
+    client.send(ClientCommand::Disconnect);
 }

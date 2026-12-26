@@ -61,6 +61,42 @@ impl HostOs {
     }
 }
 
+/// Which codec the user wants a host's video in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodecPref {
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+}
+
+impl VideoCodecPref {
+    /// The codec to ask the host for, given what both peers support.
+    pub fn resolve(self, both: Capabilities) -> VideoCodec {
+        match self {
+            Self::Auto | Self::Hevc if both.contains(Capabilities::HEVC) => VideoCodec::Hevc,
+            _ => VideoCodec::H264,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::H264 => codec_label(VideoCodec::H264),
+            Self::Hevc => codec_label(VideoCodec::Hevc),
+        }
+    }
+}
+
+pub fn codec_label(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "H.264",
+        VideoCodec::Hevc => "HEVC",
+        VideoCodec::Av1 => "AV1",
+    }
+}
+
 /// What the user last chose in sessions with one host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -84,6 +120,8 @@ pub struct HostSessionPrefs {
     /// Sends Ctrl as Cmd or Win, and the other way round.
     #[serde(default)]
     pub swap_ctrl_cmd: bool,
+    #[serde(default)]
+    pub video_codec: VideoCodecPref,
 }
 
 impl Default for HostSessionPrefs {
@@ -99,6 +137,7 @@ impl Default for HostSessionPrefs {
             fullscreen: false,
             show_host_cursor: false,
             swap_ctrl_cmd: false,
+            video_codec: VideoCodecPref::Auto,
         }
     }
 }
@@ -321,6 +360,7 @@ pub struct SessionHudState {
     pub game_mode: bool,
     pub host_audio_muted: bool,
     pub show_host_cursor: bool,
+    pub video_codec: VideoCodecPref,
     /// Whether game mode follows `host_mouse_grabbed`.
     pub auto_game_mode: bool,
     /// Whether a game on the host has taken the mouse for itself.
@@ -360,6 +400,7 @@ impl Default for SessionHudState {
             game_mode: false,
             host_audio_muted: false,
             show_host_cursor: false,
+            video_codec: VideoCodecPref::Auto,
             auto_game_mode: true,
             host_mouse_grabbed: false,
             auto_grab_suppressed: false,
@@ -799,6 +840,21 @@ mod tests {
             expected
         );
         assert!(!expected.fullscreen && !expected.show_host_cursor && !expected.swap_ctrl_cmd);
+        assert_eq!(expected.video_codec, VideoCodecPref::Auto);
+    }
+
+    #[test]
+    fn hevc_is_asked_for_only_where_both_peers_have_it() {
+        use VideoCodecPref::{Auto, Hevc, H264};
+        for (pref, with_hevc) in [
+            (Auto, VideoCodec::Hevc),
+            (Hevc, VideoCodec::Hevc),
+            (H264, VideoCodec::H264),
+        ] {
+            assert_eq!(pref.resolve(Capabilities::HEVC), with_hevc);
+            let without = Capabilities(!Capabilities::HEVC.0);
+            assert_eq!(pref.resolve(without), VideoCodec::H264);
+        }
     }
 
     #[test]
@@ -818,6 +874,7 @@ mod tests {
             fullscreen: true,
             show_host_cursor: true,
             swap_ctrl_cmd: true,
+            video_codec: VideoCodecPref::Hevc,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();
         assert_eq!(store.load_host_prefs("a:1"), prefs);

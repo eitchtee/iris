@@ -204,7 +204,7 @@ drops moves from older generations, so they cannot land on the wrong display.
 
 Sessions start with H.264. `set_video_codec` has a `codec`, `h264` or `hevc`, that the client would
 like from now on. The host ignores `av1`. Older hosts don't know the message and hang up, so clients
-send it only to hosts that set `HEVC`, which those do that have a hardware encoder for it.
+send it only to hosts that set `HEVC`, which those do that have a hardware encoder for it. Clients set it if they can decode it.
 
 A new choice starts a new generation. If the host can't encode HEVC after all, it goes back to H.264
 by itself, which may also happen in the middle of a generation, and stays there until the client

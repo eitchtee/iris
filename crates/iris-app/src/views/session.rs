@@ -33,7 +33,8 @@ use crate::integration::{
 use crate::keys::KeyForwarder;
 use crate::native_cursor::RemoteCursor;
 use crate::state::{
-    display_label, follow_mode_label, HostSessionPrefs, Rect, SessionHudState, Store, ToolbarMenu,
+    codec_label, display_label, follow_mode_label, HostSessionPrefs, Rect, SessionHudState, Store,
+    ToolbarMenu, VideoCodecPref,
 };
 use crate::toolbar_prefs::{
     fraction, snap_to_border, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore,
@@ -407,6 +408,12 @@ impl SessionView {
         // A session starts without it.
         if prefs.show_host_cursor && has(Capabilities::HOST_CURSOR) {
             self.client.send(ClientCommand::SetShowHostCursor(true));
+        }
+        self.hud.video_codec = prefs.video_codec;
+        // A session starts with H.264.
+        let codec = prefs.video_codec.resolve(capabilities);
+        if codec != VideoCodec::H264 {
+            self.client.send(ClientCommand::SetVideoCodec(codec));
         }
         // Only to mute: other clients share the host's speakers and may have muted them.
         if prefs.host_audio_muted && has(Capabilities::HOST_AUDIO_MUTE) {
@@ -919,6 +926,14 @@ impl SessionView {
         cx.notify();
     }
 
+    fn set_video_codec(&mut self, pref: VideoCodecPref, cx: &mut Context<Self>) {
+        self.hud.video_codec = pref;
+        let codec = pref.resolve(self.hud.capabilities);
+        self.client.send(ClientCommand::SetVideoCodec(codec));
+        self.change_prefs(|prefs| prefs.video_codec = pref);
+        cx.notify();
+    }
+
     fn send_sas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.client.send(ClientCommand::SendSas);
         self.hud.open_menu = None;
@@ -1194,14 +1209,7 @@ impl SessionView {
         if let Some(stats) = self.hud.stats {
             parts.push(format!("{:.0} fps", stats.fps));
             parts.push(format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0));
-            parts.push(
-                match stats.codec {
-                    VideoCodec::H264 => "H.264",
-                    VideoCodec::Hevc => "HEVC",
-                    VideoCodec::Av1 => "AV1",
-                }
-                .into(),
-            );
+            parts.push(format!("Codec: {}", codec_label(stats.codec)));
             parts.push(format!("Encode: {:.1} ms", stats.encode_ms));
         }
         if let Some(rtt) = self.hud.rtt_ms {
@@ -1730,6 +1738,7 @@ impl SessionView {
         if has(Capabilities::AUTO_FOLLOW) {
             items.push(self.follow_row(cx).into_any_element());
         }
+        items.push(self.codec_row(cx).into_any_element());
         if has(Capabilities::FULL_HOTKEY_CAPTURE) {
             items.push(
                 check_row("hotkeys", "Capture all hotkeys", hud.capture_hotkeys)
@@ -1804,31 +1813,34 @@ impl SessionView {
         ];
         let pills = modes.map(|mode| {
             let label = follow_mode_label(mode);
-            let on = self.hud.follow_mode == mode;
-            let kind = if on {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Secondary
-            };
-            button(label, label, kind, true)
+            pill(label, self.hud.follow_mode == mode, true)
                 .debug_selector(|| format!("follow-{label}"))
                 .aria_label(format!("Auto-follow: {label}"))
-                .aria_selected(on)
-                .h(px(22.))
-                .px_2()
-                .text_size(px(11.))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_follow_mode(mode, cx)))
         });
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_2()
-            .py_1()
-            .child("Auto-follow")
-            .child(div().flex().gap_0p5().children(pills))
+        pill_row("Auto-follow", pills)
+    }
+
+    fn codec_row(&self, cx: &mut Context<Self>) -> Div {
+        let hevc = self.hud.capabilities.contains(Capabilities::HEVC);
+        let prefs = [
+            VideoCodecPref::Auto,
+            VideoCodecPref::H264,
+            VideoCodecPref::Hevc,
+        ];
+        let pills = prefs.map(|pref| {
+            let label = pref.label();
+            let enabled = hevc || pref != VideoCodecPref::Hevc;
+            let pill = pill(label, self.hud.video_codec == pref, enabled)
+                .debug_selector(|| format!("codec-{label}"))
+                .aria_label(format!("Video codec: {label}"));
+            if enabled {
+                pill.on_click(cx.listener(move |this, _, _, cx| this.set_video_codec(pref, cx)))
+            } else {
+                with_tooltip(pill, "Needs HEVC hardware on both computers")
+            }
+        });
+        pill_row("Video codec", pills)
     }
 
     fn audio_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2320,6 +2332,33 @@ fn menu_row(id: &'static str, name: &'static str) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|style| style.bg(rgba(theme::GLASS_BORDER)))
         .focus_visible(|style| style.bg(rgba(theme::GLASS_BORDER)))
+}
+
+/// One of the choices in a [`pill_row`].
+fn pill(label: &'static str, on: bool, enabled: bool) -> Stateful<Div> {
+    let kind = if on {
+        ButtonKind::Primary
+    } else {
+        ButtonKind::Secondary
+    };
+    button(label, label, kind, enabled)
+        .aria_selected(on)
+        .h(px(22.))
+        .px_2()
+        .text_size(px(11.))
+}
+
+fn pill_row(name: &'static str, pills: impl IntoIterator<Item = Stateful<Div>>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_2()
+        .py_1()
+        .child(name)
+        .child(div().flex().gap_0p5().children(pills))
 }
 
 fn check_row(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
@@ -3070,13 +3109,15 @@ mod tests {
 
         let (view, mut receiver, mut window) = open(cx);
         connect_with(&view, NO_CLIPBOARD, &mut window);
-        // Nothing but the default follow mode was saved.
+        // Nothing but the defaults was saved.
         let restored = commands(&mut receiver);
+        let hevc = ClientCommand::SetVideoCodec(VideoCodec::Hevc);
+        let defaults = [ClientCommand::SetFollowMode(FollowMode::Off), hevc.clone()];
         let sends_input = |c: &ClientCommand| matches!(c, ClientCommand::SendInput(_));
         assert!(
             restored
                 .iter()
-                .all(|c| sends_input(c) || *c == ClientCommand::SetFollowMode(FollowMode::Off)),
+                .all(|c| sends_input(c) || defaults.contains(c)),
             "{restored:?}"
         );
         view.update_in(&mut window, |view, window, cx| {
@@ -3088,6 +3129,7 @@ mod tests {
             view.toggle_auto_game_mode(window, cx);
             view.toggle_swap_ctrl_cmd(window, cx);
             view.toggle_mute(cx);
+            view.set_video_codec(VideoCodecPref::Hevc, cx);
             view.hud.collapsed = false;
         });
         click("audio-menu", &mut window);
@@ -3108,6 +3150,7 @@ mod tests {
             fullscreen: true,
             show_host_cursor: true,
             swap_ctrl_cmd: true,
+            video_codec: VideoCodecPref::Hevc,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
         // The escape chord is not a choice for the next session.
@@ -3122,6 +3165,7 @@ mod tests {
             ClientCommand::SetFollowMode(FollowMode::Cursor),
             mute,
             cursor,
+            hevc,
             second,
         ] {
             assert!(sent.contains(&command), "{command:?} is not in {sent:?}");
@@ -3531,7 +3575,7 @@ mod tests {
             view.hud.apply(&ClientEvent::Pong { rtt_ms: 4.2 });
             assert_eq!(
                 view.stream_details(),
-                "Desk · 60 fps · 12.3 Mbps · HEVC · Encode: 1.2 ms · RTT: 4 ms"
+                "Desk · 60 fps · 12.3 Mbps · Codec: HEVC · Encode: 1.2 ms · RTT: 4 ms"
             );
         });
     }
@@ -3792,6 +3836,15 @@ mod tests {
         click("follow-Window", cx);
         let follow = ClientCommand::SetFollowMode(FollowMode::ActiveWindow);
         assert_eq!(commands(&mut receiver), [follow]);
+        for (item, codec) in [
+            ("codec-H.264", VideoCodec::H264),
+            ("codec-HEVC", VideoCodec::Hevc),
+            ("codec-Auto", VideoCodec::Hevc),
+        ] {
+            click(item, cx);
+            let choose = ClientCommand::SetVideoCodec(codec);
+            assert_eq!(commands(&mut receiver), [choose], "{item}");
+        }
         click("audio-menu", cx);
         for item in ["mute", "host-mute"] {
             click(item, cx);
@@ -3821,6 +3874,9 @@ mod tests {
         ] {
             assert!(cx.debug_bounds(item).is_none(), "{item}");
         }
+        click("codec-HEVC", cx);
+        let chosen = view.read_with(cx, |view, _| view.hud.video_codec);
+        assert_eq!(chosen, VideoCodecPref::Auto);
     }
 
     #[gpui::test]

@@ -20,7 +20,7 @@ account or a relay server.
 | **File transfer** | Browse all drives and folders of the host, and upload and download anywhere on it |
 | **Remote unlock** | Connecting wakes the display; unlock [Windows](docs/WINDOWS_UNLOCK.md) and [macOS](docs/MACOS_UNLOCK.md) hosts. One click on **Enable Remote Unlock** sets it up |
 | **Discovery and pairing** | Finds hosts on the LAN over mDNS; each device proves an Ed25519 identity that the host approves once |
-| **Hardware video** | H.264 through Media Foundation on Windows and VideoToolbox on macOS |
+| **Hardware video** | H.264 and HEVC (H.265), encoded and decoded through Media Foundation on Windows and VideoToolbox on macOS. HEVC is used where both computers have the hardware for it, or choose the codec for each host |
 
 Connections use TLS, and clients pin the host's certificate the first time they connect.
 
@@ -35,7 +35,7 @@ first time: allow it in System Settings > Privacy & Security.
 Iris needs Rust 1.101 or newer.
 
 **Windows:** install the Visual Studio Build Tools with "Desktop development with C++". GPU H.264
-needs no other C libraries: no vcpkg, LLVM or x264.
+and HEVC need no other C libraries: no vcpkg, LLVM or x264.
 
 **macOS:** install Xcode, and open it once so that it can finish setting up.
 

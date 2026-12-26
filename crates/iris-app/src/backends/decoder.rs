@@ -1,17 +1,32 @@
-//! Video through the platform's H.264 decoder.
+//! Video through the platform's H.264 and HEVC decoders.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use iris_decode::{create_default_decoder, DecodeError, VideoDecoder};
-use iris_proto::frame::BinaryFrame;
+use iris_decode::{create_decoder, Codec, DecodeError, VideoDecoder};
+use iris_proto::{frame::BinaryFrame, protocol::VideoCodec};
 
 use crate::integration::{DecodedFrame, DecoderFactory, FrameReceiver, VideoError};
+use crate::state::codec_label;
 
-pub fn factory() -> DecoderFactory {
-    Arc::new(|| Ok(Box::new(PlatformDecoder(create_default_decoder()))))
+/// Whether this computer decodes HEVC. Looks only once, because that starts a decoder.
+pub fn hevc_decode_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(iris_decode::hevc_decode_available)
 }
 
-struct PlatformDecoder(Box<dyn VideoDecoder>);
+pub fn factory() -> DecoderFactory {
+    Arc::new(|| Ok(Box::new(PlatformDecoder::default())))
+}
+
+/// Has a decoder for the codec of the last frame.
+#[derive(Default)]
+struct PlatformDecoder(Option<Current>);
+
+struct Current {
+    codec: VideoCodec,
+    /// One that does not start is not tried again until the codec changes.
+    decoder: Result<Box<dyn VideoDecoder>, DecodeError>,
+}
 
 impl PlatformDecoder {
     /// Decodes `frame` and turns the picture, if one is ready, into what `convert` makes of it.
@@ -22,26 +37,45 @@ impl PlatformDecoder {
     ) -> Result<Option<T>, VideoError> {
         let BinaryFrame::Video {
             keyframe,
+            codec,
             timestamp_us,
             display_gen,
             data,
-            ..
         } = frame
         else {
             return Ok(None);
         };
-        let decoded = self
-            .0
+        let failed = |error: &DecodeError| {
+            let codec = codec_label(codec);
+            VideoError::Failed(format!("{codec} video cannot be shown: {error}"))
+        };
+        let current = match &mut self.0 {
+            Some(current) if current.codec == codec => current,
+            outdated => outdated.insert(Current {
+                codec,
+                decoder: start(codec),
+            }),
+        };
+        let decoded = current
+            .decoder
+            .as_mut()
+            .map_err(|error| failed(error))?
             .decode(&data, timestamp_us, display_gen, keyframe)
             .and_then(|picture| picture.map(convert).transpose());
         decoded.map_err(|error| match error {
             DecodeError::AwaitingKeyframe => VideoError::NeedsKeyframe,
             // Another keyframe would fail the same way.
-            error if keyframe || matches!(error, DecodeError::NoDecoder) => {
-                VideoError::Failed(format!("Video cannot be shown: {error}"))
-            }
+            error if keyframe => failed(&error),
             _ => VideoError::NeedsKeyframe,
         })
+    }
+}
+
+fn start(codec: VideoCodec) -> Result<Box<dyn VideoDecoder>, DecodeError> {
+    match codec {
+        VideoCodec::H264 => create_decoder(Codec::H264),
+        VideoCodec::Hevc => create_decoder(Codec::Hevc),
+        VideoCodec::Av1 => Err(DecodeError::NoDecoder),
     }
 }
 
@@ -76,8 +110,6 @@ impl FrameReceiver for PlatformDecoder {
 
 #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
 mod tests {
-    use iris_proto::protocol::VideoCodec;
-
     use super::*;
 
     /// A keyframe and two delta frames; see the decoder's own tests.
@@ -133,5 +165,32 @@ mod tests {
         assert_eq!(lost, Some(VideoError::NeedsKeyframe));
         let failed = decoder.receive(broken(true)).err();
         assert!(matches!(failed, Some(VideoError::Failed(_))));
+    }
+
+    #[test]
+    fn the_decoder_follows_the_codec_of_the_frames() {
+        const HEVC: &[u8] = include_bytes!("../../../iris-decode/tests/fixtures/320x180.hevc");
+        // The first frame of a clip, up to the delimiter that starts the second one.
+        let keyframe = |codec, clip: &'static [u8]| {
+            let second = (1..clip.len()).find(|&i| clip[i..].starts_with(&clip[..5]));
+            BinaryFrame::Video {
+                keyframe: true,
+                codec,
+                timestamp_us: 0,
+                display_gen: 4,
+                data: clip[..second.unwrap()].into(),
+            }
+        };
+        let mut decoder = factory()().unwrap();
+        for _ in 0..2 {
+            let shown = decoder.receive(keyframe(VideoCodec::H264, CLIP));
+            assert!(matches!(shown, Ok(Some(_))));
+            let shown = decoder.receive(keyframe(VideoCodec::Hevc, HEVC));
+            if hevc_decode_available() {
+                assert!(matches!(shown, Ok(Some(_))));
+            } else if cfg!(windows) {
+                assert!(matches!(shown, Err(VideoError::Failed(_))));
+            }
+        }
     }
 }

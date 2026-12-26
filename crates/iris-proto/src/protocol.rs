@@ -27,7 +27,8 @@ impl Capabilities {
     pub const HOST_AUDIO_MUTE: Self = Self(1 << 10);
     pub const HOST_CURSOR: Self = Self(1 << 11);
     pub const CURSOR_SHAPE: Self = Self(1 << 12);
-    /// The host can encode HEVC, for clients that ask with [`ControlMessage::SetVideoCodec`].
+    /// The host can encode HEVC, for clients that ask with [`ControlMessage::SetVideoCodec`]. Clients
+    /// set it if they can decode it.
     pub const HEVC: Self = Self(1 << 13);
 
     pub const fn contains(self, other: Self) -> bool {

@@ -21,12 +21,14 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::task::spawn_blocking;
 use tokio::time::{interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::{self, http::uri::Authority, Message};
 use tokio_tungstenite::{
     connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
 };
 
+use crate::backends::decoder::hevc_decode_available;
 use crate::clipboard::ClipboardUpdate;
 use crate::state::{StreamStats, DEFAULT_PORT};
 
@@ -40,6 +42,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// The host answers every ping, so this much silence means the link is gone.
 const SILENCE_LIMIT: Duration = Duration::from_secs(4);
 
+/// Besides [`Capabilities::HEVC`], which depends on the computer.
 const CAPABILITIES: Capabilities = Capabilities(
     Capabilities::GAME_MODE.0
         | Capabilities::MULTI_MONITOR.0
@@ -129,6 +132,8 @@ pub enum ClientCommand {
     SetHostAudioMute(bool),
     /// Whether the video includes the host's own cursor.
     SetShowHostCursor(bool),
+    /// Not sent to hosts without [`Capabilities::HEVC`].
+    SetVideoCodec(VideoCodec),
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -227,7 +232,8 @@ impl IrisClient {
     }
 
     /// Commands sent before `Connected` or after the end are ignored. While reconnecting, only
-    /// the choice of display, follow mode, input mode, muted host speakers and host cursor is kept.
+    /// the choice of display, follow mode, input mode, muted host speakers, host cursor and codec is
+    /// kept.
     pub fn send(&self, command: ClientCommand) {
         let _ = self.commands.send(command);
     }
@@ -247,6 +253,7 @@ struct Choices {
     input_mode: Option<InputMode>,
     host_audio_muted: Option<bool>,
     show_host_cursor: Option<bool>,
+    video_codec: Option<VideoCodec>,
 }
 
 impl Choices {
@@ -257,6 +264,7 @@ impl Choices {
             ClientCommand::SetInputMode(mode) => self.input_mode = Some(*mode),
             ClientCommand::SetHostAudioMute(muted) => self.host_audio_muted = Some(*muted),
             ClientCommand::SetShowHostCursor(show) => self.show_host_cursor = Some(*show),
+            ClientCommand::SetVideoCodec(codec) => self.video_codec = Some(*codec),
             _ => {}
         }
     }
@@ -267,12 +275,14 @@ impl Choices {
         let input = self.input_mode.map(ClientCommand::SetInputMode);
         let mute = self.host_audio_muted.map(ClientCommand::SetHostAudioMute);
         let cursor = self.show_host_cursor.map(ClientCommand::SetShowHostCursor);
+        let codec = self.video_codec.map(ClientCommand::SetVideoCodec);
         display
             .into_iter()
             .chain(follow)
             .chain(input)
             .chain(mute)
             .chain(cursor)
+            .chain(codec)
     }
 }
 
@@ -282,12 +292,12 @@ async fn run(
     mut commands: UnboundedReceiver<ClientCommand>,
 ) -> Result<(), ClientError> {
     let mut ignored = Choices::default();
-    let mut socket = tokio::select! {
+    let (mut socket, mut host) = tokio::select! {
         connection = handshake(&options, events, false) => {
-            let (socket, cert_sha256) = connection?;
+            let (socket, host, cert_sha256) = connection?;
             // Whatever answers after a loss must be this same host.
             options.pinned_cert = Some(cert_sha256);
-            socket
+            (socket, host)
         }
         () = cancelled(&mut commands, &mut ignored) => return Ok(()),
     };
@@ -299,13 +309,13 @@ async fn run(
             // First, because it knows whether the host ended the session on purpose.
             biased;
             result = read_loop(stream, events, started) => result,
-            result = write_loop(sink, &mut commands, &mut choices, started) => result,
+            result = write_loop(sink, host, &mut commands, &mut choices, started) => result,
         };
         let Err(mut error) = result else {
             return Ok(());
         };
         let mut attempt = 0;
-        socket = loop {
+        (socket, host) = loop {
             if !error.is_link_loss() {
                 return Err(error);
             }
@@ -320,7 +330,7 @@ async fn run(
             };
             tokio::select! {
                 connection = retry => match connection {
-                    Ok((socket, _)) => break socket,
+                    Ok((socket, host, _)) => break (socket, host),
                     Err(failure) => error = failure,
                 },
                 () = cancelled(&mut commands, &mut choices) => return Ok(()),
@@ -346,12 +356,14 @@ async fn cancelled(commands: &mut UnboundedReceiver<ClientCommand>, choices: &mu
     }
 }
 
-/// Returns the authenticated connection and the hash of the host's certificate.
+/// Returns the authenticated connection, what the host supports and the hash of its certificate.
 async fn handshake(
     options: &ConnectOptions,
     events: &mpsc::Sender<ClientEvent>,
     reconnecting: bool,
-) -> Result<(Socket, [u8; 32]), ClientError> {
+) -> Result<(Socket, Capabilities, [u8; 32]), ClientError> {
+    // The first look takes a while, so it goes on while the connection is made.
+    let hevc = spawn_blocking(hevc_decode_available);
     let verifier = Arc::new(PinnedCert::new(options.pinned_cert));
     let tls = tls_config(verifier.clone()).map_err(|e| tungstenite::Error::Tls(e.into()))?;
     let connect = connect_async_tls_with_config(
@@ -373,11 +385,16 @@ async fn handshake(
     };
     let cert_sha256 = seen.ok_or(ClientError::UnexpectedMessage)?;
 
+    let capabilities = if hevc.await.unwrap_or(false) {
+        CAPABILITIES | Capabilities::HEVC
+    } else {
+        CAPABILITIES
+    };
     let hello = ControlMessage::ClientHello(ClientHello {
         protocol_version: PROTOCOL_VERSION,
         public_key: options.identity.public_key(),
         device_name: options.device_name.clone(),
-        capabilities: CAPABILITIES,
+        capabilities,
     });
     send(&mut socket, text(&hello)?).await?;
     let ControlMessage::ServerHello(host) = next_step(&mut socket).await? else {
@@ -424,12 +441,12 @@ async fn handshake(
         .send(ClientEvent::Connected(ConnectedHost {
             name: host.device_name,
             device_id,
-            capabilities: host.capabilities & CAPABILITIES,
+            capabilities: host.capabilities & capabilities,
             cert_sha256,
             session_token,
         }))
         .await;
-    Ok((socket, cert_sha256))
+    Ok((socket, host.capabilities, cert_sha256))
 }
 
 fn auth_result(message: ControlMessage) -> Result<(AuthStatus, Option<String>), ClientError> {
@@ -548,8 +565,14 @@ where
     }
 }
 
+/// Hosts hang up at messages they don't know.
+fn understands(host: Capabilities, command: &ClientCommand) -> bool {
+    !matches!(command, ClientCommand::SetVideoCodec(_)) || host.contains(Capabilities::HEVC)
+}
+
 async fn write_loop<S>(
     mut sink: S,
+    host: Capabilities,
     commands: &mut UnboundedReceiver<ClientCommand>,
     choices: &mut Choices,
     started: Instant,
@@ -557,7 +580,7 @@ async fn write_loop<S>(
 where
     S: Sink<Message, Error = tungstenite::Error> + Unpin,
 {
-    for command in choices.commands() {
+    for command in choices.commands().filter(|c| understands(host, c)) {
         send(&mut sink, encode(command)?).await?;
     }
     let mut pings = interval(PING_INTERVAL);
@@ -571,6 +594,9 @@ where
                 }
                 Some(command) => {
                     choices.remember(&command);
+                    if !understands(host, &command) {
+                        continue;
+                    }
                     encode(command)?
                 }
             },
@@ -607,6 +633,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SendSas => ControlMessage::SendSas,
         ClientCommand::SetHostAudioMute(muted) => ControlMessage::SetHostAudioMute { muted },
         ClientCommand::SetShowHostCursor(show) => ControlMessage::SetShowHostCursor { show },
+        ClientCommand::SetVideoCodec(codec) => ControlMessage::SetVideoCodec { codec },
         ClientCommand::SendClipboard(update) => ControlMessage::ClipboardUpdate {
             sequence: update.sequence,
             content_hash: update.content_hash,
@@ -707,7 +734,7 @@ impl ServerCertVerifier for PinnedCert {
 
 #[cfg(test)]
 mod tests {
-    use iris_proto::{auth::verify_challenge, protocol::VideoCodec};
+    use iris_proto::auth::verify_challenge;
     use rustls::pki_types::PrivateKeyDer;
     use tokio::net::TcpListener;
     use tokio_rustls::{server::TlsStream, TlsAcceptor};
@@ -722,6 +749,7 @@ mod tests {
         acceptor: TlsAcceptor,
         cert_sha256: [u8; 32],
         identity: DeviceIdentity,
+        capabilities: Capabilities,
     }
 
     impl TestHost {
@@ -740,6 +768,9 @@ mod tests {
                 acceptor: Arc::new(config).into(),
                 cert_sha256: content_sha256(&der),
                 identity: DeviceIdentity::generate(),
+                capabilities: Capabilities::CLIPBOARD
+                    | Capabilities::HW_ENCODE
+                    | Capabilities::AUTO_GAME_MODE,
             }
         }
 
@@ -774,9 +805,7 @@ mod tests {
                     protocol_version,
                     public_key: self.identity.public_key(),
                     device_name: "desk".into(),
-                    capabilities: Capabilities::CLIPBOARD
-                        | Capabilities::HW_ENCODE
-                        | Capabilities::AUTO_GAME_MODE,
+                    capabilities: self.capabilities,
                 }),
             )
             .await;
@@ -1082,6 +1111,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_hosts_with_hevc_are_asked_for_a_codec() {
+        let mut host = TestHost::start().await;
+        let ask = ControlMessage::SetVideoCodec {
+            codec: VideoCodec::Hevc,
+        };
+        let keyframe = ControlMessage::RequestKeyframe;
+        let (client, mut events) = host.connect(None);
+        let mut socket = host.admit(&mut events).await;
+        client.send(ClientCommand::SetVideoCodec(VideoCodec::Hevc));
+        client.send(ClientCommand::RequestKeyframe);
+        assert_eq!(heard(&mut socket).await, text(&keyframe).unwrap());
+
+        // The host comes back in a newer version, and then in the old one again.
+        let old = host.capabilities;
+        for (capabilities, expected) in [
+            (old | Capabilities::HEVC, vec![&ask, &ask, &keyframe]),
+            (old, vec![&keyframe]),
+        ] {
+            host.capabilities = capabilities;
+            drop(socket);
+            reconnecting(&mut events, 1).await;
+            socket = host.admit(&mut events).await;
+            client.send(ClientCommand::SetVideoCodec(VideoCodec::Hevc));
+            client.send(ClientCommand::RequestKeyframe);
+            for message in expected {
+                assert_eq!(heard(&mut socket).await, text(message).unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_silent_host_counts_as_lost() {
         let host = TestHost::start().await;
         let (_client, mut events) = host.connect(None);
@@ -1099,7 +1159,13 @@ mod tests {
         });
         let (_sender, mut commands) = mpsc::unbounded_channel();
         let mut choices = Choices::default();
-        let write = write_loop(Box::pin(stuck), &mut commands, &mut choices, Instant::now());
+        let write = write_loop(
+            Box::pin(stuck),
+            Capabilities::default(),
+            &mut commands,
+            &mut choices,
+            Instant::now(),
+        );
         let result = timeout(Duration::from_secs(5), write).await.unwrap();
         assert!(matches!(result, Err(ClientError::TimedOut)), "{result:?}");
     }
