@@ -171,10 +171,25 @@ pub(crate) use platform::measure;
 
 /// The size to capture a `width`x`height` display at, so that H.264 can hold it: up to 4096
 /// pixels a side and as many in total as 4096x2304.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", test))]
 fn fit(width: usize, height: usize) -> (usize, usize) {
+    fit_within(width, height, 4096.0 * 2304.0)
+}
+
+/// The size to capture a macOS display of `width`x`height` points at. Apple's encoders need 20 to
+/// 50 ms for all the pixels of a Retina display, so it is one for each point, and at most as many
+/// as 2560x1600 has. Both sides are even.
+#[cfg(any(target_os = "macos", test))]
+fn fit_mac(width: f64, height: f64) -> (usize, usize) {
+    let even = |side: f64| side.round() as usize & !1;
+    fit_within(even(width), even(height), 2560.0 * 1600.0)
+}
+
+/// Up to 4096 pixels a side and `pixels` in total.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn fit_within(width: usize, height: usize, pixels: f64) -> (usize, usize) {
     let (w, h) = (width as f64, height as f64);
-    let scale = (4096.0 / w.max(h)).min((4096.0 * 2304.0 / (w * h)).sqrt());
+    let scale = (4096.0 / w.max(h)).min((pixels / (w * h)).sqrt());
     if scale >= 1.0 {
         return (width, height);
     }
@@ -1435,7 +1450,7 @@ mod platform {
     use objc2_screen_capture_kit::{SCCaptureResolutionType, SCStreamFrameInfoStatus};
     use parking_lot::{Condvar, Mutex};
 
-    use super::{fit, Image, Picture, WAIT};
+    use super::{fit_mac, Image, Picture, WAIT};
     use crate::mac::capture::dict_i64;
     use crate::mac::ffi::*;
     use crate::mac::native_scale;
@@ -1456,9 +1471,11 @@ mod platform {
                 .map_err(|_| format!("no display {display_id}"))?;
             let points = unsafe { CGDisplayBounds(id) }.size;
             let scale = native_scale(id);
-            let (width, height) = fit(
-                (points.width * scale).round() as usize & !1,
-                (points.height * scale).round() as usize & !1,
+            let (width, height) = fit_mac(points.width, points.height);
+            log::info!(
+                "capturing {width}x{height} of a display with {}x{} points at {scale}x",
+                points.width,
+                points.height
             );
             let latest = Latest::default();
             let slot = latest.clone();
@@ -1469,6 +1486,9 @@ mod platform {
                 |cfg| unsafe {
                     cfg.setWidth(width);
                     cfg.setHeight(height);
+                    // Rounding changes the shape by up to a pixel or two, which would leave black
+                    // edges.
+                    cfg.setPreservesAspectRatio(false);
                     cfg.setMinimumFrameInterval(CMTime {
                         value: 1,
                         timescale: 60,
@@ -1483,6 +1503,7 @@ mod platform {
                     cfg.setColorSpaceName(&*(kCGColorSpaceSRGB as *const CFString));
                     // Clients show their own pointer, unless they ask for this one.
                     cfg.setShowsCursor(false);
+                    // Scales down from all the pixels of a Retina display.
                     cfg.setCaptureResolution(SCCaptureResolutionType::Best);
                     // One to encode, one that the encoder still refers to, one waiting and the
                     // rest to draw on. While all are in use, macOS skips pictures.
@@ -1578,6 +1599,22 @@ mod tests {
         assert_eq!(fit(7680, 4320), (4096, 2304));
         let (w, h) = fit(4096, 4096);
         assert!(w == h && w * h <= 4096 * 2304 && w > 3000, "{w}x{h}");
+    }
+
+    #[test]
+    fn macs_are_captured_in_points_up_to_a_limit() {
+        for (points, want) in [
+            ((1710.0, 1112.0), (1710, 1112)),
+            ((1512.0, 982.0), (1512, 982)),
+            ((1728.0, 1117.0), (1728, 1116)),
+            ((1920.0, 1080.0), (1920, 1080)),
+            ((2560.0, 1600.0), (2560, 1600)),
+            ((3840.0, 2160.0), (2698, 1516)),
+            ((2160.0, 3840.0), (1516, 2698)),
+            ((3440.0, 1440.0), (3128, 1308)),
+        ] {
+            assert_eq!(fit_mac(points.0, points.1), want, "{points:?}");
+        }
     }
 
     #[test]
