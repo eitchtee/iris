@@ -1,5 +1,7 @@
 //! Keeps a window open for each device that asks to connect, and one for each that is connected.
 
+use std::time::Duration;
+
 use gpui::{
     point, prelude::*, px, size, AnyWindowHandle, App, Bounds, Context, Entity, SharedString,
     Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowId, WindowOptions,
@@ -17,6 +19,9 @@ use crate::views::pairing_popup::PairingPopup;
 /// Between a window and the corner of the screen, and between windows.
 const GAP: f32 = 40.;
 
+/// How often a session's window that was never active looks for work elsewhere.
+const LOOK_ELSEWHERE: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostWindow {
     /// The device with this public key asks to connect.
@@ -25,12 +30,12 @@ pub enum HostWindow {
     Session(u64),
 }
 
-/// The user wants to see this window, also if they have closed it before.
+/// The user wants to see this window, also if it is minimized.
 pub struct WindowRequested(pub HostWindow);
 
 struct Entry {
     shows: HostWindow,
-    /// `None` while the window is opening, and after the user has closed it.
+    /// `None` while the window is opening.
     window: Option<AnyWindowHandle>,
 }
 
@@ -128,7 +133,15 @@ impl HostWindows {
                     options("Connected device", bounds, focus),
                     move |window, cx| {
                         opened(&this, shows, focus, window, cx);
-                        cx.new(|cx| HostSessionView::new(host, id, window, cx))
+                        window.on_window_should_close(cx, move |window, cx| {
+                            // Without `HostWindows`, the app is quitting.
+                            let kept = this.update(cx, |this, cx| this.keep_open(window, cx));
+                            !kept.unwrap_or(false)
+                        });
+                        cx.new(|cx| {
+                            minimize_when_left(window, cx);
+                            HostSessionView::new(host, id, window, cx)
+                        })
                     },
                 )
                 .detach_and_log_err(cx);
@@ -147,10 +160,29 @@ impl HostWindows {
             return;
         };
         entry.window = None;
-        // Closing the question answers it. A session goes on.
-        if let HostWindow::Pairing(key) = entry.shows {
-            self.host.update(cx, |host, cx| host.decide(key, false, cx));
+        match entry.shows {
+            // Closing the question answers it.
+            HostWindow::Pairing(key) => {
+                self.host.update(cx, |host, cx| host.decide(key, false, cx));
+            }
+            // Something got past `keep_open`, and the session goes on.
+            shows @ HostWindow::Session(_) => self.open(shows, false, cx),
         }
+    }
+
+    /// Minimizes the window instead of closing it if it shows a session while any goes on: a remote
+    /// user can reach the taskbar, which closes even protected windows. `false` if it may close.
+    pub fn keep_open(&self, window: &Window, cx: &mut App) -> bool {
+        let handle = window.window_handle();
+        let mut entries = self.entries.iter();
+        let shows_session = entries.any(|entry| {
+            matches!(entry.shows, HostWindow::Session(_)) && entry.window == Some(handle)
+        });
+        let keep = shows_session && !self.host.read(cx).state().sessions.is_empty();
+        if keep {
+            minimize(window, cx);
+        }
+        keep
     }
 }
 
@@ -175,6 +207,107 @@ fn opened(
         window.activate_window();
     }
 }
+
+/// Gets the window out of the way once somebody works elsewhere, because a remote user cannot move it.
+fn minimize_when_left(window: &mut Window, cx: &mut Context<HostSessionView>) {
+    let mut was_active = window.is_window_active();
+    cx.observe_window_activation(window, move |_, window, cx| {
+        let active = window.is_window_active();
+        if was_active && !active {
+            minimize(window, cx);
+        }
+        was_active = active;
+    })
+    .detach();
+
+    // It opens without the focus, and until it has had it, nothing tells when the user goes
+    // elsewhere.
+    cx.spawn_in(window, async move |this, cx| {
+        let mut before = None;
+        loop {
+            cx.background_executor().timer(LOOK_ELSEWHERE).await;
+            let done = this.update_in(cx, |_, window, cx| {
+                if window.is_window_active() {
+                    return true;
+                }
+                let now = frontmost();
+                let left = before.is_some() && now.is_some() && now != before;
+                before = before.or(now);
+                if left {
+                    minimize(window, cx);
+                }
+                left
+            });
+            // Fails once the window is closed.
+            if done.unwrap_or(true) {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+/// What the user works in: a window on Windows, an app on macOS. `None` while that changes.
+#[cfg(not(test))]
+fn frontmost() -> Option<usize> {
+    #[cfg(windows)]
+    {
+        // SAFETY: only asks for a handle.
+        let window = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        (!window.is_invalid()).then_some(window.0 as usize)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let app = workspace.frontmostApplication()?;
+        Some(app.processIdentifier() as usize)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    None
+}
+
+/// Minimizes the window, but later, because the system calls GPUI back meanwhile, and GPUI is busy
+/// now. Not with GPUI's `minimize_window`, which on Windows can stop a window that is minimized
+/// already from ever drawing again.
+#[cfg(not(test))]
+fn minimize(window: &Window, cx: &App) {
+    match native_window(window) {
+        #[cfg(windows)]
+        WindowHandle::WindowsHwnd(hwnd) => {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindowAsync, SW_MINIMIZE};
+
+            let hwnd = hwnd as usize;
+            cx.spawn(async move |_| {
+                let hwnd = HWND(hwnd as _);
+                // SAFETY: both only fail if the window is gone.
+                unsafe {
+                    if !IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(target_os = "macos")]
+        WindowHandle::MacOsNsView(view) => {
+            // SAFETY: GPUI's view, which lives as long as `window`, on the main thread.
+            let view = unsafe { &*(view as *const objc2_app_kit::NSView) };
+            let native = view.window();
+            cx.spawn(async move |_| {
+                if let Some(native) = native.filter(|native| !native.isMiniaturized()) {
+                    native.miniaturize(None);
+                }
+            })
+            .detach();
+        }
+        _ => {}
+    }
+}
+
+/// GPUI's test windows cannot be minimized, and tests must not depend on the real desktop.
+#[cfg(test)]
+use tests::{frontmost, minimize};
 
 /// Deferred, because a window cannot be closed while it handles a click or opens.
 fn close(window: AnyWindowHandle, cx: &mut App) {
@@ -250,7 +383,7 @@ impl Drop for ProtectedWindow {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
@@ -261,6 +394,38 @@ mod tests {
     use super::*;
     use crate::integration::HostBackendBridge;
     use crate::state::{HostEvent, PeerInfo, Store};
+
+    thread_local! {
+        static MINIMIZED: RefCell<Vec<AnyWindowHandle>> = const { RefCell::new(Vec::new()) };
+        static FRONTMOST: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn minimize(window: &Window, _: &App) {
+        MINIMIZED.with_borrow_mut(|minimized| minimized.push(window.window_handle()));
+    }
+
+    pub(super) fn frontmost() -> Option<usize> {
+        FRONTMOST.get()
+    }
+
+    /// The windows that were minimized since the last call.
+    fn minimized() -> Vec<AnyWindowHandle> {
+        MINIMIZED.take()
+    }
+
+    fn destroy(window: AnyWindowHandle, cx: &mut TestAppContext) {
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn activate(window: AnyWindowHandle, cx: &mut TestAppContext) {
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
 
     #[derive(Debug, PartialEq)]
     enum Call {
@@ -413,15 +578,19 @@ mod tests {
         }
         assert!(host.calls.borrow().is_empty());
 
-        // The session goes on without its window, which comes back when asked for.
-        first
-            .update(cx, |_, window, _| window.remove_window())
-            .unwrap();
+        // A session never goes on without its window.
+        destroy(first, cx);
+        let mut windows = cx.windows();
+        assert!(!windows.contains(&first));
+        windows.retain(|window| ![page, second].contains(window));
+        let [first] = windows[..] else {
+            panic!("not one window again: {windows:?}");
+        };
         host.connect(9, cx);
-        assert_eq!(cx.windows().len(), 3);
+        assert_eq!(cx.windows().len(), 4);
         click(page, "Manage-0", cx);
         assert_eq!(cx.windows().len(), 4);
-        let first = newest(cx);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(first));
         click(first, "permission-0", cx);
         allowed.input = false;
         let last = host.calls.borrow_mut().pop();
@@ -435,5 +604,85 @@ mod tests {
         host.tell(HostEvent::SessionEnded(8), cx);
         assert_eq!(cx.windows().len(), 3);
         assert!(!cx.windows().contains(&second));
+    }
+
+    #[gpui::test]
+    fn a_session_window_closes_only_after_the_sessions(cx: &mut TestAppContext) {
+        let host = FakeHost::default();
+        let (page, windows) = host.open(cx);
+        host.connect(7, cx);
+        let monitor = newest(cx);
+        assert!(!VisualTestContext::from_window(monitor, cx).simulate_close());
+        assert_eq!(minimized(), [monitor]);
+
+        // `HostWindows` closes the window at the end, and lets everybody else do so by then.
+        let view = windows.read_with(cx, |windows, _| windows.host.clone());
+        let events = host.events.borrow().clone().unwrap();
+        let closes = Rc::new(Cell::new(None));
+        let _observer = cx.update(|cx| {
+            let (closes, windows) = (closes.clone(), windows.clone());
+            cx.observe(&view, move |_, cx| {
+                let kept = monitor.update(cx, |_, window, cx| {
+                    windows.update(cx, |windows, cx| windows.keep_open(window, cx))
+                });
+                closes.set(kept.ok().map(|kept| !kept));
+            })
+        });
+        let _ = events.send(HostEvent::SessionEnded(7));
+        cx.run_until_parked();
+        assert_eq!(closes.get(), Some(true));
+        assert_eq!(cx.windows(), [page]);
+        assert!(minimized().is_empty());
+    }
+
+    #[gpui::test]
+    fn a_session_window_gets_out_of_the_way(cx: &mut TestAppContext) {
+        let host = FakeHost::default();
+        let (page, _windows) = host.open(cx);
+        FRONTMOST.set(Some(1));
+        host.connect(7, cx);
+        let monitor = newest(cx);
+        activate(page, cx);
+        let wait = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(LOOK_ELSEWHERE);
+            cx.run_until_parked();
+        };
+        wait(cx);
+        wait(cx);
+        FRONTMOST.set(None);
+        wait(cx);
+        assert!(minimized().is_empty());
+        // It never had the focus.
+        FRONTMOST.set(Some(2));
+        wait(cx);
+        assert_eq!(minimized(), [monitor]);
+
+        click(page, "Manage-0", cx);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(monitor));
+        assert!(minimized().is_empty());
+        activate(page, cx);
+        assert_eq!(minimized(), [monitor]);
+    }
+
+    #[gpui::test]
+    fn a_connection_request_stays_until_it_is_answered(cx: &mut TestAppContext) {
+        let host = FakeHost::default();
+        let (page, windows) = host.open(cx);
+        // Also while a session goes on.
+        host.connect(7, cx);
+        host.ask(1, cx);
+        let popup = newest(cx);
+        activate(popup, cx);
+        activate(page, cx);
+        cx.executor().advance_clock(LOOK_ELSEWHERE * 3);
+        cx.run_until_parked();
+        assert!(minimized().is_empty());
+        let kept = windows.update(cx, |windows, cx| {
+            popup.update(cx, |_, window, cx| windows.keep_open(window, cx))
+        });
+        assert!(!kept.unwrap());
+        destroy(popup, cx);
+        assert_eq!(*host.calls.borrow(), [Call::Decide([1; 32], false)]);
+        assert!(!cx.windows().contains(&popup));
     }
 }

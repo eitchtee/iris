@@ -97,7 +97,9 @@ fn bind_actions(cx: &mut App) {
                 return;
             };
             let hidden = window.update(cx, |_, window, cx| match cx.try_global() {
-                Some(Running(app)) => app.clone().update(cx, |app, cx| app.hide_main(window, cx)),
+                Some(Running(app)) => app.clone().update(cx, |app, cx| {
+                    app.hide_main(window, cx) || app.keep_host_window(window, cx)
+                }),
                 None => false,
             });
             if !hidden.unwrap_or(false) {
@@ -451,6 +453,13 @@ impl IrisApp {
         true
     }
 
+    /// Minimizes the window of a remote user instead of closing it, see `HostWindows::keep_open`.
+    fn keep_host_window(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let windows = self.host_windows.clone();
+        windows
+            .is_some_and(|windows| windows.update(cx, |windows, cx| windows.keep_open(window, cx)))
+    }
+
     /// Whether to leave the Dock, where utilities such as DockDoor quit apps without a visible
     /// window. Never without the tray's icon, because then only the Dock brings the app back.
     fn should_be_accessory(&self, cx: &App) -> bool {
@@ -482,9 +491,11 @@ impl IrisApp {
         (self.tray.is_some() || self.has_dock) && self.settings.read(cx).close_to_tray()
     }
 
-    /// Without a window, the tray or a Dock nothing could bring the app back.
+    /// Without a window, the tray or a Dock nothing could bring the app back. `HostWindows` opens one
+    /// for each remote user, again if it was closed.
     fn quit_if_unreachable(&mut self, cx: &mut Context<Self>) {
-        if cx.windows().is_empty() && !self.stays_in_tray(cx) {
+        let hosting = !self.host.read(cx).state().sessions.is_empty();
+        if cx.windows().is_empty() && !hosting && !self.stays_in_tray(cx) {
             self.quit(cx);
         }
     }
@@ -1049,16 +1060,21 @@ mod tests {
             device_name: "laptop".into(),
             permissions: SessionPermissions::default(),
         };
-        for event in [
-            HostEvent::PairingRequested(peer),
-            HostEvent::SessionStarted(session),
-        ] {
-            events.send(event).unwrap();
-            cx.run_until_parked();
-            assert!(!accessory(cx));
-            close_other(cx);
-            assert!(accessory(cx));
-        }
+        events.send(HostEvent::PairingRequested(peer)).unwrap();
+        cx.run_until_parked();
+        assert!(!accessory(cx));
+        close_other(cx);
+        assert!(accessory(cx));
+        events.send(HostEvent::SessionStarted(session)).unwrap();
+        cx.run_until_parked();
+        assert!(!accessory(cx));
+        // Cmd+W only minimizes it.
+        close_other(cx);
+        assert_eq!(cx.windows().len(), 2);
+        assert!(!accessory(cx));
+        events.send(HostEvent::SessionEnded(7)).unwrap();
+        cx.run_until_parked();
+        assert!(accessory(cx));
 
         // Quitting does not show the icon again.
         tray.command(Command::Quit, cx);
@@ -1106,6 +1122,31 @@ mod tests {
         dispatch(CloseWindow, sessions[0], cx);
         assert!(tray.quitting(cx));
         assert_eq!(*tray.host.calls.borrow(), ["start", "stop"]);
+    }
+
+    #[gpui::test]
+    fn a_remote_user_is_never_without_a_window_until_the_app_quits(cx: &mut TestAppContext) {
+        let tray = InTray::open(false, cx);
+        let events = tray.host.events.borrow().clone().unwrap();
+        let session = ActiveSessionInfo {
+            session_id: 7,
+            device_id: "AAAA".into(),
+            device_name: "laptop".into(),
+            permissions: SessionPermissions::default(),
+        };
+        events.send(HostEvent::SessionStarted(session)).unwrap();
+        cx.run_until_parked();
+        dispatch(CloseWindow, tray.main, cx);
+        let monitor = cx.windows()[0];
+        // The last window, destroyed by the system.
+        cx.update(|cx| close(monitor, cx));
+        cx.run_until_parked();
+        assert!(!tray.quitting(cx));
+        assert_eq!(cx.windows().len(), 1);
+        assert_ne!(cx.windows(), [monitor]);
+
+        tray.command(Command::Quit, cx);
+        assert!(cx.windows().is_empty());
     }
 
     #[gpui::test]
