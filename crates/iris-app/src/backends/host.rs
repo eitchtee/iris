@@ -94,10 +94,8 @@ impl HostBackendBridge for HostBridge {
 }
 
 /// Follows the service that `iris_host::self_install` installs.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod service {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -112,8 +110,6 @@ mod service {
     const CHECK: Duration = Duration::from_secs(10);
     /// For a service that was just installed to start.
     const STARTUP: Duration = Duration::from_secs(1);
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
     pub async fn watch(events: UnboundedSender<HostEvent>, changed: Arc<Notify>) {
         let mut last = None;
@@ -127,11 +123,11 @@ mod service {
                 () = events.closed() => return,
             }
             let state = spawn_blocking(query).await.ok().flatten();
-            // The app waits for the first answer, even if Windows would not say.
+            // The app waits for the first answer, even if the system would not say.
             if !told || (state.is_some() && state != last) {
                 told = true;
                 last = state;
-                let _ = events.send(HostEvent::WindowsService(state));
+                let _ = events.send(HostEvent::Service(state));
             }
             let installed = matches!(state, Some(ServiceState::Running | ServiceState::Stopped));
             if installed && !compared {
@@ -144,8 +140,17 @@ mod service {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn query() -> Option<ServiceState> {
-        let output = Command::new("sc.exe")
+        self_install::status().ok()
+    }
+
+    #[cfg(windows)]
+    fn query() -> Option<ServiceState> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let output = std::process::Command::new("sc.exe")
             .args(["query", "IrisHostService"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -157,7 +162,10 @@ mod service {
     }
 
     /// `None` when Windows would not say.
+    #[cfg(windows)]
     fn parse(code: Option<i32>, output: &str) -> Option<ServiceState> {
+        const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
         match code {
             // Windows translates the labels, but not the names of the states.
             Some(0) if output.contains("RUNNING") => Some(ServiceState::Running),
@@ -167,7 +175,7 @@ mod service {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     mod tests {
         use super::*;
 
@@ -197,7 +205,7 @@ struct Sharing {
     settings: HostSettings,
     pairing: mpsc::Sender<PairingPrompt>,
     events: Option<UnboundedSender<HostEvent>>,
-    /// Tells the watch of the Windows service to look now.
+    /// Tells the watch of the service to look now.
     service_changed: Arc<Notify>,
     host: Option<HostHandle>,
     /// Requests the user has not answered. Dropping one declines it.
@@ -242,7 +250,7 @@ impl Sharing {
     async fn command(&mut self, command: Command) {
         match command {
             Command::Subscribe(events) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 tokio::spawn(service::watch(events.clone(), self.service_changed.clone()));
                 self.events = Some(events);
                 self.trusted = None;
