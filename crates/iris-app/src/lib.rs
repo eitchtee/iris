@@ -5,6 +5,7 @@
 
 mod app;
 mod audio;
+pub mod autostart;
 pub mod backends;
 mod capture_bridge;
 pub mod client;
