@@ -26,9 +26,7 @@ use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::{interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::{self, http::uri::Authority, Message};
-use tokio_tungstenite::{
-    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
-};
+use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::backends::decoder::hevc_decode_available;
 use crate::clipboard::ClipboardUpdate;
@@ -37,6 +35,8 @@ use crate::state::{MediaTransportPref, StreamStats, DEFAULT_PORT};
 
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// For an address while there are others left to try.
+const FAILOVER_TIMEOUT: Duration = Duration::from_millis(1500);
 /// A dead link accepts no more data, and the system would retry for minutes before saying so.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -64,8 +64,9 @@ const CAPABILITIES: Capabilities = Capabilities(
 
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// From [`normalize_address`].
-    pub address: String,
+    /// From [`normalize_address`]. Tried in this order until the host answers. More than one needs
+    /// `pinned_cert` to tell the host from others.
+    pub addresses: Vec<String>,
     pub identity: DeviceIdentity,
     pub device_name: String,
     /// Certificate trusted earlier. `None` trusts whichever one the host presents.
@@ -77,6 +78,8 @@ pub struct ConnectOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectedHost {
     pub name: String,
+    /// The one of [`ConnectOptions::addresses`] that led to the host.
+    pub address: String,
     pub device_id: DeviceId,
     /// Features both peers support.
     pub capabilities: Capabilities,
@@ -309,7 +312,7 @@ async fn run(
 ) -> Result<(), ClientError> {
     let mut ignored = Choices::default();
     let (mut socket, mut host, mut link) = tokio::select! {
-        connection = handshake(&options, events, false) => {
+        connection = handshake(&mut options, events, false) => {
             let (socket, host, cert_sha256, link) = connection?;
             // Whatever answers after a loss must be this same host.
             options.pinned_cert = Some(cert_sha256);
@@ -351,7 +354,7 @@ async fn run(
                     .send(ClientEvent::Reconnecting { attempt, reason })
                     .await;
                 sleep(retry_delay(attempt)).await;
-                handshake(&options, events, true).await
+                handshake(&mut options, events, true).await
             };
             tokio::select! {
                 connection = retry => match connection {
@@ -381,35 +384,78 @@ async fn cancelled(commands: &mut UnboundedReceiver<ClientCommand>, choices: &mu
     }
 }
 
-/// Returns the authenticated connection, what the host supports, the hash of its certificate, and
-/// where to attach QUIC if the host takes it.
-async fn handshake(
-    options: &ConnectOptions,
-    events: &mpsc::Sender<ClientEvent>,
+/// Connects to the first address where the host answers, and returns the hash of its certificate.
+/// Moves that address to the front, where the next attempt starts.
+async fn open_any(
+    options: &mut ConnectOptions,
     reconnecting: bool,
-) -> Result<(Socket, Capabilities, [u8; 32], Option<QuicLink>), ClientError> {
-    // The first look takes a while, so it goes on while the connection is made.
-    let hevc = spawn_blocking(hevc_decode_available);
-    let verifier = Arc::new(PinnedCert::new(options.pinned_cert));
+) -> Result<(Socket, [u8; 32]), ClientError> {
+    let mut failure = None;
+    let last = options.addresses.len().saturating_sub(1);
+    for index in 0..options.addresses.len() {
+        let limit = if index == last {
+            CONNECT_TIMEOUT
+        } else {
+            FAILOVER_TIMEOUT
+        };
+        match open(&options.addresses[index], options.pinned_cert, limit).await {
+            Ok(connection) => {
+                options.addresses[..=index].rotate_right(1);
+                return Ok(connection);
+            }
+            // The user has to hear of a changed certificate. But a session that was running can
+            // wait for the host to come back while another machine has one of its addresses.
+            Err(error) if failure.is_none() || error.is_link_loss() == reconnecting => {
+                failure = Some(error);
+            }
+            Err(_) => {}
+        }
+    }
+    Err(failure.unwrap_or(ClientError::InvalidAddress))
+}
+
+async fn open(
+    address: &str,
+    pinned_cert: Option<[u8; 32]>,
+    tcp_limit: Duration,
+) -> Result<(Socket, [u8; 32]), ClientError> {
+    let verifier = Arc::new(PinnedCert::new(pinned_cert));
     let tls = tls_config(verifier.clone()).map_err(|e| tungstenite::Error::Tls(e.into()))?;
-    let connect = connect_async_tls_with_config(
-        format!("wss://{}/ws", options.address),
+    let tcp = timeout(tcp_limit, TcpStream::connect(address))
+        .await
+        .map_err(|_| ClientError::TimedOut)?
+        .map_err(tungstenite::Error::Io)?;
+    // Input is many tiny messages, which Nagle's algorithm would hold back.
+    tcp.set_nodelay(true).map_err(tungstenite::Error::Io)?;
+    let connect = client_async_tls_with_config(
+        format!("wss://{address}/ws"),
+        tcp,
         None,
-        // Input is many tiny messages, which Nagle's algorithm would hold back.
-        true,
         Some(Connector::Rustls(Arc::new(tls))),
     );
     let connection = timeout(CONNECT_TIMEOUT, connect)
         .await
         .map_err(|_| ClientError::TimedOut)?;
     let seen = *verifier.seen.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut socket, _) = match (connection, options.pinned_cert, seen) {
+    let (socket, _) = match (connection, pinned_cert, seen) {
         (Err(_), Some(pinned), Some(seen)) if pinned != seen => {
             return Err(ClientError::CertificateChanged)
         }
         (connection, ..) => connection?,
     };
-    let cert_sha256 = seen.ok_or(ClientError::UnexpectedMessage)?;
+    Ok((socket, seen.ok_or(ClientError::UnexpectedMessage)?))
+}
+
+/// Returns the authenticated connection, what the host supports, the hash of its certificate, and
+/// where to attach QUIC if the host takes it.
+async fn handshake(
+    options: &mut ConnectOptions,
+    events: &mpsc::Sender<ClientEvent>,
+    reconnecting: bool,
+) -> Result<(Socket, Capabilities, [u8; 32], Option<QuicLink>), ClientError> {
+    // The first look takes a while, so it goes on while the connection is made.
+    let hevc = spawn_blocking(hevc_decode_available);
+    let (mut socket, cert_sha256) = open_any(options, reconnecting).await?;
 
     let capabilities = if hevc.await.unwrap_or(false) {
         CAPABILITIES | Capabilities::HEVC
@@ -471,6 +517,7 @@ async fn handshake(
     let _ = events
         .send(ClientEvent::Connected(ConnectedHost {
             name: host.device_name,
+            address: options.addresses[0].clone(),
             device_id,
             capabilities: host.capabilities & capabilities,
             cert_sha256,
@@ -850,13 +897,24 @@ mod tests {
             }
         }
 
+        fn address(&self) -> String {
+            self.listener.local_addr().unwrap().to_string()
+        }
+
         fn connect(
             &self,
             pinned_cert: Option<[u8; 32]>,
         ) -> (IrisClient, mpsc::Receiver<ClientEvent>) {
+            Self::connect_to(vec![self.address()], pinned_cert)
+        }
+
+        fn connect_to(
+            addresses: Vec<String>,
+            pinned_cert: Option<[u8; 32]>,
+        ) -> (IrisClient, mpsc::Receiver<ClientEvent>) {
             let (sender, events) = mpsc::channel(64);
             let options = ConnectOptions {
-                address: self.listener.local_addr().unwrap().to_string(),
+                addresses,
                 identity: DeviceIdentity::generate(),
                 device_name: "laptop".into(),
                 pinned_cert,
@@ -978,6 +1036,7 @@ mod tests {
             events.recv().await,
             Some(ClientEvent::Connected(ConnectedHost {
                 name: "desk".into(),
+                address: host.address(),
                 device_id: host.identity.device_id(),
                 capabilities: Capabilities::CLIPBOARD | Capabilities::AUTO_GAME_MODE,
                 cert_sha256: host.cert_sha256,
@@ -1087,6 +1146,53 @@ mod tests {
         assert!(host.acceptor.accept(tcp).await.is_err());
         let reason = ClientError::CertificateChanged.to_string();
         assert_eq!(events.recv().await, Some(ClientEvent::Disconnected(reason)));
+    }
+
+    /// Turns every client away at the certificate, as a stranger does.
+    fn refuse_all(stranger: TestHost) {
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = stranger.listener.accept().await.unwrap();
+                assert!(stranger.acceptor.accept(tcp).await.is_err());
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn the_first_address_that_leads_to_the_host_is_used() {
+        let mut host = TestHost::start().await;
+        let stranger = TestHost::start().await;
+        // The first is reserved for documentation, so nothing answers there.
+        let addresses = vec!["192.0.2.1:7890".into(), stranger.address(), host.address()];
+        refuse_all(stranger);
+        let started = Instant::now();
+        let (_client, mut events) = TestHost::connect_to(addresses, Some(host.cert_sha256));
+        let mut socket = host.authenticate(PROTOCOL_VERSION).await;
+        assert!(started.elapsed() < CONNECT_TIMEOUT);
+        say(&mut socket, accepted()).await;
+        let Some(ClientEvent::Connected(connected)) = events.recv().await else {
+            panic!("expected connected")
+        };
+        assert_eq!(connected.address, host.address());
+
+        // The stranger does not end the session while the host is away.
+        let address = host.listener.local_addr().unwrap();
+        host.listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        drop(socket);
+        reconnecting(&mut events, 1).await;
+        reconnecting(&mut events, 2).await;
+        host.listener = TcpListener::bind(address).await.unwrap();
+        host.authenticate(PROTOCOL_VERSION).await;
+    }
+
+    #[tokio::test]
+    async fn a_changed_certificate_is_reported_if_no_address_leads_to_the_host() {
+        let stranger = TestHost::start().await;
+        let closed = TestHost::start().await.address();
+        let addresses = vec![closed.clone(), stranger.address(), closed];
+        refuse_all(stranger);
+        let (_client, mut events) = TestHost::connect_to(addresses, Some([0; 32]));
+        assert_ended(&mut events, &ClientError::CertificateChanged.to_string()).await;
     }
 
     #[tokio::test]

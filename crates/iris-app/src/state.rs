@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 pub use iris_host::self_install::ServiceState;
@@ -14,8 +15,11 @@ use iris_proto::protocol::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::client::ClientEvent;
+use crate::integration::DiscoveredHostInfo;
 
 pub const DEFAULT_PORT: u16 = 7890;
+/// Ends the names of discovered hosts that are reached over Tailscale.
+pub const TAILSCALE_SUFFIX: &str = " (Tailscale)";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -180,8 +184,14 @@ pub struct SavedDevice {
     pub name: String,
     /// `None` until discovery or the host's capabilities tell.
     pub os: Option<HostOs>,
-    /// Normalized `host:port`.
+    /// Normalized `host:port`. Identifies the entry.
     pub address: String,
+    /// Where else this host has answered, such as on the tailnet.
+    //
+    // shortcut: every new address stays, forget old ones when hosts that change theirs often make
+    // connecting slow.
+    #[serde(default)]
+    pub alternate_addresses: Vec<String>,
     /// SHA-256 of the TLS certificate trusted on first use.
     pub cert_sha256: [u8; 32],
     #[serde(default)]
@@ -191,10 +201,93 @@ pub struct SavedDevice {
     pub custom_name: bool,
 }
 
-/// Adds `device`, or updates the entry with the same address and keeps what the user chose there.
+impl SavedDevice {
+    pub fn has_address(&self, address: &str) -> bool {
+        self.addresses().any(|known| known == address)
+    }
+
+    fn addresses(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.address).chain(&self.alternate_addresses)
+    }
+
+    /// Whether `found` seems to be this host. Names prove nothing, so whoever connects there has to
+    /// check the certificate.
+    pub fn matches(&self, found: &DiscoveredHostInfo) -> bool {
+        let name = base_name(&found.name);
+        let hosts = self.addresses().map(|address| host_of(address));
+        self.has_address(&found.address)
+            || hosts
+                .filter(|host| host.parse::<IpAddr>().is_err())
+                .chain([self.name.as_str()])
+                .any(|known| base_name(known) == name)
+    }
+
+    /// Every address to try, best first: those that discovery sees now, then the rest, and the
+    /// local network before others in both.
+    pub fn candidates(&self, discovered: &[DiscoveredHostInfo]) -> Vec<String> {
+        let found = discovered.iter().filter(|found| self.matches(found));
+        let online: Vec<_> = found.map(|found| &found.address).collect();
+        let mut candidates = Vec::new();
+        for address in self.addresses().chain(online.iter().copied()) {
+            if !candidates.contains(address) {
+                candidates.push(address.clone());
+            }
+        }
+        candidates.sort_by_key(|address| (!online.contains(&address), !is_local(address)));
+        candidates
+    }
+}
+
+/// The host of a normalized `host:port`.
+fn host_of(address: &str) -> &str {
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+    host.trim_matches(['[', ']'])
+}
+
+/// A device's name without what the local network or Tailscale adds to it.
+fn base_name(name: &str) -> String {
+    let name = name.strip_suffix(TAILSCALE_SUFFIX).unwrap_or(name);
+    let name = name.trim_end_matches('.').to_lowercase();
+    if name.ends_with(".ts.net") {
+        return name.split('.').next().unwrap_or_default().into();
+    }
+    name.strip_suffix(".local").unwrap_or(&name).into()
+}
+
+/// Whether the address is on the local network. Tailscale's are not.
+fn is_local(address: &str) -> bool {
+    let host = host_of(address);
+    match host.parse() {
+        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+        Ok(IpAddr::V6(ip)) => {
+            let tailscale = matches!(ip.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]);
+            ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unique_local() && !tailscale
+        }
+        Err(_) => host.ends_with(".local"),
+    }
+}
+
+/// The entry of the host with this certificate, preferably the one with this address.
+fn position_of(devices: &[SavedDevice], address: &str, cert_sha256: &[u8; 32]) -> Option<usize> {
+    let same = |device: &SavedDevice| device.cert_sha256 == *cert_sha256;
+    devices
+        .iter()
+        .position(|device| same(device) && device.address == address)
+        .or_else(|| devices.iter().position(same))
+}
+
+/// Adds `device`, or updates the entry of the same host and keeps what the user chose there. The
+/// certificate tells hosts apart. One that is new replaces the one that its address had.
 pub fn upsert_device(devices: &mut Vec<SavedDevice>, device: SavedDevice) {
-    match devices.iter_mut().find(|d| d.address == device.address) {
+    let known = position_of(devices, &device.address, &device.cert_sha256)
+        .or_else(|| devices.iter().position(|d| d.address == device.address));
+    match known.map(|index| &mut devices[index]) {
         Some(existing) => {
+            for address in device.addresses() {
+                if !existing.has_address(address) {
+                    existing.alternate_addresses.push(address.clone());
+                }
+            }
             existing.os = device.os.or(existing.os);
             existing.cert_sha256 = device.cert_sha256;
             if !existing.custom_name {
@@ -285,6 +378,14 @@ impl Store {
             device.custom_name = true;
             Ok(())
         })
+    }
+
+    /// The address that identifies the saved device with this certificate, which can be another
+    /// than the one it was reached at.
+    pub fn saved_address(&self, address: &str, cert_sha256: &[u8; 32]) -> Option<String> {
+        let mut devices = self.load_devices().ok()?;
+        let index = position_of(&devices, address, cert_sha256)?;
+        Some(devices.swap_remove(index).address)
     }
 
     /// The defaults for a host that is not saved.
@@ -773,6 +874,7 @@ mod tests {
             name: "Desk".into(),
             os,
             address: address.into(),
+            alternate_addresses: Vec::new(),
             cert_sha256: [7; 32],
             prefs: HostSessionPrefs::default(),
             custom_name: false,
@@ -850,14 +952,104 @@ mod tests {
             ..device("a:1", None)
         };
         upsert_device(&mut devices, renamed);
-        upsert_device(&mut devices, device("b:2", None));
+        let other = SavedDevice {
+            cert_sha256: [8; 32],
+            ..device("b:2", None)
+        };
+        upsert_device(&mut devices, other);
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].name, "Renamed");
         assert_eq!(devices[0].os, Some(HostOs::MacOs));
     }
 
     #[test]
-    fn devices_from_before_prefs_and_renaming_load() {
+    fn a_host_is_saved_once_with_all_its_addresses() {
+        let (lan, tailnet) = ("192.168.1.50:7890", "100.64.0.2:7890");
+        let mut devices = vec![device(lan, None)];
+        for address in [tailnet, lan, tailnet] {
+            upsert_device(&mut devices, device(address, None));
+        }
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].address, lan);
+        assert_eq!(devices[0].alternate_addresses, [tailnet]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        store.save_devices(&devices).unwrap();
+        assert_eq!(store.load_devices().unwrap(), devices);
+        let saved = store.saved_address(tailnet, &[7; 32]);
+        assert_eq!(saved.as_deref(), Some(lan));
+        assert_eq!(store.saved_address(lan, &[8; 32]), None);
+
+        // Another host that has the address on another network.
+        let stranger = SavedDevice {
+            cert_sha256: [8; 32],
+            ..device(tailnet, None)
+        };
+        upsert_device(&mut devices, stranger);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].cert_sha256, [7; 32]);
+    }
+
+    #[test]
+    fn addresses_are_tried_best_first() {
+        let (lan, tailnet) = ("192.168.1.50:7890", "100.64.0.2:7890");
+        let found = |name: &str, address: &str| DiscoveredHostInfo {
+            name: name.into(),
+            os: None,
+            address: address.into(),
+        };
+        let mut desk = device("8.8.8.8:7890", None);
+        desk.alternate_addresses = [tailnet, lan, "[fd7a:115c:a1e0::2]:7890", "[fd00::2]:7890"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            desk.candidates(&[]),
+            [
+                lan,
+                "[fd00::2]:7890",
+                "8.8.8.8:7890",
+                tailnet,
+                "[fd7a:115c:a1e0::2]:7890"
+            ]
+        );
+
+        let desk = device(lan, None);
+        let (at_home, away) = (found("Desk", lan), found("desk (Tailscale)", tailnet));
+        let other = found("Desk 2", "192.168.1.51:7890");
+        assert_eq!(desk.candidates(&[away.clone(), other]), [tailnet, lan]);
+        assert_eq!(desk.candidates(&[away, at_home]), [lan, tailnet]);
+    }
+
+    #[test]
+    fn discovered_hosts_are_recognized_by_name() {
+        let matches = |saved: &SavedDevice, name: &str| {
+            saved.matches(&DiscoveredHostInfo {
+                name: name.into(),
+                os: None,
+                address: "100.64.0.2:7890".into(),
+            })
+        };
+        let desk = device("192.168.1.50:7890", None);
+        for name in [
+            "DESK",
+            "desk.local",
+            "Desk.tail1234.ts.net.",
+            "desk (Tailscale)",
+        ] {
+            assert!(matches(&desk, name), "{name}");
+        }
+        for name in ["desk2", "192", ""] {
+            assert!(!matches(&desk, name), "{name}");
+        }
+        // The user named it, but its address tells.
+        let mut renamed = device("desk.local:7890", None);
+        renamed.name = "Studio".into();
+        assert!(matches(&renamed, "Desk"));
+    }
+
+    #[test]
+    fn devices_from_before_newer_fields_load() {
         let dir = tempfile::tempdir().unwrap();
         let cert = serde_json::to_string(&[7; 32]).unwrap();
         let old =
