@@ -72,6 +72,16 @@ pub enum ServiceMessage {
         device_id: String,
         error: Option<String>,
     },
+    /// Answers [`AppMessage::BlockClient`]. With an error, the device may still be trusted.
+    ClientBlocked {
+        device_id: String,
+        error: Option<String>,
+    },
+    /// Answers [`AppMessage::UnblockClient`]. With an error, the device is still blocked.
+    ClientUnblocked {
+        device_id: String,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +103,14 @@ pub enum AppMessage {
     },
     /// Also ends the device's sessions.
     RevokeClient {
+        device_id: String,
+    },
+    /// Also revokes it.
+    BlockClient {
+        device_id: String,
+        name: String,
+    },
+    UnblockClient {
         device_id: String,
     },
     RenameClient {
@@ -337,7 +355,7 @@ struct Desk<'a> {
     auto_approve: bool,
     apps: HashMap<u64, mpsc::UnboundedSender<ServiceMessage>>,
     sessions: Vec<ActiveSessionInfo>,
-    /// Dropping an answer's sender declines.
+    /// Dropping an answer's sender declines because nobody is there.
     waiting: Vec<(PendingPairing, oneshot::Sender<bool>)>,
     next_request: u64,
 }
@@ -356,7 +374,7 @@ impl Desk<'_> {
             let _ = prompt.responder.send(true);
         } else if self.apps.is_empty() {
             log::warn!("refused to pair with {name} ({id}): Iris is not open to ask in");
-            let _ = prompt.responder.send(false);
+            // The client is told so when the prompt is dropped.
         } else {
             let request = PendingPairing {
                 request_id: self.next_request,
@@ -434,6 +452,22 @@ impl Desk<'_> {
                     log::error!("cannot revoke {device_id}: {error}");
                 }
                 self.tell(ServiceMessage::ClientRevoked { device_id, error });
+            }
+            AppMessage::BlockClient { device_id, name } => {
+                let blocked = self.host.block_client(&device_id, Some(name));
+                let error = blocked.err().map(|e| e.to_string());
+                if let Some(error) = &error {
+                    log::error!("cannot block {device_id}: {error}");
+                }
+                self.tell(ServiceMessage::ClientBlocked { device_id, error });
+            }
+            AppMessage::UnblockClient { device_id } => {
+                let unblocked = self.host.unblock_client(&device_id);
+                let error = unblocked.err().map(|e| e.to_string());
+                if let Some(error) = &error {
+                    log::error!("cannot unblock {device_id}: {error}");
+                }
+                self.tell(ServiceMessage::ClientUnblocked { device_id, error });
             }
             AppMessage::RenameClient { device_id, name } => {
                 let trust = self.host.trust();

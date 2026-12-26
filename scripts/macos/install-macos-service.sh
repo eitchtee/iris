@@ -50,6 +50,12 @@ install -d -o "$SUDO_USER" -g "$group" -m 700 "$data" "$data/files"
 for file in identity.key tls.pem trusted_clients.json; do
     install -o "$SUDO_USER" -g "$group" -m 600 "$app_data/$file" "$data/$file"
 done
+# Missing until a device is blocked.
+if [[ -f $app_data/blocked_clients.json ]]; then
+    install -o "$SUDO_USER" -g "$group" -m 600 "$app_data/blocked_clients.json" "$data/blocked_clients.json"
+else
+    rm -f "$data/blocked_clients.json"
+fi
 for label in "$login_label" "$session_label"; do
     install -o root -g wheel -m 644 "$here/$label.plist" "$agents/$label.plist"
 done

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use iris_host::{FileAccess, SessionPermissions};
+use iris_host::{BlockedClient, FileAccess, SessionPermissions};
 use iris_proto::frame::BinaryFrame;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -77,6 +77,14 @@ pub trait HostBackendBridge {
     fn decide_pairing(&self, public_key: [u8; 32], accepted: bool);
     /// Answered by `TrustedClients`. Must also disconnect that client.
     fn revoke(&self, public_key: [u8; 32]);
+    /// Called once, before `subscribe`. Expected after that: the complete list of blocked clients,
+    /// and again whenever it changes.
+    fn subscribe_blocked(&self, _blocked: UnboundedSender<Vec<BlockedClient>>) {}
+    /// Refuses that client without asking, and does what `revoke` does. Answered by the list of
+    /// blocked clients, and by `TrustedClients` if it was one.
+    fn block(&self, _public_key: [u8; 32], _name: String) {}
+    /// Lets that client ask again. Answered by the list of blocked clients.
+    fn unblock(&self, _device_id: String) {}
     /// Answered by `TrustedClients`.
     fn rename(&self, _public_key: [u8; 32], _label: String) {}
     /// Takes effect at once.

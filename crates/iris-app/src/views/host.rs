@@ -7,7 +7,7 @@ use gpui::{
     div, prelude::*, px, rgb, App, Context, Div, Entity, EventEmitter, FontWeight, Stateful, Task,
     Window,
 };
-use iris_host::{cli, FileAccess, SessionPermissions};
+use iris_host::{cli, BlockedClient, FileAccess, SessionPermissions};
 use iris_proto::auth::DeviceId;
 use tokio::sync::mpsc;
 
@@ -36,6 +36,7 @@ pub struct HostView {
     /// `None` when this build cannot host.
     backend: Option<Rc<dyn HostBackendBridge>>,
     state: HostPanelState,
+    blocked: Vec<BlockedClient>,
     config: AppConfig,
     /// Sharing starts once the system has told that the service does not share already.
     start_unless_service: bool,
@@ -49,6 +50,7 @@ pub struct HostView {
     /// By public key.
     rename: Option<Rename<[u8; 32]>>,
     _events: Task<()>,
+    _blocked: Task<()>,
     _permissions: Task<()>,
 }
 
@@ -66,8 +68,10 @@ impl HostView {
             AppConfig::default()
         });
         let (sender, mut events) = mpsc::unbounded_channel();
+        let (blocked_sender, mut blocked) = mpsc::unbounded_channel();
         let backend: Option<Rc<dyn HostBackendBridge>> = backend.map(Rc::from);
         if let Some(backend) = &backend {
+            backend.subscribe_blocked(blocked_sender);
             backend.subscribe(sender);
             if config.auto_share {
                 state.starting();
@@ -88,6 +92,17 @@ impl HostView {
                     }
                 }
             }),
+            _blocked: cx.spawn(async move |this, cx| {
+                while let Some(blocked) = blocked.recv().await {
+                    let update = this.update(cx, |this, cx| {
+                        this.blocked = blocked;
+                        cx.notify();
+                    });
+                    if update.is_err() {
+                        return;
+                    }
+                }
+            }),
             // macOS does not announce permission changes, so look again now and then.
             _permissions: cx.spawn(async move |this, cx| {
                 while cfg!(target_os = "macos") {
@@ -101,6 +116,7 @@ impl HostView {
             store,
             backend,
             state,
+            blocked: Vec::new(),
             config,
             resume_sharing: false,
             auto_updating: false,
@@ -404,6 +420,37 @@ impl HostView {
                             }
                         })),
                 )
+                .child(
+                    button(("block", index), "Block", ButtonKind::Danger, true)
+                        .debug_selector(|| format!("block-{index}"))
+                        .aria_description(peer.name.clone())
+                        .on_click(cx.listener({
+                            let name = peer.name.clone();
+                            move |this, _, _, _| {
+                                if let Some(backend) = &this.backend {
+                                    backend.block(key, name.clone());
+                                }
+                            }
+                        })),
+                )
+        }))
+    }
+
+    fn blocked_clients(&self, cx: &mut Context<Self>) -> Div {
+        card().children(self.blocked.iter().enumerate().map(|(index, client)| {
+            let id = client.device_id.clone();
+            row(index == 0)
+                .child(title_and_detail(client.name.clone(), id.clone()))
+                .child(
+                    button(("unblock", index), "Unblock", ButtonKind::Secondary, true)
+                        .debug_selector(|| format!("unblock-{index}"))
+                        .aria_description(client.name.clone())
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            if let Some(backend) = &this.backend {
+                                backend.unblock(id.clone());
+                            }
+                        })),
+                )
         }))
     }
 
@@ -579,12 +626,15 @@ impl Render for HostView {
             .then(|| ui::section("Waiting for your approval").child(self.pairing_requests(cx)));
         let sessions = (!self.state.sessions.is_empty())
             .then(|| ui::section("Connected now").child(self.active_sessions(cx)));
+        let blocked = (!self.blocked.is_empty())
+            .then(|| ui::section("Blocked devices").child(self.blocked_clients(cx)));
         ui::page("Share this device")
             .children(self.state.error.clone().map(|e| notice(e, theme::DANGER)))
             .children(pairing)
             .children(sessions)
             .child(sharing.flex_none())
             .child(ui::section("Trusted clients").child(trusted))
+            .children(blocked)
             .child(ui::section("Readiness").child(self.readiness(cx)))
     }
 }
@@ -601,13 +651,17 @@ mod tests {
 
     type Renames = Rc<RefCell<Vec<([u8; 32], String)>>>;
 
-    /// The port of each start, with `None` for each stop, the renames, and the changes of remote
-    /// unlock.
+    type BlockedSender = Rc<RefCell<Option<mpsc::UnboundedSender<Vec<BlockedClient>>>>>;
+
+    /// The port of each start, with `None` for each stop, the renames, the changes of remote
+    /// unlock, who was blocked and unblocked, and where to send the list of blocked devices.
     #[derive(Clone, Default)]
     struct Calls(
         Rc<RefCell<Vec<Option<u16>>>>,
         Renames,
         Rc<RefCell<Vec<bool>>>,
+        Rc<RefCell<Vec<String>>>,
+        BlockedSender,
     );
 
     impl HostBackendBridge for Calls {
@@ -623,6 +677,15 @@ mod tests {
         }
         fn decide_pairing(&self, _: [u8; 32], _: bool) {}
         fn revoke(&self, _: [u8; 32]) {}
+        fn subscribe_blocked(&self, blocked: mpsc::UnboundedSender<Vec<BlockedClient>>) {
+            self.4.replace(Some(blocked));
+        }
+        fn block(&self, _: [u8; 32], name: String) {
+            self.3.borrow_mut().push(format!("block {name}"));
+        }
+        fn unblock(&self, device_id: String) {
+            self.3.borrow_mut().push(format!("unblock {device_id}"));
+        }
         fn rename(&self, public_key: [u8; 32], label: String) {
             self.1.borrow_mut().push((public_key, label));
         }
@@ -676,6 +739,48 @@ mod tests {
         click(cx, "rename-save");
         assert_eq!(calls.1.borrow()[1], ([1; 32], "laptop 1".to_owned()));
         assert!(view.read_with(cx, |view, _| view.rename.is_none()));
+    }
+
+    #[gpui::test]
+    fn devices_are_blocked_and_unblocked(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let calls = Calls::default();
+        let backend = Box::new(calls.clone());
+        let id = DeviceIdentity::generate().device_id();
+        let (view, cx) =
+            cx.add_window_view(|_, cx| HostView::new(store, Some(backend), id, "desk".into(), cx));
+        view.update(cx, |view, cx| {
+            let laptop = PeerInfo {
+                name: "laptop".into(),
+                public_key: [1; 32],
+            };
+            view.state.apply(HostEvent::TrustedClients(vec![laptop]));
+            cx.notify();
+        });
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("unblock-0").is_none());
+        click(cx, "block-0");
+        assert_eq!(*calls.3.borrow(), ["block laptop"]);
+
+        let sender = calls.4.borrow().clone().unwrap();
+        let phone = BlockedClient {
+            device_id: "phone-id".into(),
+            name: "phone".into(),
+            blocked_at: 0,
+        };
+        sender.send(vec![phone]).unwrap();
+        cx.run_until_parked();
+        click(cx, "unblock-0");
+        assert_eq!(calls.3.borrow()[1], "unblock phone-id");
+        sender.send(Vec::new()).unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("unblock-0").is_none());
     }
 
     /// The button needs a service state, which only these systems report.

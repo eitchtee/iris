@@ -81,6 +81,10 @@ function Import-Pairings {
     foreach ($file in 'identity.key', 'tls.pem', 'trusted_clients.json') {
         Copy-Item -LiteralPath "$ImportPairingsFrom\$file" -Destination $dataDir -Force
     }
+    # Missing until a client is blocked.
+    $blocked = "$ImportPairingsFrom\blocked_clients.json"
+    if (Test-Path -LiteralPath $blocked) { Copy-Item -LiteralPath $blocked -Destination $dataDir -Force }
+    elseif (Test-Path -LiteralPath "$dataDir\blocked_clients.json") { Remove-Item -LiteralPath "$dataDir\blocked_clients.json" }
     Write-Host 'These clients can now control this computer, also while it is locked:'
     foreach ($client in (Get-Content -LiteralPath $clients -Raw | ConvertFrom-Json)) {
         Write-Host "  $($client.label) ($($client.device_id))"

@@ -71,6 +71,10 @@ const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 const EARLY: Duration = Duration::from_millis(4);
 const MIN_KBPS: u32 = 500;
 
+/// What a client is told when its request to pair reaches nobody.
+const NOBODY_TO_ASK: &str =
+    "Host is not accepting pairing requests right now — open Iris on the host to approve";
+
 /// Why a session ended, for the log.
 type Ended = String;
 
@@ -171,10 +175,15 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
     let rejected = ControlMessage::AuthResult {
         status: AuthStatus::Rejected,
         session_token: None,
+        reason: None,
     };
     if let Err(e) = verify_challenge(&client.public_key, &host_key, &nonce, &signature) {
         send(socket, &rejected).await?;
         return Err(e.to_string());
+    }
+    if host.trust.is_blocked(&client.public_key) {
+        send(socket, &rejected).await?;
+        return Err("the user has blocked it".into());
     }
     if host.refuses(&client.public_key) {
         send(socket, &rejected).await?;
@@ -187,6 +196,7 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
     let required = ControlMessage::AuthResult {
         status: AuthStatus::PairingRequired,
         session_token: None,
+        reason: None,
     };
     send(socket, &required).await?;
     expect(socket, PERSON_TIMEOUT, |m| {
@@ -196,7 +206,12 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
     let paired = pair(host, socket, &client).await;
     let accepted = paired.is_ok();
     send(socket, &ControlMessage::PairDecision { accepted }).await?;
-    if !accepted {
+    if let Err(why) = &paired {
+        let rejected = ControlMessage::AuthResult {
+            status: AuthStatus::Rejected,
+            session_token: None,
+            reason: (why == NOBODY_TO_ASK).then(|| why.clone()),
+        };
         send(socket, &rejected).await?;
     }
     paired.map(|()| client)
@@ -212,16 +227,17 @@ async fn pair(host: &Host, socket: &mut WebSocket, client: &ClientHello) -> Resu
         public_key: client.public_key,
         responder,
     };
-    host.pairing
-        .try_send(prompt)
-        .map_err(|_| "nobody can answer the pairing request")?;
+    host.pairing.try_send(prompt).map_err(|_| NOBODY_TO_ASK)?;
     let accepted = tokio::select! {
-        answer = answer => answer.unwrap_or(false),
+        answer = answer => answer.map_err(|_| NOBODY_TO_ASK)?,
         // Takes no message, so it returns only when the time is up or the client leaves.
         gone = expect(socket, PERSON_TIMEOUT, |_| None::<()>) => return gone,
     };
     if !accepted {
         return Err("pairing declined".into());
+    }
+    if host.trust.is_blocked(&client.public_key) {
+        return Err("the user has blocked it meanwhile".into());
     }
     host.trust
         .add_trusted(&client.public_key, &name)
@@ -571,6 +587,7 @@ impl Session {
         self.send(&ControlMessage::AuthResult {
             status: AuthStatus::Accepted,
             session_token: Some(self.token.clone()),
+            reason: None,
         })?;
         // A sleeping display shows no picture, and on macOS may be missing from the list.
         self.host.backend.wake_display();

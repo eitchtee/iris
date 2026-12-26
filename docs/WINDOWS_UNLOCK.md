@@ -20,7 +20,8 @@ and what they may do. While the app is not running, the service **refuses new pa
 
 **Revoke** in the app also revokes a client in the service and ends its sessions. If the service is
 stopped or can't be reached, the app warns that the client may still connect to it. Then click
-**Disable Remote Unlock** and enable it again, which gives the service the app's list.
+**Disable Remote Unlock** and enable it again, which gives the service the app's list. **Block**, which
+also refuses the client from then on without asking, and **Unblock** work the same way.
 
 While the service runs, the app does not share by itself and shows **Sharing via Remote Unlock
 Service**. When you start a version of Iris other than the one the service runs, it asks once with a

@@ -571,7 +571,9 @@ async fn declined_and_unproven_clients_get_nothing() {
     prompt.responder.send(false).unwrap();
     let decision = ControlMessage::PairDecision { accepted: false };
     assert_eq!(client.control().await, decision);
-    assert_eq!(client.text().await["status"], "rejected");
+    let verdict = client.text().await;
+    assert_eq!(verdict["status"], "rejected");
+    assert_eq!(verdict["reason"], Value::Null);
     assert!(client.is_closed().await);
 
     // Claims a paired key without having it, after trying to skip ahead.
@@ -587,6 +589,7 @@ async fn declined_and_unproven_clients_get_nothing() {
     let rejected = ControlMessage::AuthResult {
         status: AuthStatus::Rejected,
         session_token: None,
+        reason: None,
     };
     assert_eq!(client.control().await, rejected);
     assert!(client.is_closed().await);
@@ -1493,6 +1496,55 @@ async fn a_revoked_client_is_cut_off_and_has_to_pair_again() {
     assert!(!f.host.revoke(&id).unwrap());
 }
 
+#[tokio::test]
+async fn a_blocked_client_is_cut_off_and_refused_without_asking_until_unblocked() {
+    let mut f = start().await;
+    let identity = DeviceIdentity::generate();
+    let (key, id) = (identity.public_key(), identity.device_id().to_string());
+    f.host.trust().add_trusted(&key, "laptop").unwrap();
+    let (mut client, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
+    let token = verdict["session_token"].as_str().unwrap();
+    let (mut other, _) = Client::paired(&f).await;
+
+    f.host.block_client(&id, None).unwrap();
+    let list = "GET /files/list";
+    assert_eq!(http(&f.host, list, Some(token), "").await.0, 401);
+    while client.next().await.is_some() {}
+    other.sync().await;
+    let blocked = f.host.list_blocked_clients();
+    assert_eq!(
+        (&*blocked[0].device_id, &*blocked[0].name),
+        (&*id, "laptop")
+    );
+
+    // Also after a restart.
+    f.host.shutdown().await;
+    f = start_in(f.dir).await;
+    assert_eq!(f.host.list_blocked_clients(), blocked);
+    let trusted = f.host.trust().list_trusted();
+    assert!(trusted.iter().all(|c| c.device_id != id));
+    let (mut client, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
+    assert_eq!(verdict["status"], "rejected");
+    assert!(client.is_closed().await);
+    assert!(f.prompts.try_recv().is_err());
+
+    assert!(f.host.unblock_client(&id).unwrap());
+    assert!(!f.host.unblock_client(&id).unwrap());
+    let (mut client, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
+    assert_eq!(verdict["status"], "pairing_required");
+    client.send(ControlMessage::PairRequest).await;
+    let prompt = timeout(Duration::from_secs(10), f.prompts.recv()).await;
+    let prompt = prompt.unwrap().unwrap();
+    assert_eq!(prompt.device_id, id);
+
+    // Blocked while the user was being asked.
+    f.host.block_client(&id, Some("laptop".into())).unwrap();
+    prompt.responder.send(true).unwrap();
+    let declined = ControlMessage::PairDecision { accepted: false };
+    assert_eq!(client.control().await, declined);
+    assert!(!f.host.trust().is_trusted(&key));
+}
+
 /// A host that apps can control, as the service is.
 struct Service {
     host: Arc<HostHandle>,
@@ -1662,6 +1714,10 @@ async fn an_app_answers_pairing_requests() {
     // Nobody to ask.
     let mut client = service.stranger(&friend).await;
     assert_eq!(client.control().await, declined);
+    let verdict = client.text().await;
+    assert_eq!(verdict["status"], "rejected");
+    let reason = verdict["reason"].as_str().unwrap();
+    assert!(reason.contains("open Iris on the host"), "{reason}");
 
     let (mut app, ..) = service.app().await;
     let mut client = service.stranger(&friend).await;
@@ -1751,6 +1807,53 @@ async fn an_app_renames_and_revokes_clients() {
     let gone = ServiceMessage::SessionDisconnected { session_id };
     assert_eq!(heard(&mut app).await, gone);
 
+    let _client = service.stranger(&identity).await;
+    assert_eq!(asked(&mut app).await.public_key, key);
+}
+
+#[tokio::test]
+async fn an_app_blocks_and_unblocks_clients() {
+    let service = Service::start().await;
+    let identity = DeviceIdentity::generate();
+    let (key, device_id) = (identity.public_key(), identity.device_id().to_string());
+    service.host.trust().add_trusted(&key, "laptop").unwrap();
+    let (mut app, ..) = service.app().await;
+    let (mut client, _) = Client::authenticate(&service.host, &identity, CLIPBOARD).await;
+    let ServiceMessage::SessionConnected(info) = heard(&mut app).await else {
+        panic!("no session");
+    };
+
+    let block = AppMessage::BlockClient {
+        device_id: device_id.clone(),
+        name: "work laptop".into(),
+    };
+    app.send(&block).await.unwrap();
+    let blocked = ServiceMessage::ClientBlocked {
+        device_id: device_id.clone(),
+        error: None,
+    };
+    assert_eq!(heard(&mut app).await, blocked);
+    let saved = TrustStore::load(service.dir.path()).unwrap();
+    assert!(saved.list_trusted().is_empty());
+    assert_eq!(saved.list_blocked()[0].name, "work laptop");
+    assert_eq!(service.host.list_blocked_clients(), saved.list_blocked());
+    while client.next().await.is_some() {}
+    let session_id = info.session_id;
+    let gone = ServiceMessage::SessionDisconnected { session_id };
+    assert_eq!(heard(&mut app).await, gone);
+    let (_, verdict) = Client::authenticate(&service.host, &identity, CLIPBOARD).await;
+    assert_eq!(verdict["status"], "rejected");
+
+    let unblock = AppMessage::UnblockClient {
+        device_id: device_id.clone(),
+    };
+    app.send(&unblock).await.unwrap();
+    let error = None;
+    let unblocked = ServiceMessage::ClientUnblocked { device_id, error };
+    // The refused client was never asked about.
+    assert_eq!(heard(&mut app).await, unblocked);
+    let saved = TrustStore::load(service.dir.path()).unwrap();
+    assert!(saved.list_blocked().is_empty());
     let _client = service.stranger(&identity).await;
     assert_eq!(asked(&mut app).await.public_key, key);
 }

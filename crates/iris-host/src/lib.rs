@@ -32,7 +32,7 @@ pub use server::{
     SessionPermissions,
 };
 pub use storage::default_data_dir;
-pub use trust::{PairingPrompt, TrustStore, TrustedClient};
+pub use trust::{BlockedClient, PairingPrompt, TrustStore, TrustedClient};
 
 /// A name chosen by a peer, made safe to show and to log.
 pub(crate) fn clean_name(name: &str) -> String {
