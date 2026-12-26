@@ -2,13 +2,11 @@
 
 use std::io;
 
-use gpui::{
-    div, prelude::*, px, rgb, Context, Div, ElementId, Entity, Role, Stateful, Subscription, Window,
-};
+use gpui::{div, prelude::*, Context, Div, Entity, Role, Subscription, Window};
 
 use crate::state::Store;
 use crate::toolbar_prefs::{CollapsedItems, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore, CENTER};
-use crate::ui::{self, button, card, notice, row, theme, ButtonKind};
+use crate::ui::{self, button, card, notice, row, switch_row, theme, ButtonKind};
 
 const EDGES: [(&str, ToolbarEdge); 4] = [
     ("Top", ToolbarEdge::Top),
@@ -137,37 +135,6 @@ impl SettingsView {
         });
         card().children(rows)
     }
-}
-
-fn switch_row(
-    id: impl Into<ElementId>,
-    first: bool,
-    label: &'static str,
-    on: bool,
-) -> Stateful<Div> {
-    let track = if on { theme::ACCENT } else { theme::BORDER };
-    row(first)
-        .id(id)
-        .role(Role::Switch)
-        .aria_label(label)
-        .aria_toggled(on.into())
-        .tab_index(0)
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::RAISED)))
-        .focus_visible(|style| style.bg(rgb(theme::RAISED)))
-        .child(div().flex_1().child(label))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .when(on, |track| track.justify_end())
-                .w(px(34.))
-                .h(px(20.))
-                .p(px(3.))
-                .rounded_full()
-                .bg(rgb(track))
-                .child(div().size(px(14.)).rounded_full().bg(rgb(theme::TEXT))),
-        )
 }
 
 impl Render for SettingsView {

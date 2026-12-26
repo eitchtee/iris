@@ -9,6 +9,7 @@ pub mod backends;
 mod capture_bridge;
 pub mod client;
 pub mod clipboard;
+mod host_windows;
 mod icons;
 pub mod integration;
 mod keys;

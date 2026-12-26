@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use iris_host::FileAccess;
+use iris_host::{FileAccess, SessionPermissions};
 use iris_proto::frame::BinaryFrame;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -77,6 +77,10 @@ pub trait HostBackendBridge {
     fn revoke(&self, public_key: [u8; 32]);
     /// Answered by `TrustedClients`.
     fn rename(&self, _public_key: [u8; 32], _label: String) {}
+    /// Takes effect at once.
+    fn set_session_permissions(&self, _session_id: u64, _permissions: SessionPermissions) {}
+    /// Answered by `SessionEnded`.
+    fn disconnect_session(&self, _session_id: u64) {}
     /// Installs, updates or removes the service for remote unlock, once an administrator has agreed.
     /// Installing first stops sharing, with `Stopped`, because the service needs the port.
     /// Answered by `RemoteUnlockChanged`.

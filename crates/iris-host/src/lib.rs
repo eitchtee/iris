@@ -23,7 +23,12 @@ pub use backend::{
 };
 pub use error::HostError;
 pub use files::FileAccess;
-pub use server::{HostConfig, HostHandle, HostServer, HostStatus};
+/// For what the host's user decides in, see there.
+pub use iris_voxl::protected_windows;
+pub use server::{
+    ActiveSessionInfo, HostConfig, HostHandle, HostServer, HostSessionEvent, HostStatus,
+    SessionPermissions,
+};
 pub use storage::default_data_dir;
 pub use trust::{PairingPrompt, TrustStore, TrustedClient};
 

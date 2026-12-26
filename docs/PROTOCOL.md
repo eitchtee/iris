@@ -65,6 +65,9 @@ The host verifies the signature with the key from `client_hello` before anything
   `pair_request`. The host shows its user the client's name and device ID. If the user
   accepts, the host stores the client's full public key.
 
+A host whose user disconnects a client answers that client with `rejected` for the next 10 seconds,
+even though it stays paired, so that it doesn't reconnect by itself.
+
 The host uses a new nonce for every connection. Until it has sent `accepted`, it must
 ignore everything except the handshake messages above, including binary frames.
 
@@ -141,6 +144,10 @@ Each `input_event` wraps an `event` object with its own `kind`.
 
 Clients send `release_all_keys` when they lose focus or change mode. The host also releases
 all held keys and buttons when the mode changes or the connection ends.
+
+The host's user can turn off input, the clipboard, sound and file transfer for a session at any
+time, and on again. The host then ignores or leaves out the messages in question without telling the
+client; file requests get `403`, and transfers that are running break off.
 
 ### Automatic game mode
 

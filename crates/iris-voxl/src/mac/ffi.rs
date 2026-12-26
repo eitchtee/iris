@@ -141,6 +141,7 @@ extern "C" {
     pub fn CGGetDisplaysWithPoint(at: CGPoint, max: u32, ids: *mut u32, count: *mut u32) -> i32;
     pub fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> CFArrayRef;
     pub static kCGWindowLayer: CFStringRef;
+    pub static kCGWindowNumber: CFStringRef;
     pub static kCGWindowBounds: CFStringRef;
 
     pub fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;

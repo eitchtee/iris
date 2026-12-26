@@ -219,6 +219,38 @@ pub fn row(first: bool) -> Div {
         })
 }
 
+/// A setting in a card's list. The whole line turns it on and off.
+pub fn switch_row(
+    id: impl Into<ElementId>,
+    first: bool,
+    label: &'static str,
+    on: bool,
+) -> Stateful<Div> {
+    let track = if on { theme::ACCENT } else { theme::BORDER };
+    row(first)
+        .id(id)
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_toggled(on.into())
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme::RAISED)))
+        .focus_visible(|style| style.bg(rgb(theme::RAISED)))
+        .child(div().flex_1().child(label))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .when(on, |track| track.justify_end())
+                .w(px(34.))
+                .h(px(20.))
+                .p(px(3.))
+                .rounded_full()
+                .bg(rgb(track))
+                .child(div().size(px(14.)).rounded_full().bg(rgb(theme::TEXT))),
+        )
+}
+
 pub fn page(title: &'static str) -> Stateful<Div> {
     div()
         .id(title)

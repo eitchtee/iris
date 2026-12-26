@@ -17,6 +17,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 #[cfg(target_os = "macos")]
 use crate::capture_bridge::native_window;
+use crate::host_windows::HostWindows;
 use crate::icons::{self, IrisAssets};
 use crate::integration::Integrations;
 use crate::state::{HostStatus, Store};
@@ -25,7 +26,7 @@ use crate::toolbar_prefs::ToolbarPrefsStore;
 use crate::tray::{self, Command, Entry, Tray};
 use crate::ui::{dot, icon, muted, navigate_focus, theme, window_frame};
 use crate::views::devices::{ConnectRequested, DevicesView, SessionTarget};
-use crate::views::host::{status_color, HostView, PairingRequested};
+use crate::views::host::{status_color, HostView};
 use crate::views::session::{session_title, SessionEnv, SessionEvent, SessionView};
 use crate::views::settings::SettingsView;
 
@@ -226,10 +227,12 @@ struct IrisApp {
     tab: Tab,
     devices: Entity<DevicesView>,
     host: Entity<HostView>,
+    /// `None` while quitting.
+    host_windows: Option<Entity<HostWindows>>,
     settings: Entity<SettingsView>,
     sessions: Vec<OpenSession>,
     focus: FocusHandle,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: [Subscription; 4],
 }
 
 impl IrisApp {
@@ -282,7 +285,6 @@ impl IrisApp {
                     this.finish_quit(cx);
                     cx.notify();
                 }),
-                cx.subscribe(&host, |this, _, PairingRequested, cx| this.show_request(cx)),
                 cx.on_window_closed({
                     let app = cx.weak_entity();
                     move |cx, closed| {
@@ -298,6 +300,7 @@ impl IrisApp {
             quitting: false,
             tab: Tab::Devices,
             devices,
+            host_windows: Some(cx.new(|cx| HostWindows::new(host.clone(), cx))),
             host,
             settings,
             sessions: Vec::new(),
@@ -341,15 +344,6 @@ impl IrisApp {
             }
         }
         cx.activate(true);
-    }
-
-    /// Brings the main window back for the approval if it was closed.
-    fn show_request(&mut self, cx: &mut Context<Self>) {
-        if self.quitting || !matches!(self.main, MainState::Closed | MainState::Hidden(_)) {
-            return;
-        }
-        self.tab = Tab::Host;
-        self.open_main(cx);
     }
 
     fn show_tray(
@@ -426,6 +420,7 @@ impl IrisApp {
             return;
         }
         self.tray = None;
+        self.host_windows = None;
         // Deferred, because a window cannot be closed while it handles a key.
         cx.defer(|cx| {
             for window in cx.windows() {
@@ -921,15 +916,6 @@ mod tests {
         dispatch(CloseWindow, tray.main, cx);
         assert!(hidden(cx));
         assert_eq!(cx.windows(), [tray.main]);
-
-        let peer = PeerInfo {
-            name: "laptop".into(),
-            public_key: [1; 32],
-        };
-        let events = tray.host.events.borrow().clone().unwrap();
-        events.send(HostEvent::PairingRequested(peer)).unwrap();
-        cx.run_until_parked();
-        assert_eq!(main_window(&tray.app, cx), Some(tray.main));
         assert!(!tray.quitting(cx));
 
         // Closes for good without the tray.
@@ -941,30 +927,23 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_pairing_request_brings_the_window_back(cx: &mut TestAppContext) {
+    fn a_pairing_request_gets_a_window_while_the_main_one_is_closed(cx: &mut TestAppContext) {
         let tray = InTray::open(true, cx);
-        let ask = |cx: &mut TestAppContext| {
-            let peer = PeerInfo {
-                name: "laptop".into(),
-                public_key: [1; 32],
-            };
-            let events = tray.host.events.borrow();
-            let events = events.as_ref().unwrap();
-            events.send(HostEvent::PairingRequested(peer)).unwrap();
-            cx.run_until_parked();
-        };
-        let on_host_tab =
-            |cx: &TestAppContext| tray.app.read_with(cx, |app, _| app.tab == Tab::Host);
-
-        // The rail tells of it while the window is there.
-        ask(cx);
-        assert!(!on_host_tab(cx));
-
         dispatch(CloseWindow, tray.main, cx);
         assert!(cx.windows().is_empty());
-        ask(cx);
-        assert!(main_window(&tray.app, cx).is_some());
-        assert!(on_host_tab(cx));
+        let peer = PeerInfo {
+            name: "laptop".into(),
+            public_key: [1; 32],
+        };
+        let events = tray.host.events.borrow().clone().unwrap();
+        events.send(HostEvent::PairingRequested(peer)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(cx.windows()[0]));
+        assert!(main_window(&tray.app, cx).is_none());
+
+        tray.command(Command::Quit, cx);
+        assert!(cx.windows().is_empty());
     }
 
     #[gpui::test]

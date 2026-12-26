@@ -11,7 +11,8 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use iris_host::{
     tls::certificate_fingerprint, CapturedFrame, CapturedPlane, FileAccess, FrameSource,
-    HostBackend, HostConfig, HostError, HostHandle, HostServer, LiveHostBackend, PairingPrompt,
+    HostBackend, HostConfig, HostError, HostHandle, HostServer, HostSessionEvent, LiveHostBackend,
+    PairingPrompt, SessionPermissions,
 };
 use iris_proto::{
     auth::{content_sha256, DeviceIdentity},
@@ -195,6 +196,7 @@ struct Fixture {
     host: HostHandle,
     backend: Arc<TestBackend>,
     prompts: mpsc::Receiver<PairingPrompt>,
+    sessions: mpsc::UnboundedReceiver<HostSessionEvent>,
     dir: tempfile::TempDir,
 }
 
@@ -211,10 +213,13 @@ async fn start_with(dir: tempfile::TempDir, files: FileAccess) -> Fixture {
     config.device_name = "Desk".into();
     config.backend = backend.clone();
     config.files = files;
+    let (events, sessions) = mpsc::unbounded_channel();
+    config.sessions = Some(events);
     Fixture {
         host: HostServer::start(config).await.unwrap(),
         backend,
         prompts,
+        sessions,
         dir,
     }
 }
@@ -1266,6 +1271,249 @@ async fn unpairing_ends_the_session_and_its_token() {
         http(&f.host, "GET /files/list", Some(&token), "").await.0,
         401
     );
+}
+
+/// The ID of the session that has just started.
+async fn session_id(f: &mut Fixture) -> u64 {
+    match f.sessions.recv().await.unwrap() {
+        HostSessionEvent::Connected(info) => info.session_id,
+        other => panic!("{other:?}"),
+    }
+}
+
+const ALL: SessionPermissions = SessionPermissions {
+    input: true,
+    clipboard: true,
+    audio: true,
+    files: true,
+};
+
+#[tokio::test]
+async fn disconnecting_ends_one_session_and_keeps_its_client_from_coming_right_back() {
+    let mut f = start().await;
+    let identity = DeviceIdentity::generate();
+    let key = identity.public_key();
+    f.host.trust().add_trusted(&key, "work laptop").unwrap();
+    let (mut a, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
+    let token = verdict["session_token"].as_str().unwrap();
+    let Some(HostSessionEvent::Connected(info)) = f.sessions.recv().await else {
+        panic!("no session");
+    };
+    assert_eq!(info.device_name, "work laptop");
+    assert_eq!(info.device_id, identity.device_id().to_string());
+    assert_eq!(info.permissions, ALL);
+    let (mut b, b_token) = Client::paired(&f).await;
+    let b_id = session_id(&mut f).await;
+    assert_ne!(b_id, info.session_id);
+
+    f.host.disconnect_session(info.session_id);
+    let list = "GET /files/list";
+    assert_eq!(http(&f.host, list, Some(token), "").await.0, 401);
+    while a.next().await.is_some() {}
+    assert_eq!(
+        f.sessions.recv().await,
+        Some(HostSessionEvent::Disconnected(info.session_id))
+    );
+    let (_, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
+    assert_eq!(verdict["status"], "rejected");
+    assert!(f.host.trust().is_trusted(&key));
+
+    b.sync().await;
+    assert_eq!(http(&f.host, list, Some(&b_token), "").await.0, 200);
+    // Not the last session, and long gone.
+    f.host.disconnect_session(info.session_id);
+    b.sync().await;
+    drop(b);
+    assert_eq!(
+        f.sessions.recv().await,
+        Some(HostSessionEvent::Disconnected(b_id))
+    );
+}
+
+#[tokio::test]
+async fn input_can_be_turned_off_and_on() {
+    let mut f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    let id = session_id(&mut f).await;
+    let (_, display_gen) = client.video().await;
+    let key = |down| BinaryFrame::RawKey {
+        hid_usage: HidUsage::LEFT_CTRL,
+        down,
+    };
+    let done = || std::mem::take(&mut *f.backend.done.lock());
+    client.send_frame(key(true)).await;
+    client.sync().await;
+    done();
+
+    let input = false;
+    f.host
+        .set_session_permissions(id, SessionPermissions { input, ..ALL });
+    client.send_frame(key(true)).await;
+    let event = InputEvent::MouseMoveAbs {
+        x: 0.5,
+        y: 0.5,
+        display_gen,
+    };
+    client.send(ControlMessage::InputEvent { event }).await;
+    let event = InputEvent::TextInput { text: "x".into() };
+    client.send(ControlMessage::InputEvent { event }).await;
+    client.send(ControlMessage::SendSas).await;
+    client.sync().await;
+    // The key that was held.
+    let released = async {
+        while f.backend.done.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), released).await.unwrap();
+    assert_eq!(done(), ["one: ReleaseAllKeys"]);
+
+    f.host.set_session_permissions(id, ALL);
+    client.send(ControlMessage::SendSas).await;
+    client.send_frame(key(true)).await;
+    client.sync().await;
+    let raw_key = InputEvent::RawKey {
+        hid_usage: HidUsage::LEFT_CTRL,
+        down: true,
+    };
+    assert_eq!(done(), ["sas".into(), format!("one: {raw_key:?}")]);
+}
+
+#[tokio::test]
+async fn the_clipboard_can_be_turned_off_and_on_for_one_session() {
+    let mut f = start().await;
+    let (mut a, _) = Client::paired(&f).await;
+    let id = session_id(&mut f).await;
+    let (mut b, _) = Client::paired(&f).await;
+    for client in [&mut a, &mut b] {
+        let first = client.control().await;
+        assert!(matches!(first, ControlMessage::DisplayChanged { .. }));
+    }
+    let update = |sequence, text: &str| ControlMessage::ClipboardUpdate {
+        sequence,
+        content_hash: content_sha256(text.as_bytes()),
+        content: ClipboardContent::Text(text.into()),
+    };
+    let copy = |text: &str| {
+        let content = ClipboardContent::Text(text.into());
+        f.backend.clipboard.send_replace(Some(content));
+    };
+    copy("one");
+    assert_eq!(a.control().await, update(1, "one"));
+    assert_eq!(b.control().await, update(1, "one"));
+
+    let clipboard = false;
+    f.host
+        .set_session_permissions(id, SessionPermissions { clipboard, ..ALL });
+    copy("secret");
+    assert_eq!(b.control().await, update(2, "secret"));
+    a.send(update(1, "from a")).await;
+    // Answered next, so neither went through.
+    a.send(ControlMessage::Ping { client_ts_us: 1 }).await;
+    assert!(matches!(a.control().await, ControlMessage::Pong { .. }));
+    let set = r#"Text("from a")"#;
+    assert!(!f.backend.done.lock().iter().any(|d| d == set));
+
+    // Also what was the last thing before.
+    f.host.set_session_permissions(id, ALL);
+    copy("one");
+    assert_eq!(a.control().await, update(2, "one"));
+    a.send(update(2, "from a")).await;
+    a.sync().await;
+    assert!(f.backend.done.lock().iter().any(|d| d == set));
+}
+
+#[tokio::test]
+async fn sound_can_be_turned_off_and_on() {
+    let mut f = start().await;
+    let (mut client, _) = Client::paired_as(&f.host, Capabilities::AUDIO).await;
+    let id = session_id(&mut f).await;
+    let sender = f.backend.audio.lock().pop().unwrap();
+    let play = |number| BinaryFrame::Audio {
+        timestamp_us: number,
+        data: vec![1].into(),
+    };
+    let audio = false;
+    f.host
+        .set_session_permissions(id, SessionPermissions { audio, ..ALL });
+    // More than the channel holds, so it is still being emptied.
+    for number in 0..20 {
+        sender.send(play(number)).await.unwrap();
+    }
+    while sender.capacity() < sender.max_capacity() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    f.host.set_session_permissions(id, ALL);
+    sender.send(play(20)).await.unwrap();
+    loop {
+        if let Message::Binary(data) = client.next().await.expect("the host hung up") {
+            let frame = BinaryFrame::decode(data).unwrap();
+            if !matches!(frame, BinaryFrame::Video { .. }) {
+                assert_eq!(frame, play(20));
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_transfer_can_be_turned_off_and_on() {
+    let mut f = start().await;
+    let (_client, token) = Client::paired(&f).await;
+    let id = session_id(&mut f).await;
+    let (_other, other_token) = Client::paired(&f).await;
+    let root = f.dir.path().join("files");
+    // More than what fits in the buffers on the way.
+    const SIZE: usize = 64 << 20;
+    std::fs::write(root.join("big"), vec![0; SIZE]).unwrap();
+
+    let mut download = connect(&f.host).await;
+    let head = format!(
+        "GET /files/download?path=big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Authorization: Bearer {token}\r\n\r\n"
+    );
+    download.write_all(head.as_bytes()).await.unwrap();
+    download.read_exact(&mut [0; 1024]).await.unwrap();
+    let mut upload = connect(&f.host).await;
+    let head = format!(
+        "PUT /files/upload?path=new HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Authorization: Bearer {token}\r\nContent-Length: 10\r\n\r\nhello"
+    );
+    upload.write_all(head.as_bytes()).await.unwrap();
+    let started = async {
+        while std::fs::read_dir(&root).unwrap().count() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), started).await.unwrap();
+
+    let files = false;
+    f.host
+        .set_session_permissions(id, SessionPermissions { files, ..ALL });
+    let requests = [
+        "GET /files/list",
+        "GET /files/download?path=big",
+        "PUT /files/upload?path=x",
+    ];
+    for request in requests {
+        let answer = http(&f.host, request, Some(&token), "x").await;
+        assert_eq!(answer.0, 403, "{request}");
+    }
+    let other = http(&f.host, requests[0], Some(&other_token), "").await;
+    assert_eq!(other.0, 200);
+
+    // What was running breaks off.
+    let mut rest = Vec::new();
+    let _ = download.read_to_end(&mut rest).await;
+    assert!(rest.len() < SIZE / 2, "{}", rest.len());
+    upload.write_all(b"world").await.unwrap();
+    let mut answer = Vec::new();
+    let _ = upload.read_to_end(&mut answer).await;
+    assert!(answer.starts_with(b"HTTP/1.1 403"));
+    assert!(!root.join("new").exists());
+
+    f.host.set_session_permissions(id, ALL);
+    assert_eq!(http(&f.host, requests[2], Some(&token), "x").await.0, 201);
 }
 
 #[tokio::test]

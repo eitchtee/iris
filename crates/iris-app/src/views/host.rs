@@ -7,10 +7,11 @@ use gpui::{
     div, prelude::*, px, rgb, App, Context, Div, Entity, EventEmitter, FontWeight, Stateful, Task,
     Window,
 };
-use iris_host::{cli, FileAccess};
+use iris_host::{cli, FileAccess, SessionPermissions};
 use iris_proto::auth::DeviceId;
 use tokio::sync::mpsc;
 
+use crate::host_windows::{HostWindow, WindowRequested};
 use crate::integration::HostBackendBridge;
 use crate::state::{
     AppConfig, HostEvent, HostPanelState, HostStatus, PeerInfo, ServiceState, Store,
@@ -28,10 +29,7 @@ const SERVICE_ACTIVE: &str = if cfg!(target_os = "macos") {
     "Active in background — Lock Screen & UAC enabled"
 };
 
-/// A device asks for approval.
-pub struct PairingRequested;
-
-impl EventEmitter<PairingRequested> for HostView {}
+impl EventEmitter<WindowRequested> for HostView {}
 
 pub struct HostView {
     store: Store,
@@ -167,19 +165,15 @@ impl HostView {
         let service_told = matches!(event, HostEvent::Service(_));
         let update = event == HostEvent::ServiceOutdated && !self.state.changing_unlock;
         let mut hide_error = false;
-        match &event {
-            HostEvent::PairingRequested(_) => cx.emit(PairingRequested),
-            HostEvent::RemoteUnlockChanged(result) => {
-                hide_error = std::mem::take(&mut self.auto_updating);
-                let resume = std::mem::take(&mut self.resume_sharing) && result.is_err();
-                if let Some(backend) = self.backend.as_ref().filter(|_| resume) {
-                    self.state.starting();
-                    backend.start(self.config.host_port);
-                    self.config.auto_share = true;
-                    self.save_config();
-                }
+        if let HostEvent::RemoteUnlockChanged(result) = &event {
+            hide_error = std::mem::take(&mut self.auto_updating);
+            let resume = std::mem::take(&mut self.resume_sharing) && result.is_err();
+            if let Some(backend) = self.backend.as_ref().filter(|_| resume) {
+                self.state.starting();
+                backend.start(self.config.host_port);
+                self.config.auto_share = true;
+                self.save_config();
             }
-            _ => {}
         }
         self.state.apply(event);
         if hide_error {
@@ -226,13 +220,35 @@ impl HostView {
         cx.notify();
     }
 
-    fn decide(&mut self, public_key: [u8; 32], accepted: bool, cx: &mut Context<Self>) {
+    pub fn decide(&mut self, public_key: [u8; 32], accepted: bool, cx: &mut Context<Self>) {
         if self.state.take_pending(&public_key).is_some() {
             if let Some(backend) = &self.backend {
                 backend.decide_pairing(public_key, accepted);
             }
         }
         cx.notify();
+    }
+
+    pub fn set_permissions(
+        &mut self,
+        session_id: u64,
+        permissions: SessionPermissions,
+        cx: &mut Context<Self>,
+    ) {
+        let mut sessions = self.state.sessions.iter_mut();
+        if let Some(session) = sessions.find(|s| s.session_id == session_id) {
+            session.permissions = permissions;
+            if let Some(backend) = &self.backend {
+                backend.set_session_permissions(session_id, permissions);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn disconnect(&self, session_id: u64) {
+        if let Some(backend) = &self.backend {
+            backend.disconnect_session(session_id);
+        }
     }
 
     fn save_name(&mut self, cx: &mut Context<Self>) {
@@ -318,29 +334,39 @@ impl HostView {
             .child(row(false).child(label_cell("Port")).child(port))
     }
 
+    /// Remote users can click here, so what decides about them is in windows of its own.
+    fn window_row(
+        &self,
+        index: usize,
+        name: Div,
+        label: &'static str,
+        shows: HostWindow,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        row(index == 0).child(name).child(
+            button((label, index), label, ButtonKind::Secondary, true)
+                .debug_selector(|| format!("{label}-{index}"))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(WindowRequested(shows)))),
+        )
+    }
+
     fn pairing_requests(&self, cx: &mut Context<Self>) -> Div {
         let requests = self.state.pending.iter().enumerate();
         card()
             .border_color(rgb(theme::WARNING))
             .children(requests.map(|(index, peer)| {
-                let key = peer.public_key;
-                row(index == 0)
-                    .child(peer_name(peer))
-                    .child(
-                        button(("reject", index), "Reject", ButtonKind::Danger, true)
-                            .aria_description(peer.name.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.decide(key, false, cx);
-                            })),
-                    )
-                    .child(
-                        button(("approve", index), "Approve", ButtonKind::Primary, true)
-                            .aria_description(peer.name.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.decide(key, true, cx);
-                            })),
-                    )
+                let shows = HostWindow::Pairing(peer.public_key);
+                self.window_row(index, peer_name(peer), "Review", shows, cx)
             }))
+    }
+
+    fn active_sessions(&self, cx: &mut Context<Self>) -> Div {
+        let sessions = self.state.sessions.iter().enumerate();
+        card().children(sessions.map(|(index, session)| {
+            let name = title_and_detail(session.device_name.clone(), session.device_id.clone());
+            let shows = HostWindow::Session(session.session_id);
+            self.window_row(index, name, "Manage", shows, cx)
+        }))
     }
 
     fn trusted_clients(&self, cx: &mut Context<Self>) -> Div {
@@ -549,16 +575,14 @@ impl Render for HostView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sharing = self.sharing_card(cx);
         let trusted = self.trusted_clients(cx);
-        let pairing = (!self.state.pending.is_empty()).then(|| {
-            ui::section("Waiting for your approval")
-                .child(self.pairing_requests(cx))
-                .child(ui::muted(
-                    "Approve only if the ID matches the one shown on that device.",
-                ))
-        });
+        let pairing = (!self.state.pending.is_empty())
+            .then(|| ui::section("Waiting for your approval").child(self.pairing_requests(cx)));
+        let sessions = (!self.state.sessions.is_empty())
+            .then(|| ui::section("Connected now").child(self.active_sessions(cx)));
         ui::page("Share this device")
             .children(self.state.error.clone().map(|e| notice(e, theme::DANGER)))
             .children(pairing)
+            .children(sessions)
             .child(sharing.flex_none())
             .child(ui::section("Trusted clients").child(trusted))
             .child(ui::section("Readiness").child(self.readiness(cx)))

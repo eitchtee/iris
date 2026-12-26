@@ -10,7 +10,7 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{Query, Request, State},
+    extract::{Extension, Query, Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -20,10 +20,16 @@ use axum::{
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+};
 use tokio_util::io::ReaderStream;
 
-use crate::server::Host;
+use crate::{server::Host, SessionPermissions};
+
+/// Of the session that a request belongs to.
+type Permissions = watch::Receiver<SessionPermissions>;
 
 pub(crate) fn routes(host: Arc<Host>) -> Router<Arc<Host>> {
     Router::new()
@@ -33,14 +39,22 @@ pub(crate) fn routes(host: Arc<Host>) -> Router<Arc<Host>> {
         .route_layer(middleware::from_fn_with_state(host, require_session))
 }
 
-async fn require_session(State(host): State<Arc<Host>>, request: Request, next: Next) -> Response {
+async fn require_session(
+    State(host): State<Arc<Host>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let token = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
-    if !token.is_some_and(|t| host.is_session_token(t)) {
+    let Some(permissions) = token.and_then(|t| host.permissions(t)) else {
         return FileError(StatusCode::UNAUTHORIZED, "no such session").into_response();
+    };
+    if !permissions.borrow().files {
+        return TURNED_OFF.into_response();
     }
+    request.extensions_mut().insert(permissions);
     next.run(request).await
 }
 
@@ -100,6 +114,7 @@ impl FileAccess {
 }
 
 const OUTSIDE: FileError = FileError(StatusCode::FORBIDDEN, "outside the shared folder");
+const TURNED_OFF: FileError = FileError(StatusCode::FORBIDDEN, "file transfer is turned off");
 
 impl IntoResponse for FileError {
     fn into_response(self) -> Response {
@@ -371,6 +386,7 @@ async fn list(
 
 async fn download(
     State(host): State<Arc<Host>>,
+    Extension(permissions): Extension<Permissions>,
     Query(target): Query<Target>,
 ) -> Result<Response, FileError> {
     let path = host.files.resolve(host.files.locate(&target.path)?).await?;
@@ -385,7 +401,14 @@ async fn download(
         (header::CONTENT_LENGTH, size.to_string()),
     ];
     // A file that grows meanwhile must not outrun its announced length.
-    let body = Body::from_stream(ReaderStream::with_capacity(file.take(size), 256 << 10));
+    let chunks = ReaderStream::with_capacity(file.take(size), 256 << 10);
+    let body = Body::from_stream(chunks.map(move |chunk| {
+        if permissions.borrow().files {
+            chunk
+        } else {
+            Err(io::Error::other(TURNED_OFF.1))
+        }
+    }));
     Ok((headers, body).into_response())
 }
 
@@ -408,6 +431,7 @@ fn publish(temp: NamedTempFile, dest: &Path) -> io::Result<()> {
 /// Stores the request body as a new file in an existing folder. Never replaces a file.
 async fn upload(
     State(host): State<Arc<Host>>,
+    Extension(permissions): Extension<Permissions>,
     Query(target): Query<Target>,
     body: Body,
 ) -> Result<Response, FileError> {
@@ -435,10 +459,15 @@ async fn upload(
     while let Some(chunk) = chunks.next().await {
         let chunk =
             chunk.map_err(|_| FileError(StatusCode::BAD_REQUEST, "the upload broke off"))?;
-        if let Err(e) = file.write_all(&chunk).await {
+        let written = if permissions.borrow().files {
+            file.write_all(&chunk).await.map_err(FileError::from)
+        } else {
+            Err(TURNED_OFF)
+        };
+        if let Err(e) = written {
             // Closing on a client that is still sending could cost it this answer.
             tokio::spawn(async move { while let Some(Ok(_)) = chunks.next().await {} });
-            return Err(e.into());
+            return Err(e);
         }
         size += chunk.len();
     }
