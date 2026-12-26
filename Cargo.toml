@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/iris-proto", "crates/iris-voxl", "crates/iris-input-capture", "crates/iris-host", "crates/iris-decode", "crates/iris-app"]
 
 [workspace.package]
-version = "0.1.14"
+version = "0.1.15"
 edition = "2021"
 license = "MIT"
 
