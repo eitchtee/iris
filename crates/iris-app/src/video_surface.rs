@@ -23,6 +23,21 @@ impl VideoFrameSurface {
         Ok(Self::Image(Arc::new(image)))
     }
 
+    /// A copy of the pixels, for saving.
+    pub fn to_rgba(&self) -> Result<image::RgbaImage, String> {
+        let (width, height) = self.size();
+        let mut pixels = match self {
+            Self::Image(image) => image.as_bytes(0).unwrap_or_default().to_vec(),
+            #[cfg(target_os = "macos")]
+            Self::Metal(buffer) => buffer.to_packed_bgra().map_err(|e| e.to_string())?,
+        };
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or_else(|| "The picture has the wrong size".into())
+    }
+
     /// Width and height in pixels.
     pub fn size(&self) -> (u32, u32) {
         match self {

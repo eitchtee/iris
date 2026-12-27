@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.KeyCharacterMap
 import android.view.Surface
+import android.widget.Toast
 import androidx.annotation.RequiresPermission
 import com.iris.android.core.Capabilities
 import com.iris.android.core.DesktopState
@@ -64,6 +65,7 @@ data class SessionState(
     val desktop: DesktopState = DesktopState.UNKNOWN,
     val pointerLook: PointerLook = DEFAULT_POINTER,
     val softModifiers: Set<SoftKeyboard.Modifier> = emptySet(),
+    val recording: Boolean = false,
     val problem: String? = null,
 ) {
     fun has(capability: Int) = capabilities and capability != 0
@@ -73,7 +75,7 @@ data class SessionState(
 
 /** One session with a host, from connecting to its end. Everything here runs on the main thread. */
 class SessionController(
-    context: Context,
+    private val context: Context,
     addresses: List<String>,
     hostName: String,
     pinnedCert: String?,
@@ -106,6 +108,10 @@ class SessionController(
     private var mic: MicCapture? = null
     private val clipboard = ClipboardSync(context) { control(SessionControl.ClipboardUpdate(it)) }
     private val cursors = CursorImages()
+
+    /** Gets the video from the thread of the core. */
+    @Volatile
+    private var recorder: StreamRecorder? = null
     private var everConnected = false
     private var closed = false
 
@@ -132,7 +138,11 @@ class SessionController(
             timestampUs: Long,
             displayGen: Int,
             data: ByteArray,
-        ) = decoder.push(VideoFrame(codec, keyframe, timestampUs, data))
+        ) {
+            val frame = VideoFrame(codec, keyframe, timestampUs, displayGen, data)
+            decoder.push(frame)
+            recorder?.push(frame)
+        }
 
         override fun onAudioFrame(timestampUs: Long, pcmData: ByteArray) = audio.push(pcmData)
 
@@ -382,6 +392,32 @@ class SessionController(
         clipboard.enabled = new.shareClipboard && state.value.has(Capabilities.CLIPBOARD)
     }
 
+    /** It goes on when the link is lost and comes back. */
+    fun toggleRecording() {
+        if (recorder != null) return stopRecording()
+        lateinit var own: StreamRecorder
+        own = StreamRecorder(
+            context,
+            onSaved = { name -> toast("Saved recording: $name") },
+            onFailed = { reason ->
+                toast(if (reason == null) "Nothing was recorded" else "Could not record: $reason")
+                main.post { if (recorder === own) stopRecording() }
+            },
+        )
+        recorder = own
+        mutableState.update { it.copy(recording = true) }
+        control(SessionControl.RequestKeyframe)
+    }
+
+    private fun stopRecording() {
+        recorder?.stop()
+        recorder = null
+        mutableState.update { it.copy(recording = false) }
+    }
+
+    /** From any thread. */
+    private fun toast(text: String) = main.post { Toast.makeText(context, text, Toast.LENGTH_LONG).show() }
+
     fun sendCtrlAltDel() = control(SessionControl.SendSas)
 
     fun run(action: HostAction) = control(SessionControl.Run(action))
@@ -403,6 +439,7 @@ class SessionController(
         if (closed) return
         closed = true
         main.removeCallbacks(sendResolution)
+        stopRecording()
         gamepads.close()
         stopMicrophone()
         IrisCore.disconnectSession()

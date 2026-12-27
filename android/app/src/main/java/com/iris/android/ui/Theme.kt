@@ -18,6 +18,7 @@ object Palette {
     val Accent = Color(0xFF7C5CFC)
     val Online = Color(0xFF22C55E)
     val Danger = Color(0xFFFCA5A5)
+    val Recording = Color(0xFFDC2626)
 
     /** For what floats over the remote screen. */
     val Glass = Color(0xE610131B)

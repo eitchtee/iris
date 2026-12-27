@@ -54,6 +54,8 @@ fun SessionOptions(
     session: SessionController,
     state: SessionState,
     touchMode: TouchMode,
+    onScreenshot: () -> Unit,
+    onRecord: () -> Unit,
     onDismiss: () -> Unit,
 ) = ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -68,6 +70,12 @@ fun SessionOptions(
     ) {
         streamDetails(state)?.let { 
             Text(it, Modifier.padding(bottom = 10.dp), Palette.Muted, style = MaterialTheme.typography.bodyMedium)
+        }
+        Row(Modifier.padding(bottom = 6.dp), Arrangement.spacedBy(8.dp)) {
+            OutlinedButton({ onDismiss(); onScreenshot() }, Modifier.weight(1f)) { Text("Screenshot") }
+            OutlinedButton({ onDismiss(); onRecord() }, Modifier.weight(1f)) {
+                Text(if (state.recording) "Stop recording" else "Record")
+            }
         }
         Choice("Video codec", VideoCodecPref.entries, prefs.videoCodec, VideoCodecPref::label, {
             it != VideoCodecPref.HEVC || state.has(Capabilities.HEVC)

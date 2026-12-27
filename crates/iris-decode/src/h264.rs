@@ -116,6 +116,115 @@ pub fn annex_b_to_avcc(annex_b: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What an SPS says about the pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureFormat {
+    /// Without the cropped borders.
+    pub width: u32,
+    pub height: u32,
+    /// `chroma_format_idc`: 1 is 4:2:0.
+    pub chroma_format: u8,
+    /// Bits per sample beyond 8.
+    pub extra_luma_bits: u8,
+    pub extra_chroma_bits: u8,
+}
+
+/// `None` if the SPS is malformed, or has parts that Iris hosts don't use.
+pub fn picture_format(sps: &[u8]) -> Option<PictureFormat> {
+    let mut bits = Bits::new(sps);
+    let profile = bits.take(16)? & 0xff;
+    bits.take(16)?; // constraints and level
+    bits.golomb()?; // id
+    let (mut extra_luma_bits, mut extra_chroma_bits) = (0, 0);
+    if !matches!(profile, 66 | 77 | 88) {
+        // Only 4:2:0 without scaling lists.
+        if bits.golomb()? != 1 {
+            return None;
+        }
+        extra_luma_bits = bits.golomb()?.try_into().ok()?;
+        extra_chroma_bits = bits.golomb()?.try_into().ok()?;
+        if bits.take(2)? != 0 {
+            return None;
+        }
+    }
+    bits.golomb()?; // frame number length
+    match bits.golomb()? {
+        0 => drop(bits.golomb()?), // picture order length
+        2 => {}
+        _ => return None,
+    }
+    bits.golomb()?; // references
+    bits.take(1)?; // gaps
+    let columns = bits.golomb()?.checked_add(1)?;
+    let rows = bits.golomb()?.checked_add(1)?;
+    let fields = 2 - bits.take(1)?;
+    if fields == 2 {
+        bits.take(1)?;
+    }
+    bits.take(1)?; // direct 8x8
+    let (width, height) = bits.crop(
+        columns.checked_mul(16)?,
+        rows.checked_mul(16 * fields)?,
+        (2, 2 * fields),
+    )?;
+    Some(PictureFormat {
+        width,
+        height,
+        chroma_format: 1,
+        extra_luma_bits,
+        extra_chroma_bits,
+    })
+}
+
+/// The bits of a NAL unit without its emulation prevention, and how many of them are read.
+pub(crate) struct Bits(pub(crate) Vec<bool>, pub(crate) usize);
+
+impl Bits {
+    pub(crate) fn new(nal: &[u8]) -> Self {
+        let mut zeros = 0;
+        let mut bits = Vec::with_capacity(nal.len() * 8);
+        for &byte in nal {
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            bits.extend((0..8).rev().map(|i| byte >> i & 1 == 1));
+        }
+        Self(bits, 0)
+    }
+
+    /// At most 32.
+    pub(crate) fn take(&mut self, count: usize) -> Option<u32> {
+        let bits = self.0.get(self.1..self.1 + count)?;
+        self.1 += count;
+        Some(bits.iter().fold(0, |n, &bit| n << 1 | u32::from(bit)))
+    }
+
+    /// An Exp-Golomb number, `ue(v)` in the standard.
+    pub(crate) fn golomb(&mut self) -> Option<u32> {
+        let zeros = self.0.get(self.1..)?.iter().position(|&bit| bit)?;
+        if zeros > 31 {
+            return None;
+        }
+        self.1 += zeros;
+        Some(self.take(zeros + 1)? - 1)
+    }
+
+    /// Reads how much of a picture is cropped, in units of `unit`, and returns the size of the rest.
+    pub(crate) fn crop(&mut self, width: u32, height: u32, unit: (u32, u32)) -> Option<(u32, u32)> {
+        if self.take(1)? == 0 {
+            return Some((width, height));
+        }
+        let mut side = |size: u32, unit: u32| {
+            let cut = self.golomb()?.checked_add(self.golomb()?)?;
+            size.checked_sub(cut.checked_mul(unit)?)
+                .filter(|&left| left > 0)
+        };
+        Some((side(width, unit.0)?, side(height, unit.1)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +302,21 @@ mod tests {
                 0, 0, 0, 2, 0x41, 0x9a, // slice
             ]
         );
+    }
+
+    #[test]
+    fn the_sps_tells_the_size_without_the_borders() {
+        let clips: [(&[u8], _); 2] = [
+            (include_bytes!("../tests/fixtures/320x180.h264"), (320, 180)),
+            (include_bytes!("../tests/fixtures/640x360.h264"), (640, 360)),
+        ];
+        for (clip, size) in clips {
+            let (sps, _) = extract_sps_pps(clip).unwrap();
+            let format = picture_format(sps).unwrap();
+            assert_eq!((format.width, format.height), size);
+            for len in 0..8 {
+                assert_eq!(picture_format(&sps[..len]), None);
+            }
+        }
     }
 }

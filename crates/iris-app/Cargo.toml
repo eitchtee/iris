@@ -32,6 +32,7 @@ iris-decode = { path = "../iris-decode" }
 iris-host = { path = "../iris-host" }
 iris-input-capture = { path = "../iris-input-capture" }
 iris-proto = { path = "../iris-proto" }
+jiff = "0.2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
 raw-window-handle = "0.6"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -2,6 +2,7 @@ package com.iris.android.ui
 
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -75,6 +76,7 @@ fun SessionToolbar(
     onGamepad: () -> Unit,
     onFiles: () -> Unit,
     onOptions: () -> Unit,
+    onStopRecording: () -> Unit,
     onDisconnect: () -> Unit,
 ) = BoxWithConstraints(Modifier.fillMaxSize().displayCutoutPadding().padding(8.dp)) {
     var collapsed by rememberSaveable { mutableStateOf(false) }
@@ -92,7 +94,7 @@ fun SessionToolbar(
     val room = constraints.maxWidth - with(density) { PADDING.roundToPx() } * 2
     val fullSlot = with(density) { 48.dp.roundToPx() }
     // Keyboard, touch mode, options, collapse and disconnect are always there.
-    val buttons = 5 + listOf(files, gamepad).count { it }
+    val buttons = 5 + listOf(files, gamepad, state.recording).count { it }
     val displaysFit = (buttons + state.displays.size) * fullSlot <= room
     val slots = if (state.displays.size > 1) buttons + 1 else buttons
     // Eight full buttons are wider than most phones.
@@ -118,15 +120,19 @@ fun SessionToolbar(
         if (collapsed) {
             val label = listOfNotNull("Show the toolbar", VIEW_ONLY.takeIf { state.viewOnly }, MIC_ON.takeIf { state.microphone })
                 .joinToString(". ")
-            TextButton({ collapsed = false }, Modifier.semantics { contentDescription = label }) {
-                Text(state.hostName, color = Palette.Text)
-                if (state.viewOnly) Badge(VIEW_ONLY)
-                if (state.microphone) MicBadge()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (state.recording) Rec(Modifier, onStopRecording)
+                TextButton({ collapsed = false }, Modifier.semantics { contentDescription = label }) {
+                    Text(state.hostName, color = Palette.Text)
+                    if (state.viewOnly) Badge(VIEW_ONLY)
+                    if (state.microphone) MicBadge()
+                }
             }
             return@Surface
         }
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides slot) {
             Row(Modifier.padding(horizontal = PADDING), verticalAlignment = Alignment.CenterVertically) {
+                if (state.recording) Rec(fit, onStopRecording)
                 Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                     if (state.displays.size > 1 && !displaysFit) {
                         DisplayMenu(state.displays, state.streamed, fit, onDisplay)
@@ -178,6 +184,18 @@ private fun MicBadge() = Icon(
     Modifier.padding(horizontal = 6.dp).size(18.dp),
     tint = MaterialTheme.colorScheme.primary,
 )
+
+@Composable
+private fun Rec(modifier: Modifier, onStop: () -> Unit) =
+    IconButton(onStop, modifier.semantics { contentDescription = "Stop recording" }) {
+        Text(
+            "REC",
+            Modifier.background(Palette.Recording, CircleShape).padding(horizontal = 5.dp, vertical = 2.dp),
+            color = Color.White,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+        )
+    }
 
 /** All displays in the room of one button. */
 @Composable
