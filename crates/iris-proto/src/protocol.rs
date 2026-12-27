@@ -54,6 +54,9 @@ impl Capabilities {
     pub const TARGET_FPS: Self = Self(1 << 18);
     /// The host takes [`ControlMessage::HostAction`].
     pub const HOST_ACTIONS: Self = Self(1 << 19);
+    /// The host can black out its own displays, for clients that ask with
+    /// [`ControlMessage::SetPrivacyScreen`].
+    pub const PRIVACY_SCREEN: Self = Self(1 << 20);
     /// The host can change the resolution of its displays, for clients that ask with
     /// [`ControlMessage::SetPreferredResolution`].
     pub const MATCH_RESOLUTION: Self = Self(1 << 21);
@@ -212,6 +215,11 @@ pub enum ControlMessage {
     /// Keep the host's displays on while this session lasts. Only for hosts with
     /// [`Capabilities::KEEP_AWAKE`].
     SetKeepHostAwake {
+        enabled: bool,
+    },
+    /// Black out the host's own displays, but not the video, while this session lasts. Only for
+    /// hosts with [`Capabilities::PRIVACY_SCREEN`].
+    SetPrivacyScreen {
         enabled: bool,
     },
 
@@ -754,6 +762,10 @@ mod tests {
             (
                 ControlMessage::SetKeepHostAwake { enabled: true },
                 json!({"type": "set_keep_host_awake", "enabled": true}),
+            ),
+            (
+                ControlMessage::SetPrivacyScreen { enabled: true },
+                json!({"type": "set_privacy_screen", "enabled": true}),
             ),
             (
                 ControlMessage::SetHostAudioMute { muted: true },

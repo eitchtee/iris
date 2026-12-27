@@ -47,7 +47,7 @@ import com.iris.android.session.SessionController
 import com.iris.android.session.SessionState
 import kotlin.math.roundToInt
 
-/** Everything but game mode, view-only mode and the microphone is kept for the next session with the host. */
+/** Everything but game mode, view-only mode, the microphone and the privacy screen is kept for the next session with the host. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionOptions(
@@ -149,6 +149,9 @@ fun SessionOptions(
             session.change { old -> old.copy(keepHostAwake = it) }
         }
         if (state.has(Capabilities.HOST_ACTIONS)) HostActions(session, state.hostName, onDismiss)
+        if (state.has(Capabilities.PRIVACY_SCREEN)) {
+            Option("Privacy screen", state.privacyScreen, onChange = session::changePrivacyScreen)
+        }
         if (state.has(Capabilities.REMOTE_UNLOCK_SAS)) {
             OutlinedButton(
                 onClick = {

@@ -74,6 +74,7 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::GAMEPAD.0
         | Capabilities::TARGET_FPS.0
         | Capabilities::HOST_ACTIONS.0
+        | Capabilities::PRIVACY_SCREEN.0
         | Capabilities::MATCH_RESOLUTION.0
         | Capabilities::MIC.0,
 );
@@ -226,6 +227,9 @@ pub enum ClientCommand {
     },
     /// Not sent to hosts without [`Capabilities::HOST_ACTIONS`].
     HostAction(HostAction),
+    /// Whether the host blacks out its own displays. Not sent to hosts without
+    /// [`Capabilities::PRIVACY_SCREEN`].
+    SetPrivacyScreen(bool),
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -342,6 +346,7 @@ struct Choices {
     keep_host_awake: Option<bool>,
     target_fps: Option<u32>,
     preferred_resolution: Option<(u32, u32)>,
+    privacy_screen: Option<bool>,
     /// Followed by [`quic::run`].
     media_transport: watch::Sender<MediaTransportPref>,
 }
@@ -361,6 +366,7 @@ impl Choices {
             ClientCommand::SetPreferredResolution { width, height } => {
                 self.preferred_resolution = Some((*width, *height));
             }
+            ClientCommand::SetPrivacyScreen(on) => self.privacy_screen = Some(*on),
             ClientCommand::SetMediaTransport(pref) => {
                 self.media_transport.send_replace(*pref);
             }
@@ -381,6 +387,7 @@ impl Choices {
         let resolution = self.preferred_resolution;
         let resolution = resolution
             .map(|(width, height)| ClientCommand::SetPreferredResolution { width, height });
+        let privacy = self.privacy_screen.map(ClientCommand::SetPrivacyScreen);
         display
             .into_iter()
             .chain(follow)
@@ -392,6 +399,7 @@ impl Choices {
             .chain(awake)
             .chain(fps)
             .chain(resolution)
+            .chain(privacy)
     }
 }
 
@@ -828,6 +836,7 @@ fn understands(host: Capabilities, command: &ClientCommand) -> bool {
             host.contains(Capabilities::MATCH_RESOLUTION)
         }
         ClientCommand::HostAction(_) => host.contains(Capabilities::HOST_ACTIONS),
+        ClientCommand::SetPrivacyScreen(_) => host.contains(Capabilities::PRIVACY_SCREEN),
         ClientCommand::SendGamepad { .. } => host.contains(Capabilities::GAMEPAD),
         ClientCommand::SendMic(_) => host.contains(Capabilities::MIC),
         _ => true,
@@ -950,6 +959,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
             ControlMessage::SetPreferredResolution { width, height }
         }
         ClientCommand::HostAction(action) => ControlMessage::HostAction { action },
+        ClientCommand::SetPrivacyScreen(enabled) => ControlMessage::SetPrivacyScreen { enabled },
         ClientCommand::SetMediaTransport(pref) => ControlMessage::SetMediaTransport {
             transport: match pref {
                 MediaTransportPref::Tcp => MediaTransport::Tcp,
@@ -1589,6 +1599,7 @@ mod tests {
         let mic = encode(ClientCommand::SendMic(pcm.clone())).unwrap();
         let action = HostAction::Lock;
         let lock = ControlMessage::HostAction { action };
+        let privacy = ControlMessage::SetPrivacyScreen { enabled: true };
         let keyframe = ControlMessage::RequestKeyframe;
         let (client, mut events) = host.connect(None);
         let mut socket = host.admit(&mut events).await;
@@ -1599,6 +1610,7 @@ mod tests {
         client.send(ClientCommand::SetPreferredResolution { width, height });
         client.send(ClientCommand::HostAction(action));
         client.send(ClientCommand::SendMic(pcm.clone()));
+        client.send(ClientCommand::SetPrivacyScreen(true));
         let tcp = ClientCommand::SetMediaTransport(MediaTransportPref::Tcp);
         client.send(tcp);
         client.send(ClientCommand::RequestKeyframe);
@@ -1617,6 +1629,10 @@ mod tests {
             ),
             // Only the one from now, because actions aren't repeated.
             (old | Capabilities::HOST_ACTIONS, vec![&lock, &keyframe]),
+            (
+                old | Capabilities::PRIVACY_SCREEN,
+                vec![&privacy, &keyframe],
+            ),
             (old, vec![&keyframe]),
         ] {
             host.capabilities = capabilities;

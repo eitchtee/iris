@@ -12,7 +12,7 @@ use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWi
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
+    SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,13 +102,20 @@ pub struct Stream {
 }
 
 pub fn shareable_display(id: u32) -> Result<Retained<SCDisplay>, String> {
-    let (tx, rx) = mpsc::channel::<Result<SendBox<Retained<SCDisplay>>, String>>();
+    display_and_overlays(id).map(|(display, _)| display)
+}
+
+type Found = (Retained<SCDisplay>, Retained<NSArray<SCWindow>>);
+
+/// A display, and the windows of the privacy screen.
+fn display_and_overlays(id: u32) -> Result<Found, String> {
+    let (tx, rx) = mpsc::channel::<Result<SendBox<Found>, String>>();
     let block = block2::RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
         let r = match unsafe { Retained::retain(content) } {
             Some(c) => unsafe { c.displays() }
                 .iter()
                 .find(|d| unsafe { d.displayID() } == id)
-                .map(SendBox)
+                .map(|d| SendBox((d, overlays(&c))))
                 .ok_or_else(|| format!("display {id} is not available for capture")),
             None => Err(unsafe { err.as_ref() }
                 .map(|e| e.localizedDescription().to_string())
@@ -131,6 +138,18 @@ pub fn shareable_display(id: u32) -> Result<Retained<SCDisplay>, String> {
     }
 }
 
+fn overlays(content: &SCShareableContent) -> Retained<NSArray<SCWindow>> {
+    let ids = crate::privacy_screen::window_ids();
+    let windows: Vec<_> = unsafe { content.windows() }
+        .iter()
+        .filter(|w| ids.contains(&unsafe { w.windowID() }))
+        .collect();
+    if windows.len() < ids.len() {
+        log::warn!("clients may see the privacy screen instead of the desktop");
+    }
+    NSArray::from_retained_slice(&windows)
+}
+
 /// Starts capturing `display` with the outputs in `types`; `configure` sets up the
 /// stream configuration and `handler` gets every sample buffer, on a capture queue.
 pub fn start(
@@ -140,7 +159,7 @@ pub fn start(
     configure: impl FnOnce(&SCStreamConfiguration),
     handler: impl Fn(CMSampleBufferRef, SCStreamOutputType) + Send + Sync + 'static,
 ) -> Result<Stream, String> {
-    let d = shareable_display(display)?;
+    let (d, overlays) = display_and_overlays(display)?;
     let stopped = Arc::new(AtomicBool::new(false));
     let output = Output::new(Box::new(handler), stopped.clone());
     let queue = DispatchQueue::new(&format!("voxl.{name}"), None);
@@ -148,7 +167,7 @@ pub fn start(
         let filter = SCContentFilter::initWithDisplay_excludingWindows(
             SCContentFilter::alloc(),
             &d,
-            &NSArray::new(),
+            &overlays,
         );
         let cfg = SCStreamConfiguration::new();
         configure(&cfg);

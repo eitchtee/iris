@@ -78,6 +78,9 @@ sealed interface SessionControl {
     @Serializable @SerialName("hostAction")
     data class Run(val action: HostAction) : SessionControl
 
+    @Serializable @SerialName("setPrivacyScreen")
+    data class SetPrivacyScreen(val enabled: Boolean) : SessionControl
+
     @Serializable @SerialName("setHostAudioMute")
     data class SetHostAudioMute(val muted: Boolean) : SessionControl
 
@@ -224,6 +227,7 @@ object Capabilities {
     const val GAMEPAD = 1 shl 17
     const val TARGET_FPS = 1 shl 18
     const val HOST_ACTIONS = 1 shl 19
+    const val PRIVACY_SCREEN = 1 shl 20
     const val MATCH_RESOLUTION = 1 shl 21
     const val MIC = 1 shl 22
 }

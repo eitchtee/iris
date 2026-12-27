@@ -59,6 +59,8 @@ data class SessionState(
     val viewOnly: Boolean = false,
     /** Whether the host gets the microphone. Every connection starts without it. */
     val microphone: Boolean = false,
+    /** Whether the host's own displays are black. Every session starts without it. */
+    val privacyScreen: Boolean = false,
     val desktop: DesktopState = DesktopState.UNKNOWN,
     val pointerLook: PointerLook = DEFAULT_POINTER,
     val softModifiers: Set<SoftKeyboard.Modifier> = emptySet(),
@@ -332,6 +334,11 @@ class SessionController(
 
     fun microphoneDenied() =
         mutableState.update { it.copy(problem = "Allow the microphone for Iris in Android's settings.") }
+
+    fun changePrivacyScreen(on: Boolean) {
+        control(SessionControl.SetPrivacyScreen(on))
+        mutableState.update { it.copy(privacyScreen = on) }
+    }
 
     /** For when the app loses the focus, and before keys change their meaning. */
     fun releaseInput() {

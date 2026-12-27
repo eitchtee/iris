@@ -533,6 +533,8 @@ struct Session {
     mic: Option<(Microphone, Instant)>,
     /// Set while the client wants the displays to stay on.
     keep_awake: Option<KeepAwakeGuard>,
+    /// Set while the client wants the displays to be black.
+    privacy_screen: Option<Box<dyn Send + Sync>>,
     /// Of the client's last update, and of ours.
     clipboard_sequence: Option<u64>,
     clipboard_sent: u64,
@@ -619,6 +621,7 @@ impl Session {
             gamepads: None,
             mic: None,
             keep_awake: None,
+            privacy_screen: None,
             clipboard_sequence: None,
             clipboard_sent: 0,
             clipboard_hash: None,
@@ -697,6 +700,10 @@ impl Session {
         match self.host.backend.displays() {
             Ok(displays) if displays != self.displays => {
                 self.displays = displays;
+                // It covers only the displays there were.
+                if self.privacy_screen.is_some() {
+                    self.cover_displays();
+                }
                 self.send_displays()
             }
             _ => Ok(()),
@@ -726,6 +733,14 @@ impl Session {
             // The one before is dropped after the new one exists, so nothing is undone in between.
             Ok(mode) => self.display_mode = mode,
             Err(e) => log::warn!("cannot match {width}x{height}: {e}"),
+        }
+    }
+
+    /// Keeps what is covered already if that fails.
+    fn cover_displays(&mut self) {
+        match self.host.backend.privacy_screen() {
+            Ok(guard) => self.privacy_screen = Some(guard),
+            Err(e) => log::warn!("cannot black out the displays: {e}"),
         }
     }
 
@@ -865,6 +880,8 @@ impl Session {
         let allowed = *self.allowed.borrow();
         if !allowed.input {
             self.release_all();
+            // The host's user takes over, and has to see the screen for that.
+            self.privacy_screen = None;
             if let Some(gamepads) = &self.gamepads {
                 let _ = gamepads.send(GamepadInput::ReleaseAll);
             }
@@ -1011,6 +1028,12 @@ impl Session {
             ControlMessage::WakeDisplay => self.host.backend.wake_display(),
             ControlMessage::SetKeepHostAwake { enabled } => {
                 self.keep_awake = enabled.then(KeepAwakeGuard::acquire);
+            }
+            ControlMessage::SetPrivacyScreen { enabled: false } => self.privacy_screen = None,
+            ControlMessage::SetPrivacyScreen { enabled: true } => {
+                if self.allowed.borrow().input && self.privacy_screen.is_none() {
+                    self.cover_displays();
+                }
             }
             ControlMessage::SetHostAudioMute { muted } => self.host.backend.set_audio_muted(muted),
             ControlMessage::SetShowHostCursor { show } => {

@@ -190,6 +190,11 @@ impl ScreenCapturer {
 
     /// The display as it is now. `None` if it didn't change for a moment.
     pub fn next_frame(&mut self) -> Result<Option<CapturedFrame>, String> {
+        #[cfg(target_os = "macos")]
+        if self.source.as_ref().is_some_and(|s| s.is_outdated()) {
+            let display_id = self.display_id.clone();
+            self.switch_display(&display_id)?;
+        }
         let source = self.source.as_mut().ok_or("no display is being captured")?;
         let picture = source.next()?;
         Ok(picture.map(|p| CapturedFrame {
@@ -1585,6 +1590,7 @@ mod platform {
     use crate::mac::ffi::*;
     use crate::mac::native_scale;
     use crate::mac::stream::{self, OutputType, PixelBuffer, Stream};
+    use crate::privacy_screen;
 
     /// The newest picture that nobody has taken, and the signal that there is one.
     type Latest = Arc<(Mutex<Option<Picture>>, Condvar)>;
@@ -1592,6 +1598,8 @@ mod platform {
     pub struct Source {
         latest: Latest,
         stream: Stream,
+        /// The windows of the privacy screen when it was opened, which `stream` leaves out.
+        overlays: Vec<u32>,
     }
 
     impl Source {
@@ -1609,6 +1617,8 @@ mod platform {
             );
             let latest = Latest::default();
             let slot = latest.clone();
+            // Before the stream looks for them, so that none is missed.
+            let overlays = privacy_screen::window_ids();
             let stream = stream::start(
                 id,
                 "live",
@@ -1644,7 +1654,16 @@ mod platform {
                     }
                 },
             )?;
-            Ok(Self { latest, stream })
+            Ok(Self {
+                latest,
+                stream,
+                overlays,
+            })
+        }
+
+        /// Whether the privacy screen has come or gone since.
+        pub fn is_outdated(&self) -> bool {
+            self.overlays != privacy_screen::window_ids()
         }
 
         pub fn set_show_cursor(&mut self, show: bool) {

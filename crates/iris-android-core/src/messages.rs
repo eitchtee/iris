@@ -103,6 +103,9 @@ enum Control {
     HostAction {
         action: HostAction,
     },
+    SetPrivacyScreen {
+        enabled: bool,
+    },
     SetHostAudioMute {
         muted: bool,
     },
@@ -141,6 +144,7 @@ pub fn parse_control(json: &str) -> Result<Request, String> {
             ClientCommand::SetPreferredResolution { width, height }
         }
         Control::HostAction { action } => ClientCommand::HostAction(action),
+        Control::SetPrivacyScreen { enabled } => ClientCommand::SetPrivacyScreen(enabled),
         Control::SetHostAudioMute { muted } => ClientCommand::SetHostAudioMute(muted),
         Control::SetShowHostCursor { show } => ClientCommand::SetShowHostCursor(show),
         Control::RequestKeyframe => ClientCommand::RequestKeyframe,
@@ -393,6 +397,10 @@ mod tests {
             (
                 json!({"type": "hostAction", "action": "task_manager"}),
                 ClientCommand::HostAction(HostAction::TaskManager),
+            ),
+            (
+                json!({"type": "setPrivacyScreen", "enabled": true}),
+                ClientCommand::SetPrivacyScreen(true),
             ),
             (
                 json!({"type": "setHostAudioMute", "muted": true}),

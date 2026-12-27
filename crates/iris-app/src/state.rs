@@ -624,6 +624,9 @@ pub struct SessionHudState {
     pub stream_quality: StreamQuality,
     pub keep_client_awake: bool,
     pub keep_host_awake: bool,
+    /// Whether the host's own displays are black. Not kept for the next session, so that nobody
+    /// blacks them out by accident.
+    pub privacy_screen: bool,
     /// What carries the media now.
     pub active_transport: MediaTransport,
     /// Whether game mode follows `host_mouse_grabbed`.
@@ -671,6 +674,7 @@ impl Default for SessionHudState {
             stream_quality: StreamQuality::Balanced,
             keep_client_awake: true,
             keep_host_awake: true,
+            privacy_screen: false,
             active_transport: MediaTransport::Tcp,
             auto_game_mode: true,
             host_mouse_grabbed: false,
