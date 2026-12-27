@@ -119,6 +119,7 @@ Unknown bits are ignored.
 | 15 | `STREAM_QUALITY` (see [Stream quality](#stream-quality)) |
 | 16 | `KEEP_AWAKE` (see [Keeping the host awake](#keeping-the-host-awake)) |
 | 17 | `GAMEPAD` (see [Gamepads](#gamepads)) |
+| 20 | `PRIVACY_SCREEN` (see [Privacy screen](#privacy-screen)) |
 
 ## Binary frames
 
@@ -322,6 +323,21 @@ sleep. Older hosts don't know the message and hang up, so clients send it only t
 `KEEP_AWAKE`. A session starts with it off, and it ends with the session. The displays may sleep
 again once no session asks for them to stay on. It doesn't turn on a display that sleeps already;
 `wake_display` does.
+
+### Privacy screen
+
+`set_privacy_screen` has a boolean `enabled`: whether the host blacks out its own displays, so that
+nobody in the room sees what the client does. The video still shows the desktop. Older hosts don't
+know the message and hang up, so clients send it only to hosts that set `PRIVACY_SCREEN`.
+
+A session starts with it off, and it ends with the session. The displays come back once no session
+asks for them to be black. The host ignores a request to turn it on while its user doesn't let the
+session control the computer, and turns it off when they take that permission away. It isn't turned on
+again by itself. The host doesn't say whether it worked.
+
+It is no lock: input at the host still works. The mouse pointer stays visible, and so do the few
+windows that the system puts in front of all others, such as Windows' Start menu. The lock screen and
+UAC prompts of Windows aren't covered.
 
 ### Host cursor
 

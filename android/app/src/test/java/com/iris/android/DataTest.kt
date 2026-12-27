@@ -132,6 +132,7 @@ class DataTest {
         fun encode(control: SessionControl) = json.encodeToString(control)
         assertEquals("""{"type":"selectDisplay","displayId":"d1"}""", encode(SessionControl.SelectDisplay("d1")))
         assertEquals("""{"type":"setVideoCodec","codec":"hevc"}""", encode(SessionControl.SetVideoCodec(VideoCodec.HEVC)))
+        assertEquals("""{"type":"setPrivacyScreen","enabled":true}""", encode(SessionControl.SetPrivacyScreen(true)))
         assertEquals("""{"type":"sendSas"}""", encode(SessionControl.SendSas))
 
         val stats = """{"type":"stats","fps":60.0,"bitrateKbps":8000,"encodeMs":2.5,"rttMs":null,""" +

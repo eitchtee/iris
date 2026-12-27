@@ -26,6 +26,7 @@ pub use backend::{
 pub use error::HostError;
 pub use files::FileAccess;
 pub use iris_voxl::keep_awake::KeepAwakeGuard;
+pub use iris_voxl::privacy_screen::{privacy_screen_available, PrivacyScreenGuard};
 /// For what the host's user decides in, see there.
 pub use iris_voxl::protected_windows;
 pub use server::{

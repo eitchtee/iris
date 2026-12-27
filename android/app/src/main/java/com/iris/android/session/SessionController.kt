@@ -50,6 +50,8 @@ data class SessionState(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val gameMode: Boolean = false,
+    /** Whether the host's own displays are black. Every session starts without it. */
+    val privacyScreen: Boolean = false,
     val desktop: DesktopState = DesktopState.UNKNOWN,
     val pointerLook: PointerLook = DEFAULT_POINTER,
     val softModifiers: Set<SoftKeyboard.Modifier> = emptySet(),
@@ -252,6 +254,11 @@ class SessionController(
         keys.game = on
         control(SessionControl.SetInputMode(if (on) InputMode.GAME else InputMode.DESKTOP))
         mutableState.update { it.copy(gameMode = on) }
+    }
+
+    fun changePrivacyScreen(on: Boolean) {
+        control(SessionControl.SetPrivacyScreen(on))
+        mutableState.update { it.copy(privacyScreen = on) }
     }
 
     /** For when the app loses the focus, and before keys change their meaning. */

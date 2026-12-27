@@ -34,7 +34,7 @@ import com.iris.android.session.SessionController
 import com.iris.android.session.SessionState
 import kotlin.math.roundToInt
 
-/** Everything but game mode is kept for the next session with the host. */
+/** Everything but game mode and the privacy screen is kept for the next session with the host. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionOptions(
@@ -122,6 +122,9 @@ fun SessionOptions(
         }
         Option("Keep the host awake", prefs.keepHostAwake, state.has(Capabilities.KEEP_AWAKE)) {
             session.change { old -> old.copy(keepHostAwake = it) }
+        }
+        if (state.has(Capabilities.PRIVACY_SCREEN)) {
+            Option("Privacy screen", state.privacyScreen, onChange = session::changePrivacyScreen)
         }
         if (state.has(Capabilities.REMOTE_UNLOCK_SAS)) {
             OutlinedButton(

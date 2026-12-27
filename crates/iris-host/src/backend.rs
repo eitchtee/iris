@@ -24,6 +24,7 @@ use iris_voxl::{
     live_capture::{Image, ScreenCapturer},
     live_input::{InputInjector, LiveInput, NativeInputInjector},
     mouse_grab::{sample_mouse_grab, GrabSample},
+    privacy_screen::{privacy_screen_available, PrivacyScreenGuard},
 };
 use parking_lot::Mutex;
 use tokio::sync::{mpsc as async_mpsc, watch};
@@ -90,6 +91,12 @@ pub trait HostBackend: Send + Sync {
 
     fn wake_display(&self) {
         log::warn!("display wake requested, which this host cannot do yet");
+    }
+
+    /// Blacks out the displays there are now, but not what is captured from them, until the result
+    /// is dropped.
+    fn privacy_screen(&self) -> Result<Box<dyn Send + Sync>, String> {
+        Err("this host has no privacy screen".into())
     }
 
     /// Makes virtual gamepads for one session. May block, but `on_rumble` must not.
@@ -228,6 +235,9 @@ impl HostBackend for LiveHostBackend {
         if gamepad_available() {
             all = all | Capabilities::GAMEPAD;
         }
+        if privacy_screen_available() {
+            all = all | Capabilities::PRIVACY_SCREEN;
+        }
         #[cfg(windows)]
         if iris_voxl::win_desktop::is_running_as_system() {
             all = all | Capabilities::REMOTE_UNLOCK_SAS;
@@ -273,6 +283,10 @@ impl HostBackend for LiveHostBackend {
         if let Some(input) = &self.input {
             input.wake_display();
         }
+    }
+
+    fn privacy_screen(&self) -> Result<Box<dyn Send + Sync>, String> {
+        Ok(Box::new(PrivacyScreenGuard::acquire()?))
     }
 
     fn gamepads(

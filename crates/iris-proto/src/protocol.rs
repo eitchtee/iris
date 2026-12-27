@@ -49,6 +49,9 @@ impl Capabilities {
     ///
     /// [`BinaryFrame::Gamepad`]: crate::frame::BinaryFrame::Gamepad
     pub const GAMEPAD: Self = Self(1 << 17);
+    /// The host can black out its own displays, for clients that ask with
+    /// [`ControlMessage::SetPrivacyScreen`].
+    pub const PRIVACY_SCREEN: Self = Self(1 << 20);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -180,6 +183,11 @@ pub enum ControlMessage {
     /// Keep the host's displays on while this session lasts. Only for hosts with
     /// [`Capabilities::KEEP_AWAKE`].
     SetKeepHostAwake {
+        enabled: bool,
+    },
+    /// Black out the host's own displays, but not the video, while this session lasts. Only for
+    /// hosts with [`Capabilities::PRIVACY_SCREEN`].
+    SetPrivacyScreen {
         enabled: bool,
     },
 
@@ -664,6 +672,10 @@ mod tests {
             (
                 ControlMessage::SetKeepHostAwake { enabled: true },
                 json!({"type": "set_keep_host_awake", "enabled": true}),
+            ),
+            (
+                ControlMessage::SetPrivacyScreen { enabled: true },
+                json!({"type": "set_privacy_screen", "enabled": true}),
             ),
             (
                 ControlMessage::SetHostAudioMute { muted: true },

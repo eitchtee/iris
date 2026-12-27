@@ -520,6 +520,8 @@ struct Session {
     gamepads: Option<Sender<GamepadInput>>,
     /// Set while the client wants the displays to stay on.
     keep_awake: Option<KeepAwakeGuard>,
+    /// Set while the client wants the displays to be black.
+    privacy_screen: Option<Box<dyn Send + Sync>>,
     /// Of the client's last update, and of ours.
     clipboard_sequence: Option<u64>,
     clipboard_sent: u64,
@@ -602,6 +604,7 @@ impl Session {
             mode: InputMode::Desktop,
             gamepads: None,
             keep_awake: None,
+            privacy_screen: None,
             clipboard_sequence: None,
             clipboard_sent: 0,
             clipboard_hash: None,
@@ -666,6 +669,10 @@ impl Session {
             if displays != self.displays {
                 self.displays = displays;
                 self.send_displays()?;
+                // It covers only the displays there were.
+                if self.privacy_screen.is_some() {
+                    self.cover_displays();
+                }
                 if !self
                     .active
                     .as_ref()
@@ -684,6 +691,14 @@ impl Session {
             self.restart_stream()?;
         }
         Ok(())
+    }
+
+    /// Keeps what is covered already if that fails.
+    fn cover_displays(&mut self) {
+        match self.host.backend.privacy_screen() {
+            Ok(guard) => self.privacy_screen = Some(guard),
+            Err(e) => log::warn!("cannot black out the displays: {e}"),
+        }
     }
 
     fn follow(&mut self) -> Result<(), Ended> {
@@ -809,6 +824,8 @@ impl Session {
         let allowed = *self.allowed.borrow();
         if !allowed.input {
             self.release_all();
+            // The host's user takes over, and has to see the screen for that.
+            self.privacy_screen = None;
             if let Some(gamepads) = &self.gamepads {
                 let _ = gamepads.send(GamepadInput::ReleaseAll);
             }
@@ -930,6 +947,12 @@ impl Session {
             ControlMessage::WakeDisplay => self.host.backend.wake_display(),
             ControlMessage::SetKeepHostAwake { enabled } => {
                 self.keep_awake = enabled.then(KeepAwakeGuard::acquire);
+            }
+            ControlMessage::SetPrivacyScreen { enabled: false } => self.privacy_screen = None,
+            ControlMessage::SetPrivacyScreen { enabled: true } => {
+                if self.allowed.borrow().input && self.privacy_screen.is_none() {
+                    self.cover_displays();
+                }
             }
             ControlMessage::SetHostAudioMute { muted } => self.host.backend.set_audio_muted(muted),
             ControlMessage::SetShowHostCursor { show } => {

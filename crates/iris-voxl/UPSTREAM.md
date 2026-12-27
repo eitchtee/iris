@@ -32,6 +32,7 @@ Added:
 - `src/gamepad.rs`: virtual Xbox 360 gamepads, through the ViGEmBus driver on Windows.
 - `src/win_desktop.rs`: which Windows desktop has the input, following it, and Ctrl+Alt+Del.
 - `src/cursor_shape.rs`: what the cursor looks like, and what to tell a client about it.
+- `src/privacy_screen.rs`: blacks out the displays, but not what is captured from them.
 - `src/clipboard.rs`, `tests/clipboard.rs`: the clipboard without voxl's `Hub`.
 
 Changed:
@@ -50,7 +51,8 @@ Changed:
   `render` are visible to the crate, and `cursor_image` no longer divides by alpha, because Windows
   returns colours that aren't premultiplied.
 - `src/mac/stream.rs`: `PixelBuffer` keeps macOS pictures where they were captured, up to the
-  encoder. A stream that fails to start is stopped.
+  encoder. A stream that fails to start is stopped. Streams leave out the windows of
+  `src/privacy_screen.rs`.
 - `src/mac/capture.rs`, `src/mac/ffi.rs`: `dict_i64` is visible to the crate; more bindings.
 - `src/win/input.rs`, `src/mac/input.rs`: the key tables and helpers are visible to the crate.
   `key_event` was split out of `Injector`, and `read_layout` out of `layout_map`.

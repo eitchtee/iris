@@ -93,6 +93,9 @@ enum Control {
     SetKeepHostAwake {
         enabled: bool,
     },
+    SetPrivacyScreen {
+        enabled: bool,
+    },
     SetHostAudioMute {
         muted: bool,
     },
@@ -126,6 +129,7 @@ pub fn parse_control(json: &str) -> Result<Request, String> {
         Control::SetMediaTransport { transport } => ClientCommand::SetMediaTransport(transport),
         Control::SetInputMode { mode } => ClientCommand::SetInputMode(mode),
         Control::SetKeepHostAwake { enabled } => ClientCommand::SetKeepHostAwake(enabled),
+        Control::SetPrivacyScreen { enabled } => ClientCommand::SetPrivacyScreen(enabled),
         Control::SetHostAudioMute { muted } => ClientCommand::SetHostAudioMute(muted),
         Control::SetShowHostCursor { show } => ClientCommand::SetShowHostCursor(show),
         Control::RequestKeyframe => ClientCommand::RequestKeyframe,
@@ -360,6 +364,10 @@ mod tests {
             (
                 json!({"type": "setKeepHostAwake", "enabled": true}),
                 ClientCommand::SetKeepHostAwake(true),
+            ),
+            (
+                json!({"type": "setPrivacyScreen", "enabled": true}),
+                ClientCommand::SetPrivacyScreen(true),
             ),
             (
                 json!({"type": "setHostAudioMute", "muted": true}),

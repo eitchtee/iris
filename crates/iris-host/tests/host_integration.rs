@@ -74,6 +74,9 @@ struct TestBackend {
     /// The qualities that capturing was told, and the display it was on.
     qualities: Arc<Mutex<Vec<(String, StreamQuality)>>>,
     gamepads: Arc<Mutex<Vec<GamepadCall>>>,
+    /// One more reference for each session that has the displays blacked out. `None` for a host
+    /// that can't.
+    privacy_screen: Mutex<Option<Arc<()>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,7 +130,11 @@ fn display(id: &str, width: u32) -> DisplayInfo {
 
 impl HostBackend for TestBackend {
     fn capabilities(&self) -> Capabilities {
-        Capabilities::GAME_MODE
+        let privacy_screen = match *self.privacy_screen.lock() {
+            Some(_) => Capabilities::PRIVACY_SCREEN,
+            None => Capabilities::default(),
+        };
+        Capabilities::GAME_MODE | privacy_screen
     }
 
     fn displays(&self) -> Result<Vec<DisplayInfo>, String> {
@@ -191,6 +198,11 @@ impl HostBackend for TestBackend {
 
     fn wake_display(&self) {
         self.done.lock().push("wake".into());
+    }
+
+    fn privacy_screen(&self) -> Result<Box<dyn Send + Sync>, String> {
+        let screen = self.privacy_screen.lock().clone();
+        Ok(Box::new(screen.ok_or("none")?))
     }
 
     fn gamepads(
@@ -1605,6 +1617,67 @@ async fn the_host_stays_awake_while_a_viewer_asks_for_it() {
     assert_eq!(KeepAwakeGuard::count(), 1);
     drop(b);
     guards(0).await;
+}
+
+#[tokio::test]
+async fn displays_are_black_only_while_an_allowed_viewer_asks_for_it() {
+    let mut f = start().await;
+    let ask = |enabled| ControlMessage::SetPrivacyScreen { enabled };
+
+    // A host that can't goes on without it.
+    let (mut old, _) = Client::paired(&f).await;
+    assert!(!old.1.contains(Capabilities::PRIVACY_SCREEN));
+    old.send(ask(true)).await;
+    old.sync().await;
+    drop(old);
+
+    let screen = Arc::new(());
+    *f.backend.privacy_screen.lock() = Some(screen.clone());
+    // Without the two here.
+    let black = || Arc::strong_count(&screen) - 2;
+    while f.host.status().connected_clients != 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    while f.sessions.try_recv().is_ok() {}
+    let (mut client, _) = Client::paired(&f).await;
+    assert!(client.1.contains(Capabilities::PRIVACY_SCREEN));
+    let id = session_id(&mut f).await;
+    assert_eq!(black(), 0);
+    for (enabled, count) in [(true, 1), (true, 1), (false, 0), (true, 1)] {
+        client.send(ask(enabled)).await;
+        client.sync().await;
+        assert_eq!(black(), count);
+    }
+
+    let becomes = async |count| {
+        let changed = async {
+            while black() != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), changed).await.unwrap();
+    };
+    let input = false;
+    f.host
+        .set_session_permissions(id, SessionPermissions { input, ..ALL });
+    becomes(0).await;
+    client.send(ask(true)).await;
+    client.sync().await;
+    assert_eq!(black(), 0);
+    f.host.set_session_permissions(id, ALL);
+    client.sync().await;
+    assert_eq!(black(), 0);
+
+    // The session may hear of the permission after the request.
+    let allowed = async {
+        while black() == 0 {
+            client.send(ask(true)).await;
+            client.sync().await;
+        }
+    };
+    timeout(Duration::from_secs(5), allowed).await.unwrap();
+    drop(client);
+    becomes(0).await;
 }
 
 #[tokio::test]

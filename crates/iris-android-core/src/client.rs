@@ -71,7 +71,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::QUIC_MEDIA.0
         | Capabilities::STREAM_QUALITY.0
         | Capabilities::KEEP_AWAKE.0
-        | Capabilities::GAMEPAD.0,
+        | Capabilities::GAMEPAD.0
+        | Capabilities::PRIVACY_SCREEN.0,
 );
 
 /// How the user wants video and sound to travel from a host.
@@ -207,6 +208,9 @@ pub enum ClientCommand {
     /// Whether the host keeps its displays on. Not sent to hosts without
     /// [`Capabilities::KEEP_AWAKE`].
     SetKeepHostAwake(bool),
+    /// Whether the host blacks out its own displays. Not sent to hosts without
+    /// [`Capabilities::PRIVACY_SCREEN`].
+    SetPrivacyScreen(bool),
     SendClipboard(ClipboardUpdate),
     Disconnect,
 }
@@ -321,6 +325,7 @@ struct Choices {
     video_codec: Option<VideoCodec>,
     stream_quality: Option<StreamQuality>,
     keep_host_awake: Option<bool>,
+    privacy_screen: Option<bool>,
     /// Followed by [`quic::run`].
     media_transport: watch::Sender<MediaTransportPref>,
 }
@@ -336,6 +341,7 @@ impl Choices {
             ClientCommand::SetVideoCodec(codec) => self.video_codec = Some(*codec),
             ClientCommand::SetStreamQuality(quality) => self.stream_quality = Some(*quality),
             ClientCommand::SetKeepHostAwake(on) => self.keep_host_awake = Some(*on),
+            ClientCommand::SetPrivacyScreen(on) => self.privacy_screen = Some(*on),
             ClientCommand::SetMediaTransport(pref) => {
                 self.media_transport.send_replace(*pref);
             }
@@ -352,6 +358,7 @@ impl Choices {
         let codec = self.video_codec.map(ClientCommand::SetVideoCodec);
         let quality = self.stream_quality.map(ClientCommand::SetStreamQuality);
         let awake = self.keep_host_awake.map(ClientCommand::SetKeepHostAwake);
+        let privacy = self.privacy_screen.map(ClientCommand::SetPrivacyScreen);
         display
             .into_iter()
             .chain(follow)
@@ -361,6 +368,7 @@ impl Choices {
             .chain(codec)
             .chain(quality)
             .chain(awake)
+            .chain(privacy)
     }
 }
 
@@ -786,6 +794,7 @@ fn understands(host: Capabilities, command: &ClientCommand) -> bool {
         ClientCommand::SetMediaTransport(_) => host.contains(Capabilities::QUIC_MEDIA),
         ClientCommand::SetStreamQuality(_) => host.contains(Capabilities::STREAM_QUALITY),
         ClientCommand::SetKeepHostAwake(_) => host.contains(Capabilities::KEEP_AWAKE),
+        ClientCommand::SetPrivacyScreen(_) => host.contains(Capabilities::PRIVACY_SCREEN),
         ClientCommand::SendGamepad { .. } => host.contains(Capabilities::GAMEPAD),
         _ => true,
     }
@@ -896,6 +905,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SetVideoCodec(codec) => ControlMessage::SetVideoCodec { codec },
         ClientCommand::SetStreamQuality(quality) => ControlMessage::SetStreamQuality { quality },
         ClientCommand::SetKeepHostAwake(enabled) => ControlMessage::SetKeepHostAwake { enabled },
+        ClientCommand::SetPrivacyScreen(enabled) => ControlMessage::SetPrivacyScreen { enabled },
         ClientCommand::SetMediaTransport(pref) => ControlMessage::SetMediaTransport {
             transport: match pref {
                 MediaTransportPref::Tcp => MediaTransport::Tcp,
@@ -1524,12 +1534,14 @@ mod tests {
             quality: StreamQuality::Sharp,
         };
         let awake = ControlMessage::SetKeepHostAwake { enabled: true };
+        let privacy = ControlMessage::SetPrivacyScreen { enabled: true };
         let keyframe = ControlMessage::RequestKeyframe;
         let (client, mut events) = host.connect(None);
         let mut socket = host.admit(&mut events).await;
         client.send(ClientCommand::SetVideoCodec(VideoCodec::Hevc));
         client.send(ClientCommand::SetStreamQuality(StreamQuality::Sharp));
         client.send(ClientCommand::SetKeepHostAwake(true));
+        client.send(ClientCommand::SetPrivacyScreen(true));
         let tcp = ClientCommand::SetMediaTransport(MediaTransportPref::Tcp);
         client.send(tcp);
         client.send(ClientCommand::RequestKeyframe);
@@ -1541,6 +1553,10 @@ mod tests {
             (old | Capabilities::HEVC, vec![&ask, &ask, &keyframe]),
             (old | Capabilities::STREAM_QUALITY, vec![&sharp, &keyframe]),
             (old | Capabilities::KEEP_AWAKE, vec![&awake, &keyframe]),
+            (
+                old | Capabilities::PRIVACY_SCREEN,
+                vec![&privacy, &keyframe],
+            ),
             (old, vec![&keyframe]),
         ] {
             host.capabilities = capabilities;

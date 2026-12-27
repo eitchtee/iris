@@ -1027,6 +1027,13 @@ impl SessionView {
         cx.notify();
     }
 
+    fn toggle_privacy_screen(&mut self, cx: &mut Context<Self>) {
+        let on = !self.hud.privacy_screen;
+        self.hud.privacy_screen = on;
+        self.client.send(ClientCommand::SetPrivacyScreen(on));
+        cx.notify();
+    }
+
     fn set_video_codec(&mut self, pref: VideoCodecPref, cx: &mut Context<Self>) {
         self.hud.video_codec = pref;
         let codec = pref.resolve(self.hud.capabilities);
@@ -1916,6 +1923,12 @@ impl SessionView {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_keep_host_awake(cx)))
                 .into_any_element(),
             );
+        }
+        if has(Capabilities::PRIVACY_SCREEN) {
+            let row = check_row("privacy-screen", "Privacy screen", hud.privacy_screen)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_privacy_screen(cx)));
+            let row = with_tooltip(row, "Blacks out the host's own displays");
+            items.push(row.into_any_element());
         }
         items.push(
             check_row("show-stats", "Show statistics", self.shows_stats())
@@ -3487,6 +3500,34 @@ mod tests {
 
         client_event(&view, ClientEvent::Disconnected("over".into()), cx);
         assert!(!awake(cx));
+    }
+
+    #[gpui::test]
+    fn the_privacy_screen_lasts_for_one_session(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        let on = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.hud.privacy_screen);
+        connect_with(&view, Capabilities::PRIVACY_SCREEN, cx);
+        assert!(!on(cx));
+        let sent = commands(&mut receiver);
+        let asks = |c: &ClientCommand| matches!(c, ClientCommand::SetPrivacyScreen(_));
+        assert!(!sent.iter().any(asks), "{sent:?}");
+
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            cx.notify();
+        });
+        click("input-menu", cx);
+        commands(&mut receiver);
+        for enabled in [true, false, true] {
+            click("privacy-screen", cx);
+            let ask = ClientCommand::SetPrivacyScreen(enabled);
+            assert_eq!(commands(&mut receiver), [ask]);
+        }
+        // The client asks for it again after a lost link.
+        connect_with(&view, Capabilities::PRIVACY_SCREEN, cx);
+        assert!(on(cx));
+        connect_with(&view, Capabilities::default(), cx);
+        assert!(cx.debug_bounds("privacy-screen").is_none());
     }
 
     #[gpui::test]
