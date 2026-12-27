@@ -89,6 +89,10 @@ impl SessionGamepads {
             return;
         }
         self.active = active;
+        // Tests of the views must not touch this machine's gamepads. On CI, that crashed Windows.
+        if cfg!(test) {
+            return;
+        }
         let _ = if active {
             let thread = THREAD.get_or_init(|| {
                 let (sender, messages) = channel();
