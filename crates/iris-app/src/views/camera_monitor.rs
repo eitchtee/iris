@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, prelude::*, px, rgb, size, AnyElement, Context, Div, FontWeight, ObjectFit, Role,
-    Stateful, Subscription, Task, Window,
+    canvas, div, prelude::*, px, rgb, size, AnyElement, Context, Div, ObjectFit, Role, Stateful,
+    Subscription, Task, Window,
 };
 use iris_proto::protocol::CameraInfo;
 use tokio::sync::mpsc;
@@ -18,7 +18,7 @@ use crate::client::{ClientCommand, ClientEvent, ConnectOptions, IrisClient};
 use crate::icons;
 use crate::recorder;
 use crate::state::MediaTransportPref;
-use crate::ui::{self, button, dot, icon, muted, navigate_focus, theme, with_tooltip, ButtonKind};
+use crate::ui::{self, button, dot, muted, navigate_focus, theme, with_tooltip, ButtonKind};
 use crate::video_surface::VideoFrameSurface;
 use crate::views::devices::SessionTarget;
 use crate::views::session::SessionEnv;
@@ -320,15 +320,20 @@ impl CameraMonitorView {
     /// What the user waits for, or why there is nothing to see.
     fn status(&self, cx: &mut Context<Self>) -> Option<Div> {
         let name = &self.target.name;
+        let mut ids = Vec::new();
         let (title, detail) = match &self.phase {
             Phase::Connecting | Phase::Live(None) => (
                 format!("Connecting to {name}…"),
                 self.target.address.clone(),
             ),
-            Phase::AwaitingApproval { host_name } => (
-                format!("Approve this device on {host_name}"),
-                format!("This device's ID is {}.", self.env.identity.device_id()),
-            ),
+            Phase::AwaitingApproval { host_name } => {
+                let id = self.env.identity.device_id().to_string();
+                ids.push(("This device's ID".into(), id));
+                (
+                    format!("Approve this device on {host_name}"),
+                    "The request there must show the same ID.".into(),
+                )
+            }
             Phase::Reconnecting { attempt, reason } => (
                 format!("Reconnecting to {name}… (attempt {attempt})"),
                 reason.clone(),
@@ -365,24 +370,13 @@ impl CameraMonitorView {
                 .on_click(|_, window, _| window.remove_window()),
             );
         let live = matches!(self.phase, Phase::Live(Some(_)));
-        Some(
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title),
-                )
-                .child(muted(detail).max_w(px(520.)).text_center())
-                // The bar below has its own.
-                .when(!live, |status| status.child(actions)),
-        )
+        let path = match self.phase {
+            Phase::Ended(_) => Some(icons::UNPLUG),
+            Phase::Live(Some(_)) => Some(icons::CAMERA),
+            _ => None,
+        };
+        // The bar below has its own actions while live.
+        Some(ui::status(path, title, detail, ids).when(!live, |status| status.child(actions)))
     }
 
     fn grid(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -464,7 +458,7 @@ impl CameraMonitorView {
             let CameraInfo { id, name, .. } = &camera.info;
             let on = !self.off.contains(id);
             let clicked = id.clone();
-            chip(format!("chip-{id}"), icons::CAMERA, name.clone(), on).on_click(cx.listener(
+            chip(format!("chip-{id}"), name.clone(), None, on).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.toggle_camera(&clicked, window, cx);
                 },
@@ -472,18 +466,12 @@ impl CameraMonitorView {
         });
         let listening = !self.muted.load(Relaxed);
         let (state, color) = match (listening, self.heard) {
-            (false, _) => ("Host Mic: muted", theme::FAINT),
+            (false, _) => ("Host Mic", theme::FAINT),
             (true, None) => ("Host Mic: no sound yet", theme::WARNING),
             (true, Some(_)) => ("Host Mic: live", theme::ONLINE),
         };
-        let mic = if listening {
-            icons::VOLUME
-        } else {
-            icons::VOLUME_MUTED
-        };
-        let mic = chip("host-mic".into(), mic, state.into(), listening)
-            .h(px(36.))
-            .child(dot(color))
+        let color = listening.then_some(color);
+        let mic = chip("host-mic".into(), state.into(), color, listening)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_mic(cx)));
         let can_save = self.picture_to_save().is_some();
         div()
@@ -496,6 +484,7 @@ impl CameraMonitorView {
             .child(mic)
             .child(
                 button("snapshot", "Snapshot", ButtonKind::Secondary, can_save)
+                    .h(px(36.))
                     .debug_selector(|| "snapshot".into())
                     .when(can_save, |button| {
                         button.on_click(cx.listener(|this, _, _, cx| this.take_snapshot(cx)))
@@ -503,27 +492,29 @@ impl CameraMonitorView {
             )
             .child(
                 button("disconnect", "Disconnect", ButtonKind::Danger, true)
+                    .h(px(36.))
                     .debug_selector(|| "disconnect".into())
                     .on_click(|_, window, _| window.remove_window()),
             )
     }
 }
 
-/// Something that the user turns on and off.
-fn chip(id: String, path: &'static str, label: String, on: bool) -> Stateful<Div> {
-    let kind = if on {
-        ButtonKind::On
+/// Something that the user turns on and off. `status` is the color of a dot.
+fn chip(id: String, label: String, status: Option<u32>, on: bool) -> Stateful<Div> {
+    let (text, hint) = if on {
+        (theme::TEXT, "Turn off")
     } else {
-        ButtonKind::Secondary
+        (theme::MUTED, "Turn on")
     };
-    let color = if on { theme::TEXT } else { theme::MUTED };
-    let hint = if on { "Turn off" } else { "Turn on" };
-    let chip = button(id.clone(), label, kind, true)
+    let chip = button(id.clone(), label, ButtonKind::Secondary, true)
         .debug_selector(|| id)
         .role(Role::Switch)
         .aria_toggled(on.into())
+        .h(px(36.))
         .gap_2()
-        .child(icon(path, 16., color));
+        .text_color(rgb(text))
+        .children(status.map(dot))
+        .child(ui::switch(on));
     with_tooltip(chip, hint)
 }
 

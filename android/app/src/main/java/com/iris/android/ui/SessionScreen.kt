@@ -20,12 +20,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,6 +48,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -57,6 +60,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.iris.android.IrisViewModel
 import com.iris.android.MainActivity
+import com.iris.android.R
 import com.iris.android.core.Capabilities
 import com.iris.android.session.FileBrowser
 import com.iris.android.session.Phase
@@ -265,14 +269,18 @@ fun Status(model: IrisViewModel, phase: Phase, hostName: String) = Box(
             Phase.AwaitingApproval ->
                 "Waiting for approval on $hostName" to "Check that it shows this device ID:"
             Phase.Reconnecting -> "Reconnecting to $hostName" to null
-            is Phase.Ended -> phase.reason to null
+            is Phase.Ended -> "Not connected to $hostName" to phase.reason
         }
-        if (phase !is Phase.Ended) CircularProgressIndicator()
+        if (phase is Phase.Ended) {
+            Icon(painterResource(R.drawable.ic_unplug), null, Modifier.size(44.dp), tint = Palette.Muted)
+        } else {
+            CircularProgressIndicator()
+        }
         Text(title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
         detail?.let { Text(it, color = Palette.Muted, textAlign = TextAlign.Center) }
         if (phase == Phase.AwaitingApproval) {
-            Text(model.deviceId, fontFamily = FontFamily.Monospace)
+            Text(model.deviceId, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.headlineSmall)
         }
-        Button(model::endSession) { Text(if (phase is Phase.Ended) "Close" else "Cancel") }
+        OutlinedButton(model::endSession) { Text(if (phase is Phase.Ended) "Close" else "Cancel", color = Palette.Text) }
     }
 }

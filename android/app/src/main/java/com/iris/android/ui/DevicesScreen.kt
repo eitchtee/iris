@@ -3,27 +3,29 @@ package com.iris.android.ui
 import android.content.ClipData
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -38,7 +40,6 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SuggestionChip
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,12 +51,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -70,14 +71,11 @@ import com.iris.android.data.wake
 import java.io.IOException
 import kotlinx.coroutines.launch
 
-private enum class Tab(val label: String) { SAVED("Saved"), NEARBY("Nearby") }
-
 @Composable
 fun DevicesScreen(model: IrisViewModel, onUpdate: () -> Unit) {
     val devices by model.devices.collectAsStateWithLifecycle()
     val nearby by model.nearby.collectAsStateWithLifecycle()
     val update by model.updater.state.collectAsStateWithLifecycle()
-    var tab by rememberSaveable { mutableStateOf(Tab.SAVED) }
     var renaming by remember { mutableStateOf<SavedDevice?>(null) }
     val copy = rememberCopy()
     val wake = rememberWake()
@@ -90,50 +88,53 @@ fun DevicesScreen(model: IrisViewModel, onUpdate: () -> Unit) {
         update.release?.let {
             SuggestionChip(onUpdate, { Text("Update v${it.version} available") }, shape = CircleShape)
         }
-        Segments(Tab.entries, tab, Tab::label) { tab = it }
         val online = nearby.map { it.deviceId }
-        when (tab) {
-            Tab.SAVED -> if (devices.isEmpty()) {
-                Empty("Devices you connect to stay here.")
-            } else {
-                DeviceGrid {
-                    items(devices, key = { it.certSha256 }) { device ->
-                        DeviceCard(
-                            name = device.name,
-                            os = device.os,
-                            address = device.address,
-                            online = device.deviceId in online,
-                            onClick = { model.connect(device) },
-                            menu = listOfNotNull(
-                                "Connect" to { model.connect(device) },
-                                "Rename" to { renaming = device },
-                                "Copy address" to { copy(device.address) },
-                                "Camera & Mic" to { model.monitor(device) },
-                                if (device.macAddresses.isEmpty()) null else "Wake (WoL)" to { wake(device) },
-                                "Remove" to { model.remove(device) },
-                            ),
-                        )
-                    }
+        val known = devices.map { it.deviceId }
+        val others = nearby.filter { it.deviceId !in known }
+        if (devices.isEmpty() && others.isEmpty()) {
+            NoDevices()
+            return@Column
+        }
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(160.dp),
+            contentPadding = PaddingValues(bottom = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(devices, key = { it.certSha256 }) { device ->
+                DeviceCard(
+                    name = device.name,
+                    os = device.os,
+                    address = device.address,
+                    online = device.deviceId in online,
+                    onClick = { model.connect(device) },
+                    menu = listOfNotNull(
+                        "Connect" to { model.connect(device) },
+                        "Rename" to { renaming = device },
+                        "Copy address" to { copy(device.address) },
+                        "Camera & Mic" to { model.monitor(device) },
+                        if (device.macAddresses.isEmpty()) null else "Wake (WoL)" to { wake(device) },
+                        "Remove" to { model.remove(device) },
+                    ),
+                )
+            }
+            if (others.isNotEmpty()) {
+                item(key = "nearby", span = { GridItemSpan(maxLineSpan) }) {
+                    Text("Nearby", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleMedium)
                 }
             }
-            Tab.NEARBY -> if (nearby.isEmpty()) {
-                Empty("No devices are sharing on this network.")
-            } else {
-                DeviceGrid {
-                    items(nearby, key = { it.deviceId }) { host ->
-                        DeviceCard(
-                            name = host.name,
-                            os = host.os,
-                            address = host.address,
-                            online = true,
-                            onClick = { model.connect(host) },
-                            menu = listOf(
-                                "Connect" to { model.connect(host) },
-                                "Copy address" to { copy(host.address) },
-                            ),
-                        )
-                    }
-                }
+            items(others, key = { it.deviceId }) { host ->
+                DeviceCard(
+                    name = host.name,
+                    os = host.os,
+                    address = host.address,
+                    online = true,
+                    onClick = { model.connect(host) },
+                    menu = listOf(
+                        "Connect" to { model.connect(host) },
+                        "Copy address" to { copy(host.address) },
+                    ),
+                )
             }
         }
     }
@@ -162,7 +163,7 @@ private fun ConnectBar(connect: (String) -> Boolean) {
                 invalid = false
             },
             modifier = Modifier.weight(1f),
-            placeholder = { Text("IP address or host:port", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            placeholder = { Text("Address or Tailscale name", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             isError = invalid,
             supportingText = if (invalid) ({ Text("Enter a name or an IP address") }) else null,
             singleLine = true,
@@ -176,20 +177,22 @@ private fun ConnectBar(connect: (String) -> Boolean) {
     }
 }
 
+/** What to do without any device. */
 @Composable
-private fun DeviceGrid(content: LazyGridScope.() -> Unit) = BoxWithConstraints {
-    LazyVerticalGrid(
-        columns = GridCells.Fixed((maxWidth / 220.dp).toInt().coerceIn(1, 4)),
-        contentPadding = PaddingValues(bottom = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        content = content,
+private fun NoDevices() = Column(
+    Modifier.fillMaxSize().padding(horizontal = 16.dp).verticalScroll(rememberScrollState()),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+) {
+    Icon(painterResource(R.drawable.ic_monitor), null, Modifier.size(44.dp), tint = Palette.BorderStrong)
+    Text("No devices yet", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Open Iris on a computer and start sharing there. If it is on this network, it appears here by itself. " +
+            "Otherwise, type its address above.",
+        Modifier.widthIn(max = 380.dp),
+        color = Palette.Muted,
+        textAlign = TextAlign.Center,
     )
-}
-
-@Composable
-private fun Empty(text: String) = Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-    Text(text, color = Palette.Muted, textAlign = TextAlign.Center)
 }
 
 @Composable
@@ -203,29 +206,44 @@ private fun DeviceCard(
 ) = Card(
     onClick = onClick,
     shape = RoundedCornerShape(18.dp),
-    colors = CardDefaults.cardColors(containerColor = tint(os)),
+    colors = CardDefaults.cardColors(containerColor = Palette.Surface),
     border = BorderStroke(1.dp, Palette.Border),
 ) {
-    Row(Modifier.padding(start = 16.dp, top = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(painterResource(R.drawable.ic_monitor), null, tint = Palette.Text)
-        os?.let { Text(it.label, Modifier.padding(start = 10.dp), color = Palette.Muted) }
-        Spacer(Modifier.weight(1f))
-        if (online) {
-            Surface(
-                Modifier.size(8.dp).semantics { contentDescription = "Online" },
-                shape = CircleShape,
-                color = Palette.Online,
-                content = {},
-            )
+    // Lit like the screen of a device that is on. Others may still answer, so nothing says that they are off.
+    val screen = Modifier.fillMaxWidth().padding(6.dp).height(108.dp).clip(RoundedCornerShape(12.dp))
+    Box(if (online) screen.background(glow(os)) else screen.background(Palette.Background)) {
+        val logo = when (os) {
+            HostOs.MACOS -> R.drawable.ic_os_apple
+            HostOs.WINDOWS -> R.drawable.ic_os_windows
+            null -> R.drawable.ic_monitor
         }
-        OverflowMenu(name, menu)
+        Icon(
+            painterResource(logo),
+            os?.label,
+            Modifier.align(Alignment.Center).size(36.dp),
+            tint = if (online) Palette.Text else Palette.BorderStrong,
+        )
+        if (online) {
+            Row(
+                Modifier
+                    .padding(8.dp)
+                    .background(Color.Black.copy(alpha = 0.35f), CircleShape)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(6.dp).background(Palette.Online, CircleShape))
+                Text("Online", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        Box(Modifier.align(Alignment.TopEnd)) { OverflowMenu(name, menu) }
     }
-    Column(Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 16.dp)) {
+    Column(Modifier.padding(start = 14.dp, top = 4.dp, end = 14.dp, bottom = 14.dp)) {
         Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
             address,
             color = Palette.Muted,
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodySmall,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -236,7 +254,7 @@ private fun DeviceCard(
 private fun OverflowMenu(name: String, items: List<Pair<String, () -> Unit>>) = Box {
     var open by remember { mutableStateOf(false) }
     IconButton(onClick = { open = true }) {
-        Icon(painterResource(R.drawable.ic_more), "Options for $name", tint = Palette.Muted)
+        Icon(painterResource(R.drawable.ic_more), "Options for $name", tint = Palette.Text)
     }
     DropdownMenu(open, onDismissRequest = { open = false }) {
         items.forEach { (label, action) ->

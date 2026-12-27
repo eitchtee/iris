@@ -3,24 +3,29 @@
 use std::{io, time::Duration};
 
 use gpui::{
-    div, prelude::*, px, rgb, ClipboardItem, Context, Div, ElementId, Entity, EntityInputHandler,
-    EventEmitter, Focusable, FontWeight, KeyDownEvent, Role, Subscription, Task, Window,
+    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, ClipboardItem, Context,
+    Div, ElementId, Entity, EntityInputHandler, EventEmitter, Focusable, FontWeight, KeyDownEvent,
+    Role, Subscription, Task, Window,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::app::RAIL_WIDTH;
 use crate::client::{normalize_address, ConnectedHost};
 use crate::icons;
 use crate::integration::DiscoveredHostInfo;
 use crate::state::{resolve_typed, upsert_device, HostOs, HostSessionPrefs, SavedDevice, Store};
 use crate::text_input::{Submitted, TextInput};
 use crate::ui::{
-    self, button, dot, icon, notice, overflow_menu, segment, segments, theme, ButtonKind, MenuItem,
+    self, button, dot, icon, notice, overflow_menu, theme, title_and_detail, ButtonKind, MenuItem,
 };
 use crate::wol;
 use iris_proto::protocol::Capabilities;
 
 /// How long the word that a host was sent a wake-up shows.
 const NOTICE_TIME: Duration = Duration::from_secs(5);
+/// The least that a card takes, as the cards of a line share its width.
+const CARD_WIDTH: f32 = 220.;
+const CARD_GAP: f32 = 14.;
 
 #[derive(Debug, Clone)]
 pub struct SessionTarget {
@@ -111,12 +116,6 @@ impl<K> InlineEdit<K> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DeviceTab {
-    Saved,
-    Nearby,
-}
-
 /// What a card shows of a saved or discovered device.
 struct Listed {
     name: String,
@@ -133,8 +132,6 @@ pub struct DevicesView {
     saved: Vec<SavedDevice>,
     /// `None` when this build has no discovery.
     discovered: Option<Vec<DiscoveredHostInfo>>,
-    /// `None` until the user chooses one.
-    tab: Option<DeviceTab>,
     /// By address.
     rename: Option<InlineEdit<String>>,
     error: Option<String>,
@@ -186,7 +183,6 @@ impl DevicesView {
             store,
             address,
             saved,
-            tab: None,
             rename: None,
             error,
             done: None,
@@ -321,35 +317,29 @@ impl DevicesView {
         self.discovered.iter().flatten().filter(new)
     }
 
-    fn listed(&self, tab: DeviceTab) -> Vec<Listed> {
-        match tab {
-            DeviceTab::Saved => {
-                let saved = self.saved.iter().map(|device| Listed {
-                    name: device.name.clone(),
-                    address: device.address.clone(),
-                    os: device.os,
-                    online: self
-                        .discovered
-                        .iter()
-                        .flatten()
-                        .any(|found| device.matches(found)),
-                    saved: true,
-                    can_wake: !device.mac_addresses.is_empty(),
-                });
-                saved.collect()
-            }
-            DeviceTab::Nearby => {
-                let nearby = self.nearby().map(|found| Listed {
-                    name: found.name.clone(),
-                    address: found.address.clone(),
-                    os: found.os,
-                    online: true,
-                    saved: false,
-                    can_wake: false,
-                });
-                nearby.collect()
-            }
-        }
+    /// The saved devices, and then those that are only nearby.
+    fn listed(&self) -> [Vec<Listed>; 2] {
+        let saved = self.saved.iter().map(|device| Listed {
+            name: device.name.clone(),
+            address: device.address.clone(),
+            os: device.os,
+            online: self
+                .discovered
+                .iter()
+                .flatten()
+                .any(|found| device.matches(found)),
+            saved: true,
+            can_wake: !device.mac_addresses.is_empty(),
+        });
+        let nearby = self.nearby().map(|found| Listed {
+            name: found.name.clone(),
+            address: found.address.clone(),
+            os: found.os,
+            online: true,
+            saved: false,
+            can_wake: false,
+        });
+        [saved.collect(), nearby.collect()]
     }
 
     fn remove(&mut self, address: &str, cx: &mut Context<Self>) {
@@ -442,13 +432,13 @@ impl DevicesView {
         let frame = div()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(px(240.))
-            .h(px(136.))
-            .rounded_lg()
+            .h(px(184.))
+            .min_w_0()
+            .p(px(6.))
+            .rounded_xl()
             .border_1()
             .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::RAISED));
+            .bg(rgb(theme::SURFACE));
         let mut rename = self.rename.iter().filter(|_| device.saved);
         if let Some(rename) = rename.find(|rename| rename.key == device.address) {
             let editor = rename.editor(Self::save_name, Self::cancel_rename, cx);
@@ -457,10 +447,10 @@ impl DevicesView {
                 .child(editor.flex_col().items_stretch().justify_center())
                 .into_any_element();
         }
-        let (path, band, color) = match device.os {
-            Some(HostOs::MacOs) => (icons::OS_APPLE, 0x152236, 0xC5D3EA),
-            Some(HostOs::Windows) => (icons::OS_WINDOWS, 0x132622, 0xA9D6C8),
-            None => (icons::OS_GENERIC, 0x1A182D, 0xC3BCEB),
+        let (path, glow, shade, lit) = match device.os {
+            Some(HostOs::MacOs) => (icons::OS_APPLE, 0x35598F, 0x16233A, 0xE3ECFB),
+            Some(HostOs::Windows) => (icons::OS_WINDOWS, 0x25705C, 0x122B25, 0xD5F2E8),
+            None => (icons::OS_GENERIC, 0x5243A8, 0x1E1A3A, 0xE4DEFF),
         };
         let items = Self::menu_items(&device, cx);
         let menu = overflow_menu(
@@ -477,10 +467,48 @@ impl DevicesView {
             online,
             ..
         } = device;
-        let (status, description) = if online {
-            (theme::ONLINE, format!("{address}, online"))
+        // Lit like the screen of a device that is on. Others may still answer, so nothing says
+        // that they are off.
+        let screen = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .rounded_lg()
+            .map(|screen| {
+                if online {
+                    let top = linear_color_stop(rgb(glow), 0.);
+                    let bottom = linear_color_stop(rgb(shade), 1.);
+                    screen
+                        .bg(linear_gradient(160., top, bottom))
+                        .child(icon(path, 38., lit))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_2()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(rgba(0x00000059))
+                                .text_size(px(11.))
+                                .child(dot(theme::ONLINE).size(px(6.)))
+                                .child("Online"),
+                        )
+                } else {
+                    screen
+                        .bg(rgb(theme::BACKGROUND))
+                        .child(icon(path, 38., theme::BORDER_STRONG))
+                }
+            });
+        let description = if online {
+            format!("{address}, online")
         } else {
-            (theme::FAINT, address.clone())
+            address.clone()
         };
         frame
             .id(ElementId::Name(format!("device-{address}").into()))
@@ -492,43 +520,20 @@ impl DevicesView {
             .cursor_pointer()
             .hover(|style| {
                 style
-                    .bg(rgb(theme::RAISED_HOVER))
+                    .bg(rgb(theme::RAISED))
                     .border_color(rgb(theme::BORDER_STRONG))
             })
             .focus_visible(|style| style.border_color(rgb(0xFFFFFF)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .px_3()
-                    // Inside the border.
-                    .rounded_t(px(7.))
-                    .bg(rgb(band))
-                    .child(icon(path, 30., color))
-                    .child(
-                        div()
-                            .max_w_full()
-                            .truncate()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.clone()),
-                    ),
-            )
+            .child(screen)
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap_2()
-                    .h(px(42.))
-                    .pl_3()
-                    .pr_1p5()
-                    .child(dot(status))
-                    .child(ui::muted(address.clone()).flex_1().min_w_0().truncate())
+                    .gap_1()
+                    .h(px(58.))
+                    .pl_2()
+                    .child(title_and_detail(name.clone(), address.clone()))
                     .child(menu),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -537,71 +542,77 @@ impl DevicesView {
             .into_any_element()
     }
 
-    fn device_tabs(&self, shown: DeviceTab, cx: &mut Context<Self>) -> Div {
-        let tabs = [
-            ("saved", "Saved", DeviceTab::Saved, self.saved.len()),
-            ("nearby", "Nearby", DeviceTab::Nearby, self.nearby().count()),
-        ];
-        segments().children(tabs.map(|(id, label, tab, count)| {
-            segment(id, label, Some(count), tab == shown)
-                .role(Role::Tab)
-                .aria_selected(tab == shown)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tab = Some(tab);
-                    cx.notify();
-                }))
-        }))
+    /// What to do without any device.
+    fn no_devices(&self) -> Div {
+        let how = if self.discovered.is_some() {
+            "Open Iris on another computer and start sharing there. If it is on this network, it \
+             appears here by itself. Otherwise, type its address above."
+        } else {
+            "Open Iris on another computer, start sharing there, and type its address above."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(icon(icons::MONITOR, 40., theme::BORDER_STRONG))
+            .child(
+                div()
+                    .mt_2()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("No devices yet"),
+            )
+            .child(ui::muted(how).max_w(px(380.)).text_center())
     }
 }
 
 impl Render for DevicesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = self.tab.unwrap_or(if self.saved.is_empty() {
-            DeviceTab::Nearby
-        } else {
-            DeviceTab::Saved
-        });
-        let devices = self.listed(tab);
-        let empty = devices.is_empty().then(|| {
-            ui::empty(match tab {
-                DeviceTab::Saved => "Devices you connect to appear here.",
-                DeviceTab::Nearby if self.discovered.is_some() => "Looking for devices nearby…",
-                DeviceTab::Nearby => "This build cannot look for devices nearby.",
-            })
-        });
-        let cards: Vec<_> = devices
+        let [saved, nearby] = self.listed();
+        let empty = (saved.is_empty() && nearby.is_empty()).then(|| self.no_devices());
+        let width = f32::from(window.viewport_size().width) - RAIL_WIDTH - 2. * ui::PAGE_PADDING;
+        let columns = ((width + CARD_GAP) / (CARD_WIDTH + CARD_GAP)).max(1.) as u16;
+        let grid = |cards: Vec<_>| {
+            div()
+                .grid()
+                .flex_none()
+                .grid_cols(columns)
+                .gap(px(CARD_GAP))
+                .children(cards)
+        };
+        let mut cards: Vec<_> = saved
             .into_iter()
+            .chain(nearby)
             .enumerate()
             .map(|(index, device)| self.device_card(index, device, window, cx))
             .collect();
-        ui::page("Devices")
+        let nearby = cards.split_off(self.saved.len());
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(ui::page_title("Devices"))
+            .child(div().flex_1())
+            .child(div().w(px(300.)).child(self.address.clone()))
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().child(self.address.clone()))
-                    .child(
-                        button("quick-connect", "Connect", ButtonKind::Primary, true)
-                            .h(px(40.))
-                            .px_5()
-                            .text_size(px(15.))
-                            .on_click(cx.listener(|this, _, _, cx| this.quick_connect(cx))),
-                    ),
-            )
+                button("quick-connect", "Connect", ButtonKind::Primary, true)
+                    .h(px(40.))
+                    .px_4()
+                    .text_size(px(14.))
+                    .on_click(cx.listener(|this, _, _, cx| this.quick_connect(cx))),
+            );
+        ui::page("devices", header)
             .children(self.error.clone().map(|e| notice(e, theme::DANGER)))
             .children(self.done.clone().map(|done| notice(done, theme::ONLINE)))
-            .child(div().flex().flex_none().child(self.device_tabs(tab, cx)))
             .children(empty)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_wrap()
-                    .gap(px(14.))
-                    .children(cards),
-            )
+            .when(!cards.is_empty(), |page| page.child(grid(cards)))
+            .when(!nearby.is_empty(), |page| {
+                page.child(ui::section("Nearby").child(grid(nearby)))
+            })
     }
 }
 
@@ -955,23 +966,22 @@ mod tests {
         press(cx, "enter");
         assert_eq!(store.load_devices().unwrap(), [device("attic")]);
 
-        // Without saved devices the others show, until the user chooses.
+        // Those nearby come after the saved ones, and can only be connected to.
         let found = DiscoveredHostInfo {
             name: "laptop".into(),
             os: None,
             address: "laptop:7890".into(),
         };
         hosts.send(vec![found]).unwrap();
+        click(cx, "device-1");
+        assert_eq!(targets.borrow().last().unwrap(), "laptop");
         click(cx, "device-menu-0");
         click(cx, "remove");
         click(cx, "device-menu-0");
         assert!(cx.debug_bounds("remove").is_none());
         click(cx, "connect");
         assert_eq!(targets.borrow().last().unwrap(), "laptop");
-        click(cx, "saved");
-        assert!(cx.debug_bounds("device-0").is_none());
-        click(cx, "nearby");
-        click(cx, "device-0");
+        assert!(cx.debug_bounds("device-1").is_none());
         assert_eq!(targets.borrow().len(), 4);
     }
 }

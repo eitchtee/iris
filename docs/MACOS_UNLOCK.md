@@ -16,7 +16,7 @@ logging out.
 
 1. Open `Iris-macos-arm64.dmg` from the release and drag Iris to Applications.
 2. Open Iris, start sharing, and approve each device that should be able to connect.
-3. From the **⋮** menu next to **Stop sharing**, choose **Enable Remote Unlock** and enter an
+3. Under **Share**, turn on **Remote Unlock** and enter an
    administrator's password. Iris stops sharing, because the service takes over port 7890.
 4. Grant the [permissions](#permissions) to `iris-host`.
 5. Lock the screen and connect from another device to check the lock screen.
@@ -26,11 +26,11 @@ before. The service has no window of its own, so the app, open or in the menu ba
 devices for it, and shows who is connected and what they may do. **Stop sharing** pauses the service
 until you click **Start sharing** or open Iris again. **Revoke** in the app also revokes a device in
 the service and ends its sessions. If the service is stopped or can't be reached, the app warns that
-the device may still connect to it. Then click **Disable Remote Unlock** and enable it again.
+the device may still connect to it. Then turn **Remote Unlock** off and on again.
 **Block**, which also refuses the device from then on without asking, and **Unblock** work the same
 way. Do the same after updating Iris: until then, the service keeps the old `iris-host`.
 
-**Disable Remote Unlock** removes the service. Click it before you delete Iris.
+Turning off **Remote Unlock** removes the service. Do so before you delete Iris.
 
 In a source checkout, build `iris-host` too (`cargo build --release -p iris-app -p iris-host`), so
 that the app finds it. `scripts/macos/install-macos-service.sh` does the same without the app.

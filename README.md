@@ -114,7 +114,7 @@ Iris looks for a newer release when it starts, and **Settings** > **Updates** in
 
 ### Uninstalling on Windows
 
-Click **Disable Remote Unlock** first if you enabled it, because uninstalling Iris leaves that
+Turn off **Remote Unlock** under **Share** first if you use it, because uninstalling Iris leaves that
 service behind. Your settings and pairings stay in `%APPDATA%\Iris`.
 
 ## Quick start
@@ -128,8 +128,8 @@ Closing the main window leaves Iris, and sharing, running in the system tray or 
 from the menu of that icon. **Stop sharing** ends sharing; otherwise it resumes the next time Iris
 opens.
 
-To also reach the lock screen, approve your devices, then choose **Enable Remote Unlock** from the
-**⋮** menu next to **Stop sharing**. Read the guide for [Windows](docs/WINDOWS_UNLOCK.md) or
+To also reach the lock screen, approve your devices, then turn on **Remote Unlock** under
+**Share**. Read the guide for [Windows](docs/WINDOWS_UNLOCK.md) or
 [macOS](docs/MACOS_UNLOCK.md) first: the service gives paired devices more access.
 
 ## Build from source

@@ -1,11 +1,12 @@
 //! Colours and the few controls every view shares.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, rgb, rgba, svg, AccessibleAction, Anchor, App,
-    ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, Role, SharedString,
-    Stateful, Svg, Window,
+    anchored, deferred, div, point, prelude::*, pulsating_between, px, rgb, rgba, svg,
+    AccessibleAction, Anchor, Animation, AnimationExt, App, ClickEvent, Context, Div, ElementId,
+    FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Stateful, Svg, Window,
 };
 
 use crate::icons;
@@ -31,6 +32,13 @@ pub mod theme {
     pub const GLASS: u32 = 0x10131BE6;
     pub const GLASS_BORDER: u32 = 0xFFFFFF18;
 }
+
+/// For what is compared or copied letter by letter.
+pub const MONOSPACE: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else {
+    "Consolas"
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
@@ -233,25 +241,46 @@ pub fn row(first: bool) -> Div {
         })
 }
 
+/// A line in a card's list that names what is added to it.
+pub fn setting(first: bool, label: &'static str, detail: Option<&'static str>) -> Div {
+    row(first).min_h(px(54.)).child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap_0p5()
+            .child(div().text_size(px(15.)).child(label))
+            .children(detail.map(muted)),
+    )
+}
+
 /// A setting in a card's list. The whole line turns it on and off.
+/// As with [`button`], a disabled one must not get a click handler.
 pub fn switch_row(
     id: impl Into<ElementId>,
     first: bool,
     label: &'static str,
+    detail: Option<&'static str>,
     on: bool,
+    enabled: bool,
 ) -> Stateful<Div> {
-    row(first)
-        .min_h(px(54.))
-        .text_size(px(15.))
+    setting(first, label, detail)
         .id(id)
         .role(Role::Switch)
         .aria_label(label)
         .aria_toggled(on.into())
-        .tab_index(0)
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::RAISED)))
-        .focus_visible(|style| style.bg(rgb(theme::RAISED)))
-        .child(div().flex_1().child(label))
+        .when_some(detail, |row, detail| row.aria_description(detail))
+        .map(|row| {
+            if enabled {
+                row.tab_index(0)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::RAISED)))
+                    .focus_visible(|style| style.bg(rgb(theme::RAISED)))
+            } else {
+                row.opacity(0.45)
+            }
+        })
         .child(switch(on))
 }
 
@@ -274,23 +303,40 @@ pub fn switch(on: bool) -> Div {
         .child(div().size(px(14.)).rounded_full().bg(rgb(theme::TEXT)))
 }
 
-pub fn page(title: &'static str) -> Stateful<Div> {
+/// What scrolls next to the sidebar. `header` holds its [`page_title`].
+pub fn page(id: &'static str, header: impl IntoElement) -> Stateful<Div> {
     div()
-        .id(title)
+        .id(id)
         .size_full()
         .overflow_y_scroll()
-        .px_8()
+        .px(px(PAGE_PADDING))
         .py_6()
         .flex()
         .flex_col()
         .gap_5()
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(22.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
+        .child(header)
+}
+
+/// On each side of a [`page`].
+pub const PAGE_PADDING: f32 = 32.;
+
+pub fn page_title(title: &'static str) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(24.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
+}
+
+/// Keeps the ends of a page's lines close enough to read them together.
+pub fn column() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .gap_6()
+        .w_full()
+        .max_w(px(760.))
 }
 
 pub fn section(title: &'static str) -> Div {
@@ -329,6 +375,66 @@ pub fn muted(text: impl Into<SharedString>) -> Div {
 
 pub fn empty(text: &'static str) -> Div {
     card().px_4().py_5().child(muted(text))
+}
+
+/// Fills the place of a picture that is not there. `path` is an icon, or `None` while Iris is
+/// at work. `ids` are to be compared with those that another device shows.
+pub fn status(
+    path: Option<&'static str>,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    ids: Vec<(SharedString, String)>,
+) -> Div {
+    let mark = match path {
+        Some(path) => icon(path, 40., theme::BORDER_STRONG).into_any_element(),
+        None => div()
+            .size(px(40.))
+            .rounded_full()
+            .border(px(8.))
+            .border_color(rgb(theme::ACCENT))
+            .with_animation(
+                "working",
+                Animation::new(Duration::from_millis(1400))
+                    .repeat()
+                    .with_easing(pulsating_between(0.35, 1.)),
+                |ring, opacity| ring.opacity(opacity),
+            )
+            .into_any_element(),
+    };
+    let rows = ids.into_iter().enumerate().map(|(index, (name, id))| {
+        row(index == 0)
+            .gap_6()
+            .child(muted(name).flex_1().min_w_0().truncate())
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(MONOSPACE)
+                    .text_size(px(18.))
+                    .child(id),
+            )
+    });
+    let rows: Vec<_> = rows.collect();
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .p_4()
+        .child(mark)
+        .child(
+            div()
+                .mt_4()
+                .text_size(px(20.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_center()
+                .child(title.into()),
+        )
+        .child(muted(detail).max_w(px(520.)).text_center())
+        .when(!rows.is_empty(), |status| {
+            status.child(card().mt_4().min_w(px(380.)).children(rows))
+        })
 }
 
 pub fn badge(text: impl Into<SharedString>) -> Div {
@@ -422,8 +528,7 @@ pub struct MenuItem {
     id: ElementId,
     label: SharedString,
     danger: bool,
-    /// `None` while it cannot be chosen.
-    on_click: Option<OnClick>,
+    on_click: OnClick,
 }
 
 impl MenuItem {
@@ -436,17 +541,12 @@ impl MenuItem {
             id: id.into(),
             label: label.into(),
             danger: false,
-            on_click: Some(Rc::new(on_click)),
+            on_click: Rc::new(on_click),
         }
     }
 
     pub fn danger(mut self) -> Self {
         self.danger = true;
-        self
-    }
-
-    pub fn enabled(mut self, enabled: bool) -> Self {
-        self.on_click.take_if(|_| !enabled);
         self
     }
 }
@@ -477,14 +577,8 @@ pub fn overflow_menu(
         state.items.resize_with(items.len(), || cx.focus_handle());
         (state.open, state.trigger.clone(), state.items.clone())
     });
-    let choices: Vec<_> = items
-        .iter()
-        .zip(&handles)
-        .filter(|(item, _)| item.on_click.is_some())
-        .map(|(_, handle)| handle.clone())
-        .collect();
     let set_open = {
-        let (trigger, first) = (trigger.clone(), choices.first().cloned());
+        let (trigger, first) = (trigger.clone(), handles.first().cloned());
         Rc::new(move |open: bool, window: &mut Window, cx: &mut App| {
             state.update(cx, |state, cx| {
                 state.open = open;
@@ -523,6 +617,7 @@ pub fn overflow_menu(
     }
 
     let on_key = {
+        let choices = handles.clone();
         let set_open = set_open.clone();
         move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
             let count = choices.len();
@@ -565,9 +660,7 @@ pub fn overflow_menu(
                 .text_color(rgb(text))
                 .whitespace_nowrap()
                 .child(div().truncate().child(item.label));
-            let Some(on_click) = item.on_click else {
-                return row.opacity(0.45);
-            };
+            let on_click = item.on_click;
             let set_open = set_open.clone();
             row.track_focus(&handle)
                 .cursor_pointer()
@@ -609,7 +702,6 @@ pub fn overflow_menu(
         .h(window.viewport_size().height)
         .child(backdrop);
     wrapper
-        // Here, because the button keeps the focus if no item can be chosen.
         .on_key_down(on_key)
         .child(deferred(anchored().position(point(px(0.), px(0.))).child(backdrop)).priority(1))
         .child(

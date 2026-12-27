@@ -600,7 +600,6 @@ mod tests {
         };
         host.connect(9, cx);
         assert_eq!(cx.windows().len(), 4);
-        click(page, "sharing-menu", cx);
         click(page, "manage-0", cx);
         assert_eq!(cx.windows().len(), 4);
         assert_eq!(cx.update(|cx| cx.active_window()), Some(first));
@@ -608,7 +607,6 @@ mod tests {
         allowed.input = false;
         let last = host.calls.borrow_mut().pop();
         assert_eq!(last, Some(Call::Permit(7, allowed)));
-        click(page, "sharing-menu", cx);
         click(page, "manage-1", cx);
         assert_eq!(cx.windows().len(), 4);
         assert_eq!(cx.update(|cx| cx.active_window()), Some(second));
@@ -671,7 +669,6 @@ mod tests {
         wait(cx);
         assert_eq!(minimized(), [monitor]);
 
-        click(page, "sharing-menu", cx);
         click(page, "manage-0", cx);
         assert_eq!(cx.update(|cx| cx.active_window()), Some(monitor));
         assert!(minimized().is_empty());

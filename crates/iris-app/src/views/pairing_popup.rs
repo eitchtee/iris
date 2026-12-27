@@ -4,7 +4,7 @@ use gpui::{div, prelude::*, px, Context, Entity, FontWeight, Window};
 
 use crate::host_windows::ProtectedWindow;
 use crate::state::PeerInfo;
-use crate::ui::{self, button, card, navigate_focus, row, title_and_detail, ButtonKind};
+use crate::ui::{self, button, card, navigate_focus, ButtonKind};
 use crate::views::host::HostView;
 
 pub struct PairingPopup {
@@ -52,10 +52,18 @@ impl Render for PairingPopup {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Allow this device to connect?"),
             )
-            .child(card().child(row(true).child(title_and_detail(self.peer.name.clone(), id))))
+            .child(
+                card().p_4().gap_1().child(ui::muted(self.peer.name.clone()).truncate()).child(
+                    div()
+                        .font_family(ui::MONOSPACE)
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(id),
+                ),
+            )
             .child(ui::muted(
-                "Allow it only if the ID matches the one shown on that device. It can then connect \
-                 again without asking.",
+                "Allow it only if that device shows the same ID. It can then connect again without \
+                 asking.",
             ))
             .child(div().flex_1())
             .child(
@@ -70,7 +78,7 @@ impl Render for PairingPopup {
                     // Away from the answers, because it lasts.
                     .child(div().flex_1())
                     .child(
-                        button("decline", "Decline", ButtonKind::Danger, true)
+                        button("decline", "Decline", ButtonKind::Secondary, true)
                             .debug_selector(|| "decline".into())
                             .on_click(cx.listener(|this, _, _, cx| this.decide(false, cx))),
                     )

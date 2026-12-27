@@ -25,7 +25,7 @@ use crate::state::{HostStatus, Store};
 use crate::text_input;
 use crate::toolbar_prefs::ToolbarPrefsStore;
 use crate::tray::{self, Command, Entry, Tray};
-use crate::ui::{button, dot, icon, muted, navigate_focus, theme, window_frame, ButtonKind};
+use crate::ui::{button, dot, icon, navigate_focus, theme, window_frame, ButtonKind};
 use crate::updater;
 use crate::views::camera_monitor::{monitor_title, CameraMonitorView};
 use crate::views::devices::{ConnectRequested, DevicesView, MonitorRequested, SessionTarget};
@@ -223,6 +223,9 @@ impl Render for Failed {
         window_frame().p_8().child(self.0.clone())
     }
 }
+
+/// The sidebar's.
+pub(crate) const RAIL_WIDTH: f32 = 208.;
 
 /// The root of the main window.
 struct MainWindow(Entity<IrisApp>);
@@ -737,7 +740,7 @@ impl IrisApp {
 
     fn rail(&self, cx: &mut Context<Self>) -> Div {
         div()
-            .w(px(208.))
+            .w(px(RAIL_WIDTH))
             .h_full()
             .flex_none()
             .flex()
@@ -767,8 +770,7 @@ impl IrisApp {
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Iris"),
-                    )
-                    .child(muted(concat!("v", env!("CARGO_PKG_VERSION")))),
+                    ),
             )
             .child(self.tab("tab-devices", icons::MONITOR, "Devices", Tab::Devices, cx))
             .child(self.tab("tab-host", icons::SHARE, "Share", Tab::Host, cx))
@@ -794,7 +796,11 @@ impl IrisApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let selected = self.tab == tab;
-        let color = if selected { theme::TEXT } else { theme::MUTED };
+        let color = if selected {
+            theme::ACCENT_BRIGHT
+        } else {
+            theme::MUTED
+        };
         rail_item(id, label)
             .debug_selector(|| id.into())
             .role(Role::Tab)

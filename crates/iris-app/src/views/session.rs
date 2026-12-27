@@ -52,7 +52,7 @@ use crate::toolbar_prefs::{
     fraction, snap_to_border, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore,
 };
 use crate::ui::{
-    badge, banner, button, dot, icon, icon_button, muted, navigate_focus, notice, segment,
+    self, badge, banner, button, dot, icon, icon_button, muted, navigate_focus, notice, segment,
     segments, switch, theme, title_and_detail, with_tooltip, ButtonKind,
 };
 use crate::views::devices::SessionTarget;
@@ -1433,18 +1433,21 @@ impl SessionView {
     // Rendering
 
     fn status(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let mut ids = Vec::new();
         let (title, detail) = match &self.phase {
             Phase::Connecting => (
                 format!("Connecting to {}…", self.target.name),
                 self.target.address.clone(),
             ),
-            Phase::AwaitingApproval { host_name, host_id } => (
-                format!("Approve this device on {host_name}"),
-                format!(
-                    "This device's ID is {}. The host's ID is {host_id}.",
-                    self.env.identity.device_id()
-                ),
-            ),
+            Phase::AwaitingApproval { host_name, host_id } => {
+                let id = self.env.identity.device_id().to_string();
+                ids.push(("This device's ID".into(), id));
+                ids.push((format!("{host_name}'s ID").into(), host_id.clone()));
+                (
+                    format!("Approve this device on {host_name}"),
+                    "The request there must show this device's ID.".into(),
+                )
+            }
             Phase::Ended(reason) => (
                 format!("Not connected to {}", self.target.name),
                 reason.clone(),
@@ -1480,27 +1483,14 @@ impl SessionView {
                 )
                 .on_click(|_, window, _| window.remove_window()),
             );
+        let path = match self.phase {
+            Phase::Ended(_) => Some(icons::UNPLUG),
+            Phase::Live if self.env.decoder.is_none() => Some(icons::MONITOR),
+            _ => None,
+        };
         Some(
-            div()
+            ui::status(path, title, detail, ids)
                 .absolute()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title),
-                )
-                .child(
-                    muted(detail)
-                        .text_size(px(13.))
-                        .max_w(px(520.))
-                        .text_center(),
-                )
                 .when(!self.is_live(), |status| status.child(actions)),
         )
     }

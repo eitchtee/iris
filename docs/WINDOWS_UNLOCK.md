@@ -9,8 +9,7 @@ screens. `IrisHostService` runs the host as `LocalSystem` instead, which may do 
 
 1. In Iris, open **Share**, start sharing, and approve each device that should be able
    to connect.
-2. From the **⋮** menu next to **Stop sharing**, choose **Enable Remote Unlock** and confirm the UAC
-   prompt.
+2. On the same page, turn on **Remote Unlock** and confirm the UAC prompt.
 
 Iris stops sharing, because the service takes over the port, and copies itself to
 `%ProgramFiles%\Iris`. It does not need any other file.
@@ -25,17 +24,17 @@ connect until someone has signed in and opened Iris. Locking Windows, UAC prompt
 window to the tray don't quit Iris, so clients stay connected through them.
 
 **Revoke** in the app also revokes a client in the service and ends its sessions. If the service is
-stopped or can't be reached, the app warns that the client may still connect to it. Then click
-**Disable Remote Unlock** and enable it again, which gives the service the app's list. **Block**, which
+stopped or can't be reached, the app warns that the client may still connect to it. Then turn
+**Remote Unlock** off and on again, which gives the service the app's list. **Block**, which
 also refuses the client from then on without asking, and **Unblock** work the same way.
 
 While the service runs, the app does not share by itself and shows **Sharing via the Remote
 Unlock service**. **Stop sharing** pauses the service until you click **Start sharing** or open Iris again.
 When you start a version of Iris other than the one the service runs, it asks once with a UAC prompt
-to replace it, and takes over the app's identity and paired clients again. If you decline, **Update
-Service** in the **⋮** menu does the same later.
+to replace it, and takes over the app's identity and paired clients again. If you decline, **Update**
+under **Share** does the same later.
 
-**Disable Remote Unlock** removes the service. It keeps `%ProgramData%\Iris` and the
+Turning off **Remote Unlock** removes the service. It keeps `%ProgramData%\Iris` and the
 `SoftwareSASGeneration` policy, which other programs may rely on.
 
 ### From a command line

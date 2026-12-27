@@ -12,7 +12,7 @@ use crate::autostart;
 use crate::state::Store;
 use crate::toolbar_prefs::{CollapsedItems, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore, CENTER};
 use crate::ui::{
-    self, button, card, notice, row, segment, segments, switch_row, theme, ButtonKind,
+    self, button, card, notice, row, segment, segments, setting, switch_row, theme, ButtonKind,
 };
 use crate::updater::{self, Launch, Update};
 
@@ -235,9 +235,11 @@ impl SettingsView {
         let idle = !self.updating;
         let automatic = switch_row(
             "check-for-updates",
-            true,
+            false,
             "Check for updates automatically",
+            None,
             self.check_for_updates,
+            true,
         )
         .debug_selector(|| "check-for-updates".into())
         .on_click(cx.listener(|this, _, _, cx| this.toggle_check_for_updates(cx)));
@@ -266,8 +268,8 @@ impl SettingsView {
                 })
         });
         card()
+            .child(row(true).child(version).child(check).children(install))
             .child(automatic)
-            .child(row(false).child(version).child(check).children(install))
     }
 
     fn session_toolbar(&self, prefs: ToolbarPrefs, cx: &mut Context<Self>) -> Div {
@@ -288,20 +290,17 @@ impl SettingsView {
                     this.change(|prefs| prefs.position = CENTER, cx);
                 }))
         });
-        let position = row(true)
-            .child(div().flex_1().text_size(px(15.)).child("Position"))
-            .children(center)
-            .child(
-                segments()
-                    .id("edges")
-                    .role(Role::RadioGroup)
-                    .aria_label("Position")
-                    .children(edges),
-            );
+        let position = setting(true, "Position", None).children(center).child(
+            segments()
+                .id("edges")
+                .role(Role::RadioGroup)
+                .aria_label("Position")
+                .children(edges),
+        );
         let mut items = prefs.collapsed_items;
         let rows = ITEMS.into_iter().enumerate().map(|(index, (label, item))| {
             let on = *item(&mut items);
-            switch_row(("item", index), index == 0, label, on)
+            switch_row(("item", index), index == 0, label, None, on, true)
                 .debug_selector(|| format!("item-{index}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.change(|prefs| *item(&mut prefs.collapsed_items) = !on, cx);
@@ -327,9 +326,11 @@ impl Render for SettingsView {
         let updates = self.updates(cx);
         let tray = switch_row(
             "close-to-tray",
-            true,
+            false,
             "Close to system tray",
+            Some("Closing the window keeps Iris and sharing running"),
             self.close_to_tray,
+            true,
         )
         .debug_selector(|| "close-to-tray".into())
         .on_click(cx.listener(|this, _, _, cx| this.toggle_close_to_tray(cx)));
@@ -337,23 +338,28 @@ impl Render for SettingsView {
             "start-minimized",
             false,
             "Start minimized to tray",
+            None,
             self.start_minimized,
+            true,
         )
         .debug_selector(|| "start-minimized".into())
         .on_click(cx.listener(|this, _, _, cx| this.toggle_start_minimized(cx)));
         let login = switch_row(
             "start-on-login",
-            false,
+            true,
             "Start on login",
+            None,
             self.start_on_login,
+            true,
         )
         .debug_selector(|| "start-on-login".into())
         .on_click(cx.listener(|this, _, _, cx| this.toggle_start_on_login(cx)));
-        ui::page("Settings")
+        let sections = ui::column()
             .children(self.error.clone().map(|error| notice(error, theme::DANGER)))
-            .child(ui::section("App").child(card().child(tray).child(minimized).child(login)))
+            .child(ui::section("App").child(card().child(login).child(minimized).child(tray)))
             .child(ui::section("Session toolbar").child(toolbar))
-            .child(ui::section("Updates").child(updates))
+            .child(ui::section("Updates").child(updates));
+        ui::page("settings", ui::page_title("Settings")).child(sections)
     }
 }
 

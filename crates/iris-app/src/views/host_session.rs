@@ -58,7 +58,7 @@ impl Render for HostSessionView {
             let switches = switches.map(|(index, (label, permission))| {
                 let on = *permission(&mut allowed);
                 let first = index == 0 || session.camera_monitor;
-                switch_row(("permission", index), first, label, on)
+                switch_row(("permission", index), first, label, None, on, true)
                     .debug_selector(|| format!("permission-{index}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let mut permissions = session.permissions;
@@ -75,11 +75,7 @@ impl Render for HostSessionView {
                     row(true)
                         .child(dot(theme::ONLINE))
                         .child(name)
-                        .child(ui::muted(if session.camera_monitor {
-                            "Camera & Mic"
-                        } else {
-                            "Connected"
-                        })),
+                        .children(session.camera_monitor.then(|| ui::muted("Camera & Mic"))),
                 ),
                 switches,
                 div().flex().justify_end().child(

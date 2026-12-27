@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::icons;
 use crate::integration::{FileRequests, FileSession, FileTransferBridge};
 use crate::text_input::{Submitted, TextInput};
-use crate::ui::{self, banner, button, icon_button, row, theme, ButtonKind};
+use crate::ui::{self, banner, button, icon, icon_button, row, theme, ButtonKind};
 
 pub const WIDTH: f32 = 380.;
 /// How long good news stays. Errors stay until dismissed.
@@ -398,7 +398,7 @@ impl FilesDrawer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let path_input = cx.new(|cx| TextInput::new("Folder", folder_label(""), "", cx));
+        let path_input = cx.new(|cx| TextInput::new("Folder", "Type a path", "", cx));
         let (sender, mut events) = mpsc::unbounded_channel();
         let drawer = Self {
             state: DrawerState {
@@ -760,11 +760,17 @@ impl FilesDrawer {
                 .group("entry")
                 .role(Role::ListItem)
                 .aria_label(entry.name.clone())
+                .when(entry.is_dir, |entry| entry.aria_description("Folder"))
                 .tab_index(0)
                 .h(px(40.))
                 .py_0()
                 .hover(|style| style.bg(rgb(theme::RAISED)))
                 .focus_visible(|style| style.bg(rgb(theme::BORDER)))
+                .child(if entry.is_dir {
+                    icon(icons::FOLDER, 16., theme::ACCENT_BRIGHT)
+                } else {
+                    icon(icons::FILE, 16., theme::FAINT)
+                })
                 .child(
                     div()
                         .flex_1()
@@ -776,7 +782,6 @@ impl FilesDrawer {
             if entry.is_dir {
                 return base
                     .cursor_pointer()
-                    .child(ui::muted("Folder"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_folder(clicked.path.clone(), window, cx)
                     }));

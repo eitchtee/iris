@@ -5,6 +5,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import com.iris.android.data.HostOs
 
@@ -13,6 +14,7 @@ object Palette {
     val Surface = Color(0xFF12151E)
     val Card = Color(0xFF181C27)
     val Border = Color(0xFF242A3A)
+    val BorderStrong = Color(0xFF3A4258)
     val Text = Color(0xFFF3F5FA)
     val Muted = Color(0xFF9AA4BA)
     val Accent = Color(0xFF7C5CFC)
@@ -25,11 +27,14 @@ object Palette {
     val Glass = Color(0xE610131B)
 }
 
-fun tint(os: HostOs?): Color = when (os) {
-    HostOs.MACOS -> Color(0xFF152236)
-    HostOs.WINDOWS -> Color(0xFF132622)
-    null -> Color(0xFF1A182D)
-}
+/** The screen on the card of a device that is online, from its top left to its bottom right. */
+fun glow(os: HostOs?): Brush = Brush.linearGradient(
+    when (os) {
+        HostOs.MACOS -> listOf(Color(0xFF35598F), Color(0xFF16233A))
+        HostOs.WINDOWS -> listOf(Color(0xFF25705C), Color(0xFF122B25))
+        null -> listOf(Color(0xFF5243A8), Color(0xFF1E1A3A))
+    },
+)
 
 private val Colors = darkColorScheme(
     primary = Palette.Accent,

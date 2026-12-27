@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -85,6 +86,14 @@ fun CameraMonitorScreen(model: IrisViewModel, monitor: CameraMonitor) {
                         selected = camera.id !in state.off,
                         onClick = { monitor.toggleCamera(camera.id) },
                         label = { Text(camera.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = if (camera.id in state.off) null else ({
+                            Icon(painterResource(R.drawable.ic_check), null, Modifier.size(18.dp))
+                        }),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = Palette.Card,
+                            selectedLabelColor = Palette.Text,
+                            selectedLeadingIconColor = Palette.Text,
+                        ),
                     )
                 }
             }
@@ -149,7 +158,7 @@ private fun MicrophoneButton(state: CameraMonitorState, onClick: () -> Unit, mod
         state.heardAt == null -> "Host Mic: no sound yet" to Palette.Warning
         else -> "Host Mic: live" to Palette.Online
     }
-    val colors = if (state.listening) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors()
+    val colors = ButtonDefaults.buttonColors(containerColor = Palette.Card, contentColor = Palette.Text)
     Button(onClick, modifier, colors = colors) {
         Icon(painterResource(R.drawable.ic_mic), null)
         Text(text, Modifier.padding(horizontal = 8.dp), maxLines = 1)
