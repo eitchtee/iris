@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
@@ -77,7 +78,9 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
         if (state.phase == Phase.Live) leaving = true else model.endSession()
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black).imePadding()) {
+    // Without the keyboard, or the host's display would change whenever it opens.
+    val measured = Modifier.fillMaxSize().onSizeChanged { session.resize(it.width, it.height) }
+    Box(measured.background(Color.Black).imePadding()) {
         AndroidView(
             factory = { RemoteView(it, session).also { created -> view = created } },
             modifier = if (gamepad) Modifier.fillMaxSize().besideGamepad { view } else Modifier.fillMaxSize(),

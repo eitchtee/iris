@@ -121,6 +121,7 @@ Unknown bits are ignored.
 | 17 | `GAMEPAD` (see [Gamepads](#gamepads)) |
 | 18 | `TARGET_FPS` (see [Frame rate](#frame-rate)) |
 | 19 | `HOST_ACTIONS` (see [Host actions](#host-actions)) |
+| 21 | `MATCH_RESOLUTION` (see [Matching the client's resolution](#matching-the-clients-resolution)) |
 
 ## Binary frames
 
@@ -326,6 +327,23 @@ session that sent it, and stays on across display switches.
 
 A new choice starts a new generation. No host sends more pictures than its display shows. Above 60, the
 highest bitrate grows with the square root of the frame rate.
+
+### Matching the client's resolution
+
+`set_preferred_resolution` has a `width` and a `height`: how many pixels the client has for the video.
+The host changes the streamed display to the mode that is closest, going by its shape first, then its
+size and then its refresh rate. It never picks one below 800x600, and changes nothing if the size of the
+display is the closest already. With `0` and `0`, with which sessions start, the display has its own
+resolution. Older hosts don't know the message and hang up, so clients send it only to hosts that set
+`MATCH_RESOLUTION`. Clients send it again when their size changes, but not while it is still changing.
+
+It applies to whichever display the session streams. When that changes, the display before gets its own
+resolution back first. It also gets it back when the session ends, and while the host's user has turned
+off input for the session. If several sessions ask for the same display, the last one to ask decides, and
+the display gets its own resolution back after the last of them.
+
+The change is never saved in the host's settings. A new resolution is a new geometry, so the host sends
+`display_list` and `display_changed` as it does for any other.
 
 ### Host actions
 

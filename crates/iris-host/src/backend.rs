@@ -1,6 +1,7 @@
 //! The seam between the server and the machine it runs on.
 
 use std::{
+    any::Any,
     sync::{mpsc, OnceLock},
     thread,
     time::{Duration, Instant},
@@ -16,6 +17,7 @@ use iris_proto::{
 };
 use iris_voxl::{
     clipboard, cursor_shape,
+    display_mode::DisplayModeGuard,
     encoder_trait::{hevc_encode_available, FrameFormat},
     follow::{sample_focus_displays, FocusSample},
     gamepad::{create_gamepad_injector, gamepad_available, GamepadInjector, RumbleEvent},
@@ -32,7 +34,8 @@ use tokio::sync::{mpsc as async_mpsc, watch};
 /// What sessions do to the host machine. Sessions share one backend.
 ///
 /// Every method except [`open_display`](Self::open_display) and [`gamepads`](Self::gamepads) is
-/// called from async code, so it must return quickly.
+/// called from async code, so it must return quickly. [`match_resolution`](Self::match_resolution)
+/// may take a second, which is rare enough.
 pub trait HostBackend: Send + Sync {
     /// The features this backend makes work, on top of those the server provides itself.
     fn capabilities(&self) -> Capabilities {
@@ -46,6 +49,17 @@ pub trait HostBackend: Send + Sync {
 
     /// Starts capturing a display. Runs on the thread that will use the source.
     fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String>;
+
+    /// Changes `display` to the resolution that is closest to `width`x`height` pixels. It gets its
+    /// own one back once all that this returned for it is dropped. `None` if nothing had to change.
+    fn match_resolution(
+        &self,
+        _display: &DisplayInfo,
+        _width: u32,
+        _height: u32,
+    ) -> Result<Option<Box<dyn Any + Send>>, String> {
+        Err("this host cannot change resolutions".into())
+    }
 
     /// Which of `displays` have the cursor and the active window now.
     fn focus(&self, _displays: &[DisplayInfo]) -> FocusSample {
@@ -235,7 +249,10 @@ impl HostBackend for LiveHostBackend {
             all = all | Capabilities::HEVC;
         }
         if cfg!(any(windows, target_os = "macos")) {
-            all = all | Capabilities::CURSOR_SHAPE | Capabilities::STREAM_QUALITY;
+            all = all
+                | Capabilities::CURSOR_SHAPE
+                | Capabilities::STREAM_QUALITY
+                | Capabilities::MATCH_RESOLUTION;
         }
         // Not kept, so that the driver can be installed while the host runs.
         if gamepad_available() {
@@ -250,6 +267,16 @@ impl HostBackend for LiveHostBackend {
 
     fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
         Ok(Box::new(ScreenCapturer::new(&display.id)?))
+    }
+
+    fn match_resolution(
+        &self,
+        display: &DisplayInfo,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<Box<dyn Any + Send>>, String> {
+        let guard = DisplayModeGuard::acquire(&display.id, width, height)?;
+        Ok(guard.map(|guard| Box::new(guard) as _))
     }
 
     fn focus(&self, displays: &[DisplayInfo]) -> FocusSample {

@@ -106,6 +106,15 @@ class SessionController(
     private var gameModeFollows = false
     private var hostGrabbed = false
     private var wantedDisplay: String? = null
+    private var width = 0
+    private var height = 0
+
+    /** Tells the host the size of the screen, or that it no longer matters. */
+    private val sendResolution = Runnable {
+        val on = state.value.prefs.matchResolution
+        if (!on) control(SessionControl.SetPreferredResolution(0, 0))
+        else if (width > 0 && height > 0) control(SessionControl.SetPreferredResolution(width, height))
+    }
 
     private val live get() = state.value.phase == Phase.Live
 
@@ -212,6 +221,8 @@ class SessionController(
             control(SessionControl.SetStreamQuality(prefs.streamQuality))
         }
         if (prefs.targetFps != DEFAULT_TARGET_FPS) control(SessionControl.SetTargetFps(prefs.targetFps))
+        // Later, so that the display that was chosen last comes first and no other one changes.
+        matchResolutionSoon()
         // A host that was saved under another address can have another preference than at the start.
         control(SessionControl.SetMediaTransport(prefs.mediaTransport))
         if (prefs.keepHostAwake) control(SessionControl.SetKeepHostAwake(true))
@@ -222,6 +233,19 @@ class SessionController(
         audio.muted = prefs.audioMuted
         keys.swapCtrlMeta = prefs.swapCtrlMeta
         wantedDisplay = prefs.displayId
+    }
+
+    /** The size of the screen in pixels. */
+    fun resize(width: Int, height: Int) {
+        if (width == this.width && height == this.height) return
+        this.width = width
+        this.height = height
+        if (live) matchResolutionSoon()
+    }
+
+    private fun matchResolutionSoon() {
+        main.removeCallbacks(sendResolution)
+        if (state.value.prefs.matchResolution) main.postDelayed(sendResolution, RESIZE_WAIT_MS)
     }
 
     private fun codecFor(pref: VideoCodecPref) =
@@ -298,6 +322,10 @@ class SessionController(
         if (new.videoCodec != old.videoCodec) sendCodec(new.videoCodec)
         if (new.streamQuality != old.streamQuality) control(SessionControl.SetStreamQuality(new.streamQuality))
         if (new.targetFps != old.targetFps) control(SessionControl.SetTargetFps(new.targetFps))
+        if (new.matchResolution != old.matchResolution) {
+            main.removeCallbacks(sendResolution)
+            sendResolution.run()
+        }
         if (new.mediaTransport != old.mediaTransport) {
             mutableState.update { it.copy(problem = null) }
             control(SessionControl.SetMediaTransport(new.mediaTransport))
@@ -334,6 +362,7 @@ class SessionController(
     fun close() {
         if (closed) return
         closed = true
+        main.removeCallbacks(sendResolution)
         gamepads.close()
         IrisCore.disconnectSession()
         clipboard.stop()
@@ -341,6 +370,9 @@ class SessionController(
         decoder.release()
     }
 }
+
+/** How long the size has to stay before the host's display follows it. */
+private const val RESIZE_WAIT_MS = 400L
 
 fun touchModeFor(prefs: HostSessionPrefs, setting: TouchMode?, tablet: Boolean): TouchMode =
     prefs.touchMode ?: setting ?: if (tablet) TouchMode.DIRECT else TouchMode.TRACKPAD

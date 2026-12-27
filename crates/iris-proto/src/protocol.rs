@@ -54,6 +54,9 @@ impl Capabilities {
     pub const TARGET_FPS: Self = Self(1 << 18);
     /// The host takes [`ControlMessage::HostAction`].
     pub const HOST_ACTIONS: Self = Self(1 << 19);
+    /// The host can change the resolution of its displays, for clients that ask with
+    /// [`ControlMessage::SetPreferredResolution`].
+    pub const MATCH_RESOLUTION: Self = Self(1 << 21);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -159,6 +162,13 @@ pub enum ControlMessage {
     /// [`Capabilities::TARGET_FPS`].
     SetTargetFps {
         fps: u32,
+    },
+    /// The size in pixels that the client shows the video at. While the session lasts, the streamed
+    /// display has the resolution that is closest to it. `0` and `0` give the display its own one
+    /// back. Only for hosts with [`Capabilities::MATCH_RESOLUTION`].
+    SetPreferredResolution {
+        width: u32,
+        height: u32,
     },
 
     SetInputMode {
@@ -589,6 +599,13 @@ mod tests {
             (
                 ControlMessage::SetTargetFps { fps: 120 },
                 json!({"type": "set_target_fps", "fps": 120}),
+            ),
+            (
+                ControlMessage::SetPreferredResolution {
+                    width: 2560,
+                    height: 1600,
+                },
+                json!({"type": "set_preferred_resolution", "width": 2560, "height": 1600}),
             ),
             (
                 ControlMessage::HostAction {

@@ -76,6 +76,11 @@ fun SessionOptions(
                 session.change { old -> old.copy(targetFps = it) }
             }
         }
+        if (state.has(Capabilities.MATCH_RESOLUTION)) {
+            Option("Match screen resolution", prefs.matchResolution) {
+                session.change { old -> old.copy(matchResolution = it) }
+            }
+        }
         Choice("Transport", MediaTransportPref.entries, prefs.mediaTransport, MediaTransportPref::label, {
             state.has(Capabilities.QUIC_MEDIA)
         }) { session.change { old -> old.copy(mediaTransport = it) } }

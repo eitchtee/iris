@@ -96,6 +96,10 @@ enum Control {
     SetTargetFps {
         fps: u32,
     },
+    SetPreferredResolution {
+        width: u32,
+        height: u32,
+    },
     HostAction {
         action: HostAction,
     },
@@ -133,6 +137,9 @@ pub fn parse_control(json: &str) -> Result<Request, String> {
         Control::SetInputMode { mode } => ClientCommand::SetInputMode(mode),
         Control::SetKeepHostAwake { enabled } => ClientCommand::SetKeepHostAwake(enabled),
         Control::SetTargetFps { fps } => ClientCommand::SetTargetFps(fps),
+        Control::SetPreferredResolution { width, height } => {
+            ClientCommand::SetPreferredResolution { width, height }
+        }
         Control::HostAction { action } => ClientCommand::HostAction(action),
         Control::SetHostAudioMute { muted } => ClientCommand::SetHostAudioMute(muted),
         Control::SetShowHostCursor { show } => ClientCommand::SetShowHostCursor(show),
@@ -372,6 +379,13 @@ mod tests {
             (
                 json!({"type": "setTargetFps", "fps": 90}),
                 ClientCommand::SetTargetFps(90),
+            ),
+            (
+                json!({"type": "setPreferredResolution", "width": 2960, "height": 1848}),
+                ClientCommand::SetPreferredResolution {
+                    width: 2960,
+                    height: 1848,
+                },
             ),
             (
                 json!({"type": "hostAction", "action": "task_manager"}),

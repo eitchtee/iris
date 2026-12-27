@@ -70,7 +70,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::KEEP_AWAKE.0
         | Capabilities::GAMEPAD.0
         | Capabilities::TARGET_FPS.0
-        | Capabilities::HOST_ACTIONS.0,
+        | Capabilities::HOST_ACTIONS.0
+        | Capabilities::MATCH_RESOLUTION.0,
 );
 
 #[derive(Debug, Clone)]
@@ -174,6 +175,12 @@ pub enum ClientCommand {
     SetKeepHostAwake(bool),
     /// Not sent to hosts without [`Capabilities::TARGET_FPS`].
     SetTargetFps(u32),
+    /// The pixels there are for the video, which the host's display is to match, or 0 and 0 for its
+    /// own resolution. Not sent to hosts without [`Capabilities::MATCH_RESOLUTION`].
+    SetPreferredResolution {
+        width: u32,
+        height: u32,
+    },
     /// Not sent to hosts without [`Capabilities::HOST_ACTIONS`].
     HostAction(HostAction),
     SendClipboard(ClipboardUpdate),
@@ -302,6 +309,7 @@ struct Choices {
     stream_quality: Option<StreamQuality>,
     keep_host_awake: Option<bool>,
     target_fps: Option<u32>,
+    preferred_resolution: Option<(u32, u32)>,
     /// Followed by [`quic::run`].
     media_transport: watch::Sender<MediaTransportPref>,
 }
@@ -318,6 +326,9 @@ impl Choices {
             ClientCommand::SetStreamQuality(quality) => self.stream_quality = Some(*quality),
             ClientCommand::SetKeepHostAwake(on) => self.keep_host_awake = Some(*on),
             ClientCommand::SetTargetFps(fps) => self.target_fps = Some(*fps),
+            ClientCommand::SetPreferredResolution { width, height } => {
+                self.preferred_resolution = Some((*width, *height));
+            }
             ClientCommand::SetMediaTransport(pref) => {
                 self.media_transport.send_replace(*pref);
             }
@@ -335,6 +346,9 @@ impl Choices {
         let quality = self.stream_quality.map(ClientCommand::SetStreamQuality);
         let awake = self.keep_host_awake.map(ClientCommand::SetKeepHostAwake);
         let fps = self.target_fps.map(ClientCommand::SetTargetFps);
+        let resolution = self.preferred_resolution;
+        let resolution = resolution
+            .map(|(width, height)| ClientCommand::SetPreferredResolution { width, height });
         display
             .into_iter()
             .chain(follow)
@@ -345,6 +359,7 @@ impl Choices {
             .chain(quality)
             .chain(awake)
             .chain(fps)
+            .chain(resolution)
     }
 }
 
@@ -771,6 +786,9 @@ fn understands(host: Capabilities, command: &ClientCommand) -> bool {
         ClientCommand::SetStreamQuality(_) => host.contains(Capabilities::STREAM_QUALITY),
         ClientCommand::SetKeepHostAwake(_) => host.contains(Capabilities::KEEP_AWAKE),
         ClientCommand::SetTargetFps(_) => host.contains(Capabilities::TARGET_FPS),
+        ClientCommand::SetPreferredResolution { .. } => {
+            host.contains(Capabilities::MATCH_RESOLUTION)
+        }
         ClientCommand::HostAction(_) => host.contains(Capabilities::HOST_ACTIONS),
         ClientCommand::SendGamepad { .. } => host.contains(Capabilities::GAMEPAD),
         _ => true,
@@ -861,6 +879,9 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SetStreamQuality(quality) => ControlMessage::SetStreamQuality { quality },
         ClientCommand::SetKeepHostAwake(enabled) => ControlMessage::SetKeepHostAwake { enabled },
         ClientCommand::SetTargetFps(fps) => ControlMessage::SetTargetFps { fps },
+        ClientCommand::SetPreferredResolution { width, height } => {
+            ControlMessage::SetPreferredResolution { width, height }
+        }
         ClientCommand::HostAction(action) => ControlMessage::HostAction { action },
         ClientCommand::SetMediaTransport(pref) => ControlMessage::SetMediaTransport {
             transport: match pref {
@@ -1483,6 +1504,8 @@ mod tests {
         };
         let awake = ControlMessage::SetKeepHostAwake { enabled: true };
         let fast = ControlMessage::SetTargetFps { fps: 120 };
+        let (width, height) = (2560, 1600);
+        let matching = ControlMessage::SetPreferredResolution { width, height };
         let action = HostAction::Lock;
         let lock = ControlMessage::HostAction { action };
         let keyframe = ControlMessage::RequestKeyframe;
@@ -1492,6 +1515,7 @@ mod tests {
         client.send(ClientCommand::SetStreamQuality(StreamQuality::Sharp));
         client.send(ClientCommand::SetKeepHostAwake(true));
         client.send(ClientCommand::SetTargetFps(120));
+        client.send(ClientCommand::SetPreferredResolution { width, height });
         client.send(ClientCommand::HostAction(action));
         let tcp = ClientCommand::SetMediaTransport(MediaTransportPref::Tcp);
         client.send(tcp);
@@ -1505,6 +1529,10 @@ mod tests {
             (old | Capabilities::STREAM_QUALITY, vec![&sharp, &keyframe]),
             (old | Capabilities::KEEP_AWAKE, vec![&awake, &keyframe]),
             (old | Capabilities::TARGET_FPS, vec![&fast, &keyframe]),
+            (
+                old | Capabilities::MATCH_RESOLUTION,
+                vec![&matching, &keyframe],
+            ),
             // Only the one from now, because actions aren't repeated.
             (old | Capabilities::HOST_ACTIONS, vec![&lock, &keyframe]),
             (old, vec![&keyframe]),

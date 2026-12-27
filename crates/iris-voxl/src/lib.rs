@@ -25,6 +25,7 @@ pub mod corners;
 pub mod cursor_shape;
 #[cfg(target_os = "linux")]
 pub mod desktop;
+pub mod display_mode;
 pub mod displays;
 #[cfg(feature = "x264")]
 pub mod encoder;

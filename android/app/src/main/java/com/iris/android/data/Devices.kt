@@ -75,6 +75,8 @@ data class HostSessionPrefs(
     val virtualGamepadScale: Float = 1f,
     /** One of [TARGET_FPS]. */
     val targetFps: Int = DEFAULT_TARGET_FPS,
+    /** Has the host's display take the resolution closest to this screen while connected. */
+    val matchResolution: Boolean = false,
 )
 
 /** The frame rates that hosts know. */

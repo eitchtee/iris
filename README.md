@@ -39,6 +39,7 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | **Codec** | `Auto`, `H.264` or `HEVC` for each host. HEVC needs hardware for it on both computers |
 | **Sharpness** | `Balanced`, `Sharp` or `Native` for each host, from fastest to full resolution |
 | **Frame rate** | At most 30, 60, 90 or 120 pictures a second for each host |
+| **Match client resolution** | For each host, gives its display the resolution closest to your window or screen, without black bars. The display gets its own back when you turn this off, switch displays or disconnect |
 | **Transport** | Video, sound and mouse movement use QUIC (UDP) where the network allows it, and fall back to TCP. Both use the same port number, 7890 by default. Choose `Auto`, `QUIC` or `TCP` for each host |
 | **Multiple monitors** | Switch between the host's displays during a session, or let the stream follow the cursor or the active window |
 

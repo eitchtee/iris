@@ -71,6 +71,10 @@ sealed interface SessionControl {
     @Serializable @SerialName("setTargetFps")
     data class SetTargetFps(val fps: Int) : SessionControl
 
+    /** Without a size, the host's display gets its own resolution back. */
+    @Serializable @SerialName("setPreferredResolution")
+    data class SetPreferredResolution(val width: Int, val height: Int) : SessionControl
+
     @Serializable @SerialName("hostAction")
     data class Run(val action: HostAction) : SessionControl
 
@@ -219,4 +223,5 @@ object Capabilities {
     const val GAMEPAD = 1 shl 17
     const val TARGET_FPS = 1 shl 18
     const val HOST_ACTIONS = 1 shl 19
+    const val MATCH_RESOLUTION = 1 shl 21
 }

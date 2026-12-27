@@ -62,6 +62,9 @@ const EVENT_BUFFER: usize = 64;
 const KEYFRAME_WAIT: Duration = Duration::from_secs(1);
 const MAX_KEYFRAME_WAIT: Duration = Duration::from_secs(30);
 const TOAST_TIME: Duration = Duration::from_secs(4);
+/// How long the size has to stay before the host's display follows it. Also lets the display that was
+/// chosen last come first, so that no other one changes.
+const RESIZE_WAIT: Duration = Duration::from_millis(400);
 /// Between the ends of a border and the toolbar.
 const TOOLBAR_MARGIN: f32 = 12.0;
 const LINES_PER_NOTCH: f32 = 3.0;
@@ -160,6 +163,10 @@ pub struct SessionView {
     gamepads: SessionGamepads,
     /// Says what the escape chord released, until its timer ends.
     release_toast: Option<(String, Task<()>)>,
+    /// How many pixels there are for the remote screen.
+    pixels: (u32, u32),
+    /// Will tell the host about them.
+    resize: Option<Task<()>>,
     keys: KeyForwarder,
     /// Whether the window gets no key that the capture has sent, as on macOS. On Windows, one that
     /// the capture was too slow for can come twice.
@@ -268,6 +275,8 @@ impl SessionView {
             capture_failure: None,
             gamepads: connection.gamepads,
             release_toast: None,
+            pixels: (0, 0),
+            resize: None,
             keys: KeyForwarder::default(),
             capture_hides_keys: cfg!(target_os = "macos"),
             composing: String::new(),
@@ -403,6 +412,7 @@ impl SessionView {
             });
         if first {
             self.restore_prefs();
+            self.match_resolution_soon(cx);
         }
         self.sync_keep_awake();
         // Otherwise the client tells once it has tried.
@@ -1087,6 +1097,57 @@ impl SessionView {
         cx.notify();
     }
 
+    /// Whether the host's display is to have the resolution closest to this window.
+    fn matches_resolution(&self) -> bool {
+        self.hud
+            .capabilities
+            .contains(Capabilities::MATCH_RESOLUTION)
+            && self.prefs.as_ref().is_some_and(|p| p.match_resolution)
+    }
+
+    fn toggle_match_resolution(&mut self, cx: &mut Context<Self>) {
+        self.change_prefs(|prefs| prefs.match_resolution = !prefs.match_resolution);
+        self.resize = None;
+        if self.matches_resolution() {
+            self.send_resolution();
+        } else {
+            self.client.send(ClientCommand::SetPreferredResolution {
+                width: 0,
+                height: 0,
+            });
+        }
+        cx.notify();
+    }
+
+    fn send_resolution(&self) {
+        let (width, height) = self.pixels;
+        // Nothing has been drawn yet, or there is no room. The host would take it as an end.
+        if width > 0 && height > 0 {
+            self.client
+                .send(ClientCommand::SetPreferredResolution { width, height });
+        }
+    }
+
+    /// Tells the host the size once it has stayed the same for a moment.
+    fn match_resolution_soon(&mut self, cx: &mut Context<Self>) {
+        if !self.matches_resolution() {
+            return;
+        }
+        self.resize = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESIZE_WAIT).await;
+            let _ = this.update(cx, |this, _| this.send_resolution());
+        }));
+    }
+
+    fn set_screen_area(&mut self, area: Rect, scale: f32, cx: &mut Context<Self>) {
+        let pixels = |side: f32| (side * scale).round() as u32;
+        let pixels = (pixels(area.width), pixels(area.height));
+        self.screen_area = area;
+        if std::mem::replace(&mut self.pixels, pixels) != pixels {
+            self.match_resolution_soon(cx);
+        }
+    }
+
     fn host_action(&mut self, action: HostAction, window: &mut Window, cx: &mut Context<Self>) {
         self.client.send(ClientCommand::HostAction(action));
         self.hud.open_menu = None;
@@ -1301,8 +1362,9 @@ impl SessionView {
             {
                 let view = view.clone();
                 move |bounds, window, cx| {
-                    let rect = view.update(cx, |this, _| {
-                        this.screen_area = to_rect(bounds);
+                    let scale = window.scale_factor();
+                    let rect = view.update(cx, |this, cx| {
+                        this.set_screen_area(to_rect(bounds), scale, cx);
                         this.picture_rect()
                     });
                     rect.map(|rect| window.insert_hitbox(to_bounds(rect), HitboxBehavior::Normal))
@@ -1917,6 +1979,17 @@ impl SessionView {
         }
         if has(Capabilities::TARGET_FPS) {
             items.push(self.frame_rate_row(cx).into_any_element());
+        }
+        if has(Capabilities::MATCH_RESOLUTION) {
+            items.push(
+                check_row(
+                    "match-resolution",
+                    "Match client resolution",
+                    self.matches_resolution(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_match_resolution(cx)))
+                .into_any_element(),
+            );
         }
         items.push(
             check_row("view-only", "View-only mode", hud.view_only)
@@ -3508,6 +3581,7 @@ mod tests {
             view.set_media_transport(MediaTransportPref::Tcp, cx);
             view.set_stream_quality(StreamQuality::Sharp, cx);
             view.set_target_fps(120, cx);
+            view.toggle_match_resolution(cx);
             view.toggle_keep_client_awake(cx);
             view.toggle_keep_host_awake(cx);
             view.toggle_stats(cx);
@@ -3538,6 +3612,7 @@ mod tests {
             keep_host_awake: false,
             show_stats: true,
             target_fps: 120,
+            match_resolution: true,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
         // The escape chord is not a choice for the next session.
@@ -3597,6 +3672,60 @@ mod tests {
         // This window never was fullscreen.
         gone.fullscreen = false;
         assert_eq!(store.load_host_prefs("desk:7890"), gone);
+    }
+
+    #[gpui::test]
+    fn the_host_hears_the_size_of_the_window_once_it_stays(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        // Not saved, because there is no such host, but kept while the view exists.
+        connect_with(&view, Capabilities::MATCH_RESOLUTION, cx);
+        let scale = cx.update(|window, _| window.scale_factor());
+        let pixels = |width: f32, height: f32| ClientCommand::SetPreferredResolution {
+            width: (width * scale) as u32,
+            height: (height * scale) as u32,
+        };
+        let mut sent = || {
+            let mut sent = commands(&mut receiver);
+            sent.retain(|c| matches!(c, ClientCommand::SetPreferredResolution { .. }));
+            sent
+        };
+        let resize = |width, height, cx: &mut VisualTestContext| {
+            cx.simulate_resize(gpui::size(px(width), px(height)));
+            cx.run_until_parked();
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(RESIZE_WAIT);
+            cx.run_until_parked();
+        };
+        // Off at first.
+        resize(900., 600., cx);
+        wait(cx);
+        assert_eq!(sent(), []);
+
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            cx.notify();
+        });
+        click("input-menu", cx);
+        click("match-resolution", cx);
+        assert_eq!(sent(), [pixels(900., 600.)]);
+        for width in [1000., 1100., 1200.] {
+            resize(width, 700., cx);
+            cx.executor().advance_clock(RESIZE_WAIT / 2);
+        }
+        assert_eq!(sent(), []);
+        wait(cx);
+        assert_eq!(sent(), [pixels(1200., 700.)]);
+
+        // Turned off before a new size has reached the host.
+        resize(900., 600., cx);
+        view.update(cx, |view, cx| view.toggle_match_resolution(cx));
+        wait(cx);
+        assert_eq!(sent(), [pixels(0., 0.)]);
+
+        connect_with(&view, Capabilities::default(), cx);
+        assert!(cx.debug_bounds("keep-client-awake").is_some());
+        assert!(cx.debug_bounds("match-resolution").is_none());
     }
 
     #[gpui::test]

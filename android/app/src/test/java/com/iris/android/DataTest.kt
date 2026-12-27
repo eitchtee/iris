@@ -18,6 +18,7 @@ import com.iris.android.session.codecConfig
 import com.iris.android.session.nalUnits
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -119,7 +120,8 @@ class DataTest {
         assertEquals("Desk", Store(folder.root).devices.value.value.single().name)
         assertEquals(1f, store.devices.value.value.single().prefs.pointerSensitivity)
         assertEquals(60, store.devices.value.value.single().prefs.targetFps)
-        val prefs = HostSessionPrefs(pointerSensitivity = 2.5f, showStats = true, targetFps = 120)
+        assertFalse(store.devices.value.value.single().prefs.matchResolution)
+        val prefs = HostSessionPrefs(pointerSensitivity = 2.5f, showStats = true, targetFps = 120, matchResolution = true)
         store.updateDevice("a") { it.copy(prefs = prefs) }
         assertEquals(prefs, Store(folder.root).devices.value.value.single().prefs)
 
@@ -136,6 +138,8 @@ class DataTest {
         assertEquals("""{"type":"setVideoCodec","codec":"hevc"}""", encode(SessionControl.SetVideoCodec(VideoCodec.HEVC)))
         assertEquals("""{"type":"sendSas"}""", encode(SessionControl.SendSas))
         assertEquals("""{"type":"setTargetFps","fps":90}""", encode(SessionControl.SetTargetFps(90)))
+        val resolution = SessionControl.SetPreferredResolution(2960, 1848)
+        assertEquals("""{"type":"setPreferredResolution","width":2960,"height":1848}""", encode(resolution))
         val action = SessionControl.Run(HostAction.TASK_MANAGER)
         assertEquals("""{"type":"hostAction","action":"task_manager"}""", encode(action))
 

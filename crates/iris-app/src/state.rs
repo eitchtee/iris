@@ -192,6 +192,9 @@ pub struct HostSessionPrefs {
     /// One of [`TARGET_FPS`](iris_proto::protocol::TARGET_FPS).
     #[serde(default = "default_target_fps")]
     pub target_fps: u32,
+    /// Has the host's display take the resolution closest to this window while connected.
+    #[serde(default)]
+    pub match_resolution: bool,
 }
 
 fn default_target_fps() -> u32 {
@@ -218,6 +221,7 @@ impl Default for HostSessionPrefs {
             keep_host_awake: true,
             show_stats: false,
             target_fps: DEFAULT_TARGET_FPS,
+            match_resolution: false,
         }
     }
 }
@@ -1207,6 +1211,7 @@ mod tests {
         assert!(expected.keep_client_awake && expected.keep_host_awake);
         assert!(!expected.show_stats);
         assert_eq!(expected.target_fps, 60);
+        assert!(!expected.match_resolution);
     }
 
     #[test]
@@ -1262,6 +1267,7 @@ mod tests {
             keep_host_awake: false,
             show_stats: true,
             target_fps: 120,
+            match_resolution: true,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();
         assert_eq!(store.load_host_prefs("a:1"), prefs);

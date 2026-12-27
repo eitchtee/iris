@@ -2,6 +2,7 @@
 //! `docs/PROTOCOL.md` is the specification.
 
 use std::{
+    any::Any,
     future::pending,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -341,7 +342,7 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
                 Some(frame) = quic_inputs.recv() => session.receive(Message::Binary(frame))?,
                 changed = allowed.changed() => {
                     changed.map_err(|_| "disconnected by the user")?;
-                    session.permissions_changed();
+                    session.permissions_changed()?;
                 }
                 _ = tick.tick() => {
                     if heard.elapsed() > SILENCE_TIMEOUT {
@@ -513,6 +514,10 @@ struct Session {
     codec: VideoCodec,
     quality: StreamQuality,
     target_fps: u32,
+    /// What the client has pixels for, if the display is to match it.
+    preferred_resolution: Option<(u32, u32)>,
+    /// Gives the active display its own resolution back when it is dropped.
+    display_mode: Option<Box<dyn Any + Send>>,
     follow: FollowController,
     mouse_grab: MouseGrabDetector,
     cursor_shape: CursorShapeTracker,
@@ -599,6 +604,8 @@ impl Session {
             codec: VideoCodec::H264,
             quality: StreamQuality::default(),
             target_fps: DEFAULT_TARGET_FPS,
+            preferred_resolution: None,
+            display_mode: None,
             follow: FollowController::default(),
             mouse_grab: MouseGrabDetector::default(),
             cursor_shape: CursorShapeTracker::default(),
@@ -664,20 +671,7 @@ impl Session {
             self.send_desktop_state(state)?;
         }
 
-        // Displays often can't be listed for a moment while they are being rearranged.
-        if let Ok(displays) = self.host.backend.displays() {
-            if displays != self.displays {
-                self.displays = displays;
-                self.send_displays()?;
-                if !self
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| self.displays.contains(a))
-                {
-                    self.restart_stream()?;
-                }
-            }
-        }
+        self.follow_displays()?;
 
         let stopped = self
             .stream
@@ -687,6 +681,44 @@ impl Session {
             self.restart_stream()?;
         }
         Ok(())
+    }
+
+    /// Tells the client if the displays have changed.
+    fn update_displays(&mut self) -> Result<(), Ended> {
+        // Displays often can't be listed for a moment while they are being rearranged.
+        match self.host.backend.displays() {
+            Ok(displays) if displays != self.displays => {
+                self.displays = displays;
+                self.send_displays()
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Streams the active display again if it has changed.
+    fn follow_displays(&mut self) -> Result<(), Ended> {
+        self.update_displays()?;
+        match &self.active {
+            Some(active) if self.displays.contains(active) => Ok(()),
+            None if self.displays.is_empty() => Ok(()),
+            _ => self.restart_stream(),
+        }
+    }
+
+    /// Gives the active display the resolution that the client would like, or its own one back.
+    fn match_resolution(&mut self) {
+        let wanted = self.preferred_resolution;
+        let wanted = wanted.filter(|_| self.allowed.borrow().input);
+        let (Some((width, height)), Some(display)) = (wanted, &self.active) else {
+            self.display_mode = None;
+            return;
+        };
+        let backend = &self.host.backend;
+        match backend.match_resolution(display, width, height) {
+            // The one before is dropped after the new one exists, so nothing is undone in between.
+            Ok(mode) => self.display_mode = mode,
+            Err(e) => log::warn!("cannot match {width}x{height}: {e}"),
+        }
     }
 
     fn follow(&mut self) -> Result<(), Ended> {
@@ -739,7 +771,19 @@ impl Session {
         }
     }
 
-    fn stream(&mut self, display: Option<DisplayInfo>) -> Result<(), Ended> {
+    fn stream(&mut self, mut display: Option<DisplayInfo>) -> Result<(), Ended> {
+        let id = display.as_ref().map(|d| d.id.clone());
+        if self.active.as_ref().map(|a| &a.id) != id.as_ref() {
+            // First, so that the display before is never left with the client's resolution.
+            self.display_mode = None;
+            if self.preferred_resolution.is_some() {
+                self.active = display.clone();
+                self.match_resolution();
+                self.update_displays()?;
+                let now = self.displays.iter().find(|d| Some(&d.id) == id.as_ref());
+                display = now.cloned().or(display);
+            }
+        }
         let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
         self.active = display.clone();
         self.follow
@@ -809,7 +853,7 @@ impl Session {
         self.take_route(None)
     }
 
-    fn permissions_changed(&mut self) {
+    fn permissions_changed(&mut self) -> Result<(), Ended> {
         let allowed = *self.allowed.borrow();
         if !allowed.input {
             self.release_all();
@@ -821,6 +865,11 @@ impl Session {
             // Either side may copy something else before it is allowed again.
             self.clipboard_hash = None;
         }
+        if self.preferred_resolution.is_some() {
+            self.match_resolution();
+            self.follow_displays()?;
+        }
+        Ok(())
     }
 
     /// Sends the client what was copied on the host, unless it is what the client just sent.
@@ -902,6 +951,11 @@ impl Session {
                     self.target_fps = fps;
                     self.restart_stream()?;
                 }
+            }
+            ControlMessage::SetPreferredResolution { width, height } => {
+                self.preferred_resolution = (width > 0 && height > 0).then_some((width, height));
+                self.match_resolution();
+                self.follow_displays()?;
             }
             ControlMessage::SetMediaTransport { transport } => {
                 if transport == MediaTransport::Tcp {

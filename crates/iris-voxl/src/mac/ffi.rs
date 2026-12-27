@@ -165,6 +165,7 @@ pub const kCGHIDEventTap: u32 = 0;
 pub const kCGWindowListOptionOnScreenOnly: u32 = 1;
 pub const kCGWindowListExcludeDesktopElements: u32 = 1 << 4;
 pub const kCGConfigureForAppOnly: u32 = 0;
+pub const kCGConfigureForSession: u32 = 1;
 
 pub const kCGEventLeftMouseDown: u32 = 1;
 pub const kCGEventLeftMouseUp: u32 = 2;

@@ -1,6 +1,7 @@
 //! A client on this machine talking to a real host over TLS.
 
 use std::{
+    any::Any,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -76,6 +77,26 @@ struct TestBackend {
     /// The frame rates that capturing was told.
     rates: Arc<Mutex<Vec<u32>>>,
     gamepads: Arc<Mutex<Vec<GamepadCall>>>,
+    /// The displays whose width a client has changed, and the changes in order.
+    widths: Arc<Mutex<Widths>>,
+}
+
+#[derive(Default)]
+struct Widths {
+    now: Vec<(String, u32)>,
+    log: Vec<String>,
+}
+
+/// Gives a display its own width back.
+struct MockMode(Arc<Mutex<Widths>>, String);
+
+impl Drop for MockMode {
+    fn drop(&mut self) {
+        let mut widths = self.0.lock();
+        let held = widths.now.iter().position(|(id, _)| *id == self.1);
+        widths.now.remove(held.unwrap());
+        widths.log.push(format!("{} back", self.1));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -141,6 +162,12 @@ impl HostBackend for TestBackend {
                 ..display("big", 640)
             });
         }
+        for display in &mut displays {
+            // The newest of them.
+            let widths = self.widths.lock();
+            let changed = widths.now.iter().rfind(|(id, _)| *id == display.id);
+            display.width = changed.map_or(display.width, |(_, width)| *width);
+        }
         Ok(displays)
     }
 
@@ -152,6 +179,19 @@ impl HostBackend for TestBackend {
             qualities: self.qualities.clone(),
             rates: self.rates.clone(),
         }))
+    }
+
+    fn match_resolution(
+        &self,
+        display: &DisplayInfo,
+        width: u32,
+        _: u32,
+    ) -> Result<Option<Box<dyn Any + Send>>, String> {
+        let mut widths = self.widths.lock();
+        widths.now.push((display.id.clone(), width));
+        widths.log.push(format!("{} {width}", display.id));
+        let mode = MockMode(self.widths.clone(), display.id.clone());
+        Ok(Some(Box::new(mode)))
     }
 
     fn focus(&self, _: &[DisplayInfo]) -> FocusSample {
@@ -845,6 +885,8 @@ async fn live_backend_injects_input_and_lets_go_of_it() {
         .contains(Capabilities::GAME_MODE | Capabilities::FULL_HOTKEY_CAPTURE));
     let host_actions = cfg!(any(windows, target_os = "macos"));
     assert_eq!(client.1.contains(Capabilities::HOST_ACTIONS), host_actions);
+    let resolutions = client.1.contains(Capabilities::MATCH_RESOLUTION);
+    assert_eq!(resolutions, cfg!(any(windows, target_os = "macos")));
     let (_, display_gen) = client.video().await;
 
     // The injecting thread runs behind the session.
@@ -1278,6 +1320,78 @@ async fn clients_choose_the_frame_rate() {
     client.send(ControlMessage::RequestKeyframe).await;
     assert_eq!(client.video().await, (true, 5));
     assert_eq!(*f.backend.rates.lock(), [60, 120, 30, 60]);
+}
+
+#[tokio::test]
+async fn displays_match_the_client_and_always_get_their_own_resolution_back() {
+    let mut f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    let id = session_id(&mut f).await;
+    let log = || std::mem::take(&mut f.backend.widths.lock().log);
+    let prefer = |width, height| ControlMessage::SetPreferredResolution { width, height };
+    let changed = async |client: &mut Client, id: &str, width| {
+        let shown = loop {
+            if let ControlMessage::DisplayChanged { display } = client.control().await {
+                break display;
+            }
+        };
+        assert_eq!(shown, display(id, width));
+    };
+    changed(&mut client, "one", 64).await;
+
+    client.send(prefer(256, 48)).await;
+    changed(&mut client, "one", 256).await;
+    while client.video().await != (true, 2) {}
+    // A new size doesn't go through the display's own one.
+    client.send(prefer(512, 48)).await;
+    changed(&mut client, "one", 512).await;
+    assert_eq!(log(), ["one 256", "one 512", "one back"]);
+
+    // The other display matches too, after this one has its own size back.
+    let display_id = "two".into();
+    client
+        .send(ControlMessage::SelectDisplay { display_id })
+        .await;
+    changed(&mut client, "two", 512).await;
+    assert_eq!(log(), ["one back", "two 512"]);
+    *f.backend.unplugged.lock() = true;
+    changed(&mut client, "one", 512).await;
+    assert_eq!(log(), ["two back", "one 512"]);
+    *f.backend.unplugged.lock() = false;
+
+    // Only while the host's user allows input.
+    let input = false;
+    f.host
+        .set_session_permissions(id, SessionPermissions { input, ..ALL });
+    changed(&mut client, "one", 64).await;
+    client.send(prefer(256, 48)).await;
+    client.sync().await;
+    assert_eq!(log(), ["one back"]);
+    f.host.set_session_permissions(id, ALL);
+    changed(&mut client, "one", 256).await;
+
+    client.send(prefer(0, 0)).await;
+    changed(&mut client, "one", 64).await;
+    assert_eq!(log(), ["one 256", "one back"]);
+
+    // The connection breaks without a goodbye.
+    client.send(prefer(256, 48)).await;
+    changed(&mut client, "one", 256).await;
+    drop(client);
+    let restored = async {
+        while !f.backend.widths.lock().now.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), restored).await.unwrap();
+
+    // The host stops.
+    let (mut client, _) = Client::paired(&f).await;
+    client.send(prefer(256, 48)).await;
+    changed(&mut client, "one", 64).await;
+    changed(&mut client, "one", 256).await;
+    f.host.shutdown().await;
+    assert!(f.backend.widths.lock().now.is_empty());
 }
 
 #[tokio::test]
