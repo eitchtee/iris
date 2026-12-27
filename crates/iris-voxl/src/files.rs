@@ -547,3 +547,49 @@ pub async fn upload(
     )
         .into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    #[test]
+    fn a_folder_downloads_as_a_zip_with_everything_in_it() {
+        let dir = std::env::temp_dir().join(format!("iris-zip-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub/empty")).unwrap();
+        // More than a chunk, one deflated and one stored.
+        let files = [
+            ("ação.txt", "hello ".repeat(CHUNK).into_bytes()),
+            ("sub/none.txt", Vec::new()),
+            ("sub/picture.png", vec![7; 2 * CHUNK]),
+        ];
+        for (name, content) in &files {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let source = dir.clone();
+        let writer = std::thread::spawn(move || {
+            let buf = Vec::new();
+            write_zip(&source, "top", ChunkWriter { tx, buf })
+        });
+        let mut bytes = Vec::new();
+        while let Some(chunk) = rx.blocking_recv() {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        writer.join().unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        // With the folders `top`, `sub` and `empty`.
+        assert_eq!(zip.len(), files.len() + 3);
+        assert!(zip.by_name("top/sub/empty/").unwrap().is_dir());
+        for (name, content) in files {
+            let mut found = Vec::new();
+            let mut file = zip.by_name(&format!("top/{name}")).unwrap();
+            file.read_to_end(&mut found).unwrap();
+            assert!(found == content, "{name}");
+        }
+    }
+}

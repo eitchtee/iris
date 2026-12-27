@@ -48,7 +48,7 @@ base64 = "0.22"
 getrandom = "0.3"
 # SIMD colour conversion in pure Rust, on a pool of threads that it keeps.
 yuv = { version = "0.8", features = ["rayon"] }
-zip = { version = "7", default-features = false, features = [
+zip = { version = "9.0.5", default-features = false, features = [
 	"deflate-flate2-zlib-rs",
 ] }
 # HTTPS (src/tls.rs), on ring so no extra C toolchain is needed.
