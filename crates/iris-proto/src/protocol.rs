@@ -92,6 +92,10 @@ pub struct ServerHello {
     /// it out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
+    /// Of the host's network adapters, as `AA:BB:CC:DD:EE:FF`, to wake it with. Older hosts leave
+    /// it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mac_addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -457,6 +461,7 @@ mod tests {
                     device_name: "desk".into(),
                     capabilities: Capabilities::HW_ENCODE,
                     addresses: Vec::new(),
+                    mac_addresses: Vec::new(),
                 }),
                 json!({"type": "server_hello", "protocol_version": 1, "public_key": key,
                        "device_name": "desk", "capabilities": 128}),
@@ -468,10 +473,12 @@ mod tests {
                     device_name: "desk".into(),
                     capabilities: Capabilities::HW_ENCODE,
                     addresses: vec!["192.168.1.50:7890".into(), "100.64.0.2:7890".into()],
+                    mac_addresses: vec!["AA:BB:CC:DD:EE:FF".into()],
                 }),
                 json!({"type": "server_hello", "protocol_version": 1, "public_key": key,
                        "device_name": "desk", "capabilities": 128,
-                       "addresses": ["192.168.1.50:7890", "100.64.0.2:7890"]}),
+                       "addresses": ["192.168.1.50:7890", "100.64.0.2:7890"],
+                       "mac_addresses": ["AA:BB:CC:DD:EE:FF"]}),
             ),
             (
                 ControlMessage::AuthChallenge { nonce: [1; 32] },

@@ -141,6 +141,7 @@ sealed interface SessionEvent {
         val address: String,
         /** Where else the host says it can be reached. */
         val advertisedAddresses: List<String> = emptyList(),
+        val macAddresses: List<String> = emptyList(),
         val deviceId: String,
         val capabilities: Int,
         val certSha256: String,

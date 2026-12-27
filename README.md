@@ -74,6 +74,7 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | | |
 | --- | --- |
 | **Discovery** | Finds hosts over mDNS and Tailscale, and tries a host's other addresses when one stops answering |
+| **Wake-on-LAN** | Wakes a saved host from its menu, on the same local network. The host needs Wake-on-LAN turned on |
 | **Start on login** | Starts in the system tray or the menu bar |
 | **Start minimized to tray** | Does the same whenever you open Iris |
 | **Keep screen awake** | For each host, on your computer, the host or both |

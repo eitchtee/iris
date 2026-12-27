@@ -34,6 +34,7 @@ use crate::clipboard::ClipboardUpdate;
 use crate::gamepad::Rumble;
 use crate::quic::{self, QuicLink};
 use crate::state::{MediaTransportPref, StreamStats, DEFAULT_PORT};
+use crate::wol::parse_mac;
 
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -91,6 +92,8 @@ pub struct ConnectedHost {
     pub address: String,
     /// Where else the host says it can be reached, normalized.
     pub advertised_addresses: Vec<String>,
+    /// What wakes the host over Wake-on-LAN.
+    pub mac_addresses: Vec<String>,
     pub device_id: DeviceId,
     /// Features both peers support.
     pub capabilities: Capabilities,
@@ -584,11 +587,16 @@ async fn handshake(
             options.addresses.push(address.clone());
         }
     }
+    let mac_addresses = host.mac_addresses.into_iter().take(MAX_ADVERTISED);
+    let mac_addresses = mac_addresses
+        .filter(|mac| parse_mac(mac).is_some())
+        .collect();
     let _ = events
         .send(ClientEvent::Connected(ConnectedHost {
             name: host.device_name,
             address,
             advertised_addresses,
+            mac_addresses,
             device_id,
             capabilities: host.capabilities & capabilities,
             cert_sha256,
@@ -962,6 +970,8 @@ mod tests {
 
     use super::*;
 
+    const MAC: &str = "AA:BB:CC:DD:EE:FF";
+
     type HostSocket = WebSocketStream<TlsStream<TcpStream>>;
 
     struct TestHost {
@@ -1042,6 +1052,7 @@ mod tests {
                     device_name: "desk".into(),
                     capabilities: self.capabilities,
                     addresses: self.addresses.clone(),
+                    mac_addresses: vec!["not a MAC".into(), MAC.into()],
                 }),
             )
             .await;
@@ -1141,6 +1152,7 @@ mod tests {
                 name: "desk".into(),
                 address: host.address(),
                 advertised_addresses: Vec::new(),
+                mac_addresses: vec![MAC.into()],
                 device_id: host.identity.device_id(),
                 capabilities: Capabilities::CLIPBOARD | Capabilities::AUTO_GAME_MODE,
                 cert_sha256: host.cert_sha256,

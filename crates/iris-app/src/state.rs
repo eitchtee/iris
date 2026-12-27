@@ -228,6 +228,9 @@ pub struct SavedDevice {
     // connecting slow.
     #[serde(default)]
     pub alternate_addresses: Vec<String>,
+    /// What wakes the host over Wake-on-LAN, as `AA:BB:CC:DD:EE:FF`.
+    #[serde(default)]
+    pub mac_addresses: Vec<String>,
     /// SHA-256 of the TLS certificate trusted on first use.
     pub cert_sha256: [u8; 32],
     #[serde(default)]
@@ -242,7 +245,7 @@ impl SavedDevice {
         self.addresses().any(|known| known == address)
     }
 
-    fn addresses(&self) -> impl Iterator<Item = &String> {
+    pub fn addresses(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.address).chain(&self.alternate_addresses)
     }
 
@@ -382,6 +385,11 @@ pub fn upsert_device(devices: &mut Vec<SavedDevice>, device: SavedDevice) {
             for address in device.addresses() {
                 if !existing.has_address(address) {
                     existing.alternate_addresses.push(address.clone());
+                }
+            }
+            for mac in device.mac_addresses {
+                if !existing.mac_addresses.contains(&mac) {
+                    existing.mac_addresses.push(mac);
                 }
             }
             existing.os = device.os.or(existing.os);
@@ -978,6 +986,7 @@ mod tests {
             os,
             address: address.into(),
             alternate_addresses: Vec::new(),
+            mac_addresses: Vec::new(),
             cert_sha256: [7; 32],
             prefs: HostSessionPrefs::default(),
             custom_name: false,
@@ -1098,6 +1107,26 @@ mod tests {
         upsert_device(&mut devices, stranger);
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].cert_sha256, [7; 32]);
+    }
+
+    #[test]
+    fn a_host_keeps_every_mac_address_it_has_told() {
+        let (ethernet, wifi) = ("AA:BB:CC:DD:EE:FF", "02:00:00:00:00:01");
+        let mut devices = Vec::new();
+        for macs in [vec![ethernet], vec![], vec![wifi, ethernet]] {
+            let told = SavedDevice {
+                mac_addresses: macs.into_iter().map(String::from).collect(),
+                ..device("a:1", None)
+            };
+            upsert_device(&mut devices, told);
+        }
+        assert_eq!(devices[0].mac_addresses, [ethernet, wifi]);
+
+        // As versions without Wake-on-LAN saved it.
+        let mut saved = serde_json::to_value(&devices[0]).unwrap();
+        saved.as_object_mut().unwrap().remove("mac_addresses");
+        let old: SavedDevice = serde_json::from_value(saved).unwrap();
+        assert!(old.mac_addresses.is_empty());
     }
 
     #[test]

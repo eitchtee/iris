@@ -25,6 +25,7 @@ mod ui;
 pub mod updater;
 pub mod video_surface;
 pub mod views;
+mod wol;
 
 pub use app::run;
 pub use integration::Integrations;

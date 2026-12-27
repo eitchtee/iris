@@ -1,6 +1,7 @@
 package com.iris.android.ui
 
 import android.content.ClipData
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -64,6 +66,8 @@ import com.iris.android.IrisViewModel
 import com.iris.android.R
 import com.iris.android.data.HostOs
 import com.iris.android.data.SavedDevice
+import com.iris.android.data.wake
+import java.io.IOException
 import kotlinx.coroutines.launch
 
 private enum class Tab(val label: String) { SAVED("Saved"), NEARBY("Nearby") }
@@ -76,6 +80,7 @@ fun DevicesScreen(model: IrisViewModel, onUpdate: () -> Unit) {
     var tab by rememberSaveable { mutableStateOf(Tab.SAVED) }
     var renaming by remember { mutableStateOf<SavedDevice?>(null) }
     val copy = rememberCopy()
+    val wake = rememberWake()
 
     Column(
         Modifier.fillMaxSize().imePadding().padding(horizontal = 16.dp),
@@ -99,10 +104,11 @@ fun DevicesScreen(model: IrisViewModel, onUpdate: () -> Unit) {
                             address = device.address,
                             online = device.deviceId in online,
                             onClick = { model.connect(device) },
-                            menu = listOf(
+                            menu = listOfNotNull(
                                 "Connect" to { model.connect(device) },
                                 "Rename" to { renaming = device },
                                 "Copy address" to { copy(device.address) },
+                                if (device.macAddresses.isEmpty()) null else "Wake (WoL)" to { wake(device) },
                                 "Remove" to { model.remove(device) },
                             ),
                         )
@@ -275,6 +281,23 @@ fun <T> Segments(
             enabled = enabled(choice),
             icon = {},
         ) { Text(label(choice), maxLines = 1) }
+    }
+}
+
+@Composable
+private fun rememberWake(): (SavedDevice) -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    return { device ->
+        scope.launch {
+            val text = try {
+                device.wake()
+                "Sent Wake-on-LAN packet to ${device.name}"
+            } catch (error: IOException) {
+                "Could not wake ${device.name}: ${error.message}"
+            }
+            Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+        }
     }
 }
 

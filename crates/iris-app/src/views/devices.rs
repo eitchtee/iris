@@ -1,6 +1,6 @@
 //! Client home: quick connect, saved devices and hosts found on the network.
 
-use std::io;
+use std::{io, time::Duration};
 
 use gpui::{
     div, prelude::*, px, rgb, ClipboardItem, Context, Div, ElementId, Entity, EntityInputHandler,
@@ -16,7 +16,11 @@ use crate::text_input::{Submitted, TextInput};
 use crate::ui::{
     self, button, dot, icon, notice, overflow_menu, segment, segments, theme, ButtonKind, MenuItem,
 };
+use crate::wol;
 use iris_proto::protocol::Capabilities;
+
+/// How long the word that a host was sent a wake-up shows.
+const NOTICE_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct SessionTarget {
@@ -117,6 +121,7 @@ struct Listed {
     os: Option<HostOs>,
     online: bool,
     saved: bool,
+    can_wake: bool,
 }
 
 pub struct DevicesView {
@@ -130,6 +135,9 @@ pub struct DevicesView {
     /// By address.
     rename: Option<InlineEdit<String>>,
     error: Option<String>,
+    /// What went well, for a moment.
+    done: Option<String>,
+    _waking: Option<Task<()>>,
     _discovery: Task<()>,
     _submit: Subscription,
 }
@@ -176,6 +184,8 @@ impl DevicesView {
             tab: None,
             rename: None,
             error,
+            done: None,
+            _waking: None,
         }
     }
 
@@ -199,6 +209,7 @@ impl DevicesView {
                 .filter(|other| **other != address)
                 .cloned()
                 .collect(),
+            mac_addresses: host.mac_addresses.clone(),
             address,
             cert_sha256: host.cert_sha256,
             prefs: HostSessionPrefs::default(),
@@ -304,6 +315,7 @@ impl DevicesView {
                         .flatten()
                         .any(|found| device.matches(found)),
                     saved: true,
+                    can_wake: !device.mac_addresses.is_empty(),
                 });
                 saved.collect()
             }
@@ -314,6 +326,7 @@ impl DevicesView {
                     os: found.os,
                     online: true,
                     saved: false,
+                    can_wake: false,
                 });
                 nearby.collect()
             }
@@ -326,6 +339,35 @@ impl DevicesView {
             Ok(())
         });
         self.show_saved(saved, cx);
+    }
+
+    fn wake(&mut self, address: &str, cx: &mut Context<Self>) {
+        let Some(device) = self.saved.iter().find(|device| device.address == address) else {
+            return;
+        };
+        let device = device.clone();
+        let name = device.name.clone();
+        let sent = cx
+            .background_executor()
+            .spawn(async move { wol::wake(&device) });
+        self._waking = Some(cx.spawn(async move |this, cx| {
+            let sent = sent.await;
+            let shown = this.update(cx, |this, cx| {
+                (this.done, this.error) = match sent {
+                    Ok(()) => (Some(format!("Sent Wake-on-LAN packet to {name}")), None),
+                    Err(error) => (None, Some(format!("Could not wake {name}: {error}"))),
+                };
+                cx.notify();
+            });
+            if shown.is_err() {
+                return;
+            }
+            cx.background_executor().timer(NOTICE_TIME).await;
+            let _ = this.update(cx, |this, cx| {
+                this.done = None;
+                cx.notify();
+            });
+        }));
     }
 
     fn menu_items(device: &Listed, cx: &mut Context<Self>) -> Vec<MenuItem> {
@@ -354,6 +396,11 @@ impl DevicesView {
             });
             let remove = cx.listener(move |this, _, _, cx| this.remove(&removed, cx));
             items.insert(1, MenuItem::new("rename", "Rename", rename));
+            if device.can_wake {
+                let woken = address.clone();
+                let wake = cx.listener(move |this, _, _, cx| this.wake(&woken, cx));
+                items.push(MenuItem::new("wake", "Wake (WoL)", wake));
+            }
             items.push(MenuItem::new("remove", "Remove", remove).danger());
         }
         items
@@ -518,6 +565,7 @@ impl Render for DevicesView {
                     ),
             )
             .children(self.error.clone().map(|e| notice(e, theme::DANGER)))
+            .children(self.done.clone().map(|done| notice(done, theme::ONLINE)))
             .child(div().flex().flex_none().child(self.device_tabs(tab, cx)))
             .children(empty)
             .child(
@@ -555,6 +603,7 @@ mod tests {
             name: name.into(),
             address: "a:1".into(),
             advertised_addresses: Vec::new(),
+            mac_addresses: Vec::new(),
             device_id: DeviceIdentity::generate().device_id(),
             capabilities: Capabilities::default(),
             cert_sha256: [cert; 32],
@@ -627,6 +676,7 @@ mod tests {
             name: "Desk".into(),
             address: address.into(),
             advertised_addresses: Vec::new(),
+            mac_addresses: Vec::new(),
             device_id: DeviceIdentity::generate().device_id(),
             capabilities: Capabilities::default(),
             cert_sha256: [1; 32],
@@ -687,6 +737,7 @@ mod tests {
             os: None,
             address: address.into(),
             alternate_addresses: Vec::new(),
+            mac_addresses: Vec::new(),
             cert_sha256: [cert; 32],
             prefs: HostSessionPrefs::default(),
             custom_name: false,
@@ -779,6 +830,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_a_host_that_told_its_mac_address_can_be_woken(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let host = |name: &str, cert, macs: &[&str]| ConnectedHost {
+            name: name.into(),
+            address: format!("{name}:7890"),
+            advertised_addresses: Vec::new(),
+            mac_addresses: macs.iter().map(|mac| mac.to_string()).collect(),
+            device_id: DeviceIdentity::generate().device_id(),
+            capabilities: Capabilities::default(),
+            cert_sha256: [cert; 32],
+            session_token: None,
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| DevicesView::new(store, None, cx));
+        view.update(cx, |view, cx| {
+            for host in [host("old", 1, &[]), host("desk", 2, &["02:00:00:00:00:01"])] {
+                view.remember(host.address.clone(), &host, cx);
+            }
+        });
+        click(cx, "device-menu-0");
+        assert!(cx.debug_bounds("remove").is_some());
+        assert!(cx.debug_bounds("wake").is_none());
+        cx.simulate_keystrokes("escape");
+        click(cx, "device-menu-1");
+        click(cx, "wake");
+        // Machines without a network cannot send.
+        let told = |view: &DevicesView| (view.done.clone(), view.error.clone());
+        let (done, error) = view.read_with(cx, |view, _| told(view));
+        match error {
+            Some(error) => assert!(error.starts_with("Could not wake desk: "), "{error}"),
+            None => assert_eq!(done.as_deref(), Some("Sent Wake-on-LAN packet to desk")),
+        }
+        cx.executor().advance_clock(NOTICE_TIME);
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.done.clone()), None);
+    }
+
+    #[gpui::test]
     fn a_card_connects_and_its_menu_does_the_rest(cx: &mut TestAppContext) {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::at(folder.path().into());
@@ -787,6 +876,7 @@ mod tests {
             os: None,
             address: format!("{name}:7890"),
             alternate_addresses: Vec::new(),
+            mac_addresses: Vec::new(),
             cert_sha256: [0; 32],
             prefs: HostSessionPrefs::default(),
             custom_name: false,

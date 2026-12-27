@@ -3141,6 +3141,7 @@ dependencies = [
  "iris-decode",
  "iris-proto",
  "iris-voxl",
+ "libc",
  "log",
  "mdns-sd",
  "parking_lot",

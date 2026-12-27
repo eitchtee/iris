@@ -3245,6 +3245,7 @@ mod tests {
             name: "desk".into(),
             address: "desk:7890".into(),
             advertised_addresses: Vec::new(),
+            mac_addresses: Vec::new(),
             device_id: DeviceIdentity::generate().device_id(),
             // Without the clipboard, which would be this machine's.
             capabilities: Capabilities::GAME_MODE
@@ -3315,6 +3316,7 @@ mod tests {
             os: None,
             address: "desk:7890".into(),
             alternate_addresses: Vec::new(),
+            mac_addresses: Vec::new(),
             cert_sha256: [0; 32],
             prefs: HostSessionPrefs::default(),
             custom_name: false,

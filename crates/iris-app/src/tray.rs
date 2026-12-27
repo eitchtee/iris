@@ -168,6 +168,7 @@ mod tests {
             os: None,
             address: address.into(),
             alternate_addresses: Vec::new(),
+            mac_addresses: Vec::new(),
             cert_sha256: [0; 32],
             prefs: Default::default(),
             custom_name: false,
