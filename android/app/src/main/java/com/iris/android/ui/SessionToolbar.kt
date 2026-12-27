@@ -71,6 +71,7 @@ fun SessionToolbar(
     onDisplay: (String) -> Unit,
     onKeyboard: () -> Unit,
     onTouchMode: (TouchMode) -> Unit,
+    onGamepad: () -> Unit,
     onFiles: () -> Unit,
     onOptions: () -> Unit,
     onDisconnect: () -> Unit,
@@ -84,16 +85,19 @@ fun SessionToolbar(
     val roomY = (constraints.maxHeight - size.height).coerceAtLeast(1)
 
     val files = state.has(Capabilities.FILE_TRANSFER)
+    val gamepad = state.has(Capabilities.GAMEPAD)
     val density = LocalDensity.current
     // Whole pixels, or rounding up could cut into the last button.
     val room = constraints.maxWidth - with(density) { PADDING.roundToPx() } * 2
     val fullSlot = with(density) { 48.dp.roundToPx() }
     // Keyboard, touch mode, options, collapse and disconnect are always there.
-    val buttons = if (files) 6 else 5
+    val buttons = 5 + listOf(files, gamepad).count { it }
     val displaysFit = (buttons + state.displays.size) * fullSlot <= room
     val slots = if (state.displays.size > 1) buttons + 1 else buttons
-    // Seven full buttons are wider than most phones.
+    // Eight full buttons are wider than most phones.
     val slot = with(density) { (if (displaysFit) fullSlot else (room / slots).coerceIn(0, fullSlot)).toDp() }
+    // Buttons are 40 dp wide by themselves, also where that is more than their slot.
+    val fit = Modifier.widthIn(max = slot)
 
     Surface(
         Modifier
@@ -120,34 +124,35 @@ fun SessionToolbar(
             Row(Modifier.padding(horizontal = PADDING), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                     if (state.displays.size > 1 && !displaysFit) {
-                        DisplayMenu(state.displays, state.streamed, onDisplay)
+                        DisplayMenu(state.displays, state.streamed, fit, onDisplay)
                     } else if (state.displays.size > 1) {
                         state.displays.forEachIndexed { index, display ->
                             IconToggleButton(
                                 checked = display.id == state.streamed?.id,
                                 onCheckedChange = { onDisplay(display.id) },
-                                modifier = Modifier.semantics { contentDescription = display.name },
+                                modifier = fit.semantics { contentDescription = display.name },
                                 colors = toggleColors(),
                             ) { Text("${index + 1}") }
                         }
                     }
-                    Toggle(R.drawable.ic_keyboard, "Keyboard", keyboard, onKeyboard)
+                    Toggle(R.drawable.ic_keyboard, "Keyboard", keyboard, fit, onKeyboard)
                     val direct = touchMode == TouchMode.DIRECT
-                    IconButton({ onTouchMode(if (direct) TouchMode.TRACKPAD else TouchMode.DIRECT) }) {
+                    IconButton({ onTouchMode(if (direct) TouchMode.TRACKPAD else TouchMode.DIRECT) }, fit) {
                         if (direct) {
                             Icon(painterResource(R.drawable.ic_touch), "Direct Touch. Change to Trackpad")
                         } else {
                             Icon(painterResource(R.drawable.ic_trackpad), "Trackpad. Change to Direct Touch")
                         }
                     }
+                    if (gamepad) Toggle(R.drawable.ic_gamepad, "Gamepad", state.prefs.virtualGamepad, fit, onGamepad)
                     Locked(state.desktop)
                 }
                 if (files) {
-                    IconButton(onFiles) { Icon(painterResource(R.drawable.ic_folder), "Files") }
+                    IconButton(onFiles, fit) { Icon(painterResource(R.drawable.ic_folder), "Files") }
                 }
-                IconButton(onOptions) { Icon(painterResource(R.drawable.ic_sliders), "Options") }
-                IconButton({ collapsed = true }) { Icon(painterResource(R.drawable.ic_collapse), "Collapse the toolbar") }
-                IconButton(onDisconnect) {
+                IconButton(onOptions, fit) { Icon(painterResource(R.drawable.ic_sliders), "Options") }
+                IconButton({ collapsed = true }, fit) { Icon(painterResource(R.drawable.ic_collapse), "Collapse the toolbar") }
+                IconButton(onDisconnect, fit) {
                     Icon(painterResource(R.drawable.ic_power), "Disconnect", tint = Palette.Danger)
                 }
             }
@@ -159,10 +164,10 @@ private val PADDING = 6.dp
 
 /** All displays in the room of one button. */
 @Composable
-private fun DisplayMenu(displays: List<DisplayInfo>, streamed: DisplayInfo?, onDisplay: (String) -> Unit) = Box {
+private fun DisplayMenu(displays: List<DisplayInfo>, streamed: DisplayInfo?, modifier: Modifier, onDisplay: (String) -> Unit) = Box {
     var open by remember { mutableStateOf(false) }
     val current = displays.indexOfFirst { it.id == streamed?.id }
-    IconButton({ open = true }) {
+    IconButton({ open = true }, modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(painterResource(R.drawable.ic_monitor), "Displays", Modifier.size(20.dp))
             if (current >= 0) Text("${current + 1}", color = Palette.Text, style = MaterialTheme.typography.labelLarge)
@@ -195,8 +200,8 @@ private fun toggleColors() = IconButtonDefaults.iconToggleButtonColors(
 )
 
 @Composable
-private fun Toggle(@DrawableRes icon: Int, label: String, on: Boolean, onClick: () -> Unit) =
-    IconToggleButton(on, { onClick() }, colors = toggleColors()) { Icon(painterResource(icon), label) }
+private fun Toggle(@DrawableRes icon: Int, label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) =
+    IconToggleButton(on, { onClick() }, modifier, colors = toggleColors()) { Icon(painterResource(icon), label) }
 
 @Composable
 private fun Locked(desktop: DesktopState) {

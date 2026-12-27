@@ -18,6 +18,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import androidx.compose.ui.geometry.Offset
 import com.iris.android.data.TouchMode
 import com.iris.android.input.CoreInput
 import com.iris.android.input.DirectGestures
@@ -35,6 +36,22 @@ import com.iris.android.input.TouchpadGestures
 import com.iris.android.input.TrackpadGestures
 import com.iris.android.input.Viewport
 import kotlin.math.roundToInt
+
+/**
+ * What [action] is for some of the fingers alone, with the index of the finger that it is about. [index]
+ * is where that finger is among them, or -1 if it is another one, and [count] is how many they are.
+ */
+fun ownAction(action: Int, index: Int, count: Int): Int {
+    val down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+    val up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
+    return when {
+        !down && !up -> action
+        index < 0 -> MotionEvent.ACTION_MOVE
+        count == 1 -> if (down) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP
+        else -> (if (down) MotionEvent.ACTION_POINTER_DOWN else MotionEvent.ACTION_POINTER_UP) or
+            (index shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+    }
+}
 
 /** The remote screen: shows the video, and sends what fingers, stylus, mouse and keyboard do. */
 @SuppressLint("ViewConstructor")
@@ -181,6 +198,38 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     }
 
     // Pointers
+
+    /**
+     * Takes [event] without the fingers that are on the gamepad, which would become part of the gestures.
+     * [fingers] is where the others are, those of this view.
+     */
+    fun onTouchBeside(fingers: List<Offset>, event: MotionEvent) {
+        val own = fingers.map { finger ->
+            (0 until event.pointerCount).minBy { (Offset(event.getX(it), event.getY(it)) - finger).getDistanceSquared() }
+        }.distinct().sorted()
+        if (own.isEmpty() || own.size == event.pointerCount) {
+            dispatchTouchEvent(event)
+            return
+        }
+        val part = MotionEvent.obtain(
+            event.downTime,
+            event.eventTime,
+            ownAction(event.actionMasked, own.indexOf(event.actionIndex), own.size),
+            own.size,
+            Array(own.size) { MotionEvent.PointerProperties().also { to -> event.getPointerProperties(own[it], to) } },
+            Array(own.size) { MotionEvent.PointerCoords().also { to -> event.getPointerCoords(own[it], to) } },
+            event.metaState,
+            event.buttonState,
+            event.xPrecision,
+            event.yPrecision,
+            event.deviceId,
+            event.edgeFlags,
+            event.source,
+            event.flags,
+        )
+        dispatchTouchEvent(part)
+        part.recycle()
+    }
 
     override fun onInterceptTouchEvent(event: MotionEvent) = true
 
@@ -396,6 +445,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         // Some mice send Back for their buttons, which are handled as buttons.
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) return true
         if (!live) return false
+        if (session.gamepads.onKey(event)) return true
         // With Ctrl, what is left of it would zoom.
         if (event.action == KeyEvent.ACTION_DOWN) stopMomentum()
         val escapes = event.keyCode == KeyEvent.KEYCODE_G && event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
@@ -423,6 +473,9 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
             else -> false
         }
     }
+
+    /** Returns whether the event is one of a gamepad, whatever has the focus. */
+    fun onGamepadMotion(event: MotionEvent): Boolean = live && session.gamepads.onMotion(event)
 
     fun toggleKeyboard(show: Boolean) {
         val manager = context.getSystemService(InputMethodManager::class.java)

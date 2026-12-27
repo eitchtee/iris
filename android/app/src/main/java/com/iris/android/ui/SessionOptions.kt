@@ -86,6 +86,14 @@ fun SessionOptions(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
+        if (state.has(Capabilities.GAMEPAD)) {
+            Percent("Gamepad opacity", prefs.virtualGamepadOpacity, 0.2f..0.85f) {
+                session.change { old -> old.copy(virtualGamepadOpacity = it) }
+            }
+            Percent("Gamepad size", prefs.virtualGamepadScale, 0.75f..1.35f) {
+                session.change { old -> old.copy(virtualGamepadScale = it) }
+            }
+        }
         if (state.displays.size > 1) {
             Choice("Follow", FollowMode.entries, prefs.followMode, FollowMode::label, {
                 state.has(Capabilities.AUTO_FOLLOW)
@@ -125,6 +133,20 @@ fun SessionOptions(
             ) { Text("Send Ctrl+Alt+Del") }
         }
     }
+}
+
+/** Goes in steps of 5%. */
+@Composable
+private fun Percent(name: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
+    Text("$name: ${(value * 100).roundToInt()}%")
+    Slider(
+        value = value,
+        // The steps of the slider are not exact.
+        onValueChange = { onChange((it * 20).roundToInt() / 20f) },
+        modifier = Modifier.semantics { contentDescription = name },
+        valueRange = range,
+        steps = ((range.endInclusive - range.start) * 20).roundToInt() - 1,
+    )
 }
 
 @Composable

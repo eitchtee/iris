@@ -196,6 +196,11 @@ pub enum Event {
     CursorShape {
         shape: CursorShape,
     },
+    GamepadRumble {
+        index: u8,
+        low_freq: u16,
+        high_freq: u16,
+    },
     /// The link was lost, and `connected` follows once a retry succeeds.
     Error {
         attempt: u32,
@@ -297,6 +302,15 @@ impl SessionState {
             ClientEvent::DesktopStateChanged(state) => Event::DesktopState { state },
             ClientEvent::MouseGrabChanged(grabbed) => Event::MouseGrabChanged { grabbed },
             ClientEvent::CursorShape(shape) => Event::CursorShape { shape },
+            ClientEvent::GamepadRumble {
+                index,
+                low_freq,
+                high_freq,
+            } => Event::GamepadRumble {
+                index,
+                low_freq,
+                high_freq,
+            },
             ClientEvent::Reconnecting { attempt, reason } => Event::Error { attempt, reason },
             ClientEvent::Disconnected(reason) => Event::Disconnected { reason },
         })
@@ -427,6 +441,19 @@ mod tests {
 
     fn json(event: Option<Event>) -> Value {
         serde_json::from_str(&event.unwrap().to_json()).unwrap()
+    }
+
+    #[test]
+    fn rumble_looks_as_kotlin_expects_it() {
+        let rumble = ClientEvent::GamepadRumble {
+            index: 1,
+            low_freq: 65535,
+            high_freq: 3,
+        };
+        assert_eq!(
+            json(SessionState::default().event(rumble)),
+            json!({"type": "gamepadRumble", "index": 1, "lowFreq": 65535, "highFreq": 3})
+        );
     }
 
     #[test]

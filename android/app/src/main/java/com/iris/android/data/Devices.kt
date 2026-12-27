@@ -69,6 +69,10 @@ data class HostSessionPrefs(
     val showStats: Boolean = false,
     /** For touch as a trackpad, and for mice. 1 leaves mice to Android. */
     val pointerSensitivity: Float = 1f,
+    /** Whether the gamepad on the screen shows. */
+    val virtualGamepad: Boolean = false,
+    val virtualGamepadOpacity: Float = 0.55f,
+    val virtualGamepadScale: Float = 1f,
 )
 
 /** A host that has accepted this device. Its certificate identifies it. */

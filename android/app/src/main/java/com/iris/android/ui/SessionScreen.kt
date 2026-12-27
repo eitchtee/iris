@@ -1,5 +1,6 @@
 package com.iris.android.ui
 
+import android.view.MotionEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
@@ -29,8 +30,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
@@ -43,6 +49,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.iris.android.IrisViewModel
 import com.iris.android.MainActivity
+import com.iris.android.core.Capabilities
 import com.iris.android.session.FileBrowser
 import com.iris.android.session.Phase
 import com.iris.android.session.RemoteView
@@ -62,6 +69,8 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
     var options by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    // The keyboard leaves no room for it.
+    val gamepad = state.prefs.virtualGamepad && state.has(Capabilities.GAMEPAD) && !keyboard
 
     FullScreen(activity)
     BackHandler {
@@ -71,10 +80,13 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
     Box(Modifier.fillMaxSize().background(Color.Black).imePadding()) {
         AndroidView(
             factory = { RemoteView(it, session).also { created -> view = created } },
-            modifier = Modifier.fillMaxSize(),
+            modifier = if (gamepad) Modifier.fillMaxSize().besideGamepad { view } else Modifier.fillMaxSize(),
             update = { it.update(state, touchMode) },
         )
         if (state.phase == Phase.Live) {
+            if (gamepad) {
+                VirtualGamepadOverlay(session.gamepads, state.prefs.virtualGamepadOpacity, state.prefs.virtualGamepadScale)
+            }
             SessionToolbar(
                 state = state,
                 touchMode = touchMode,
@@ -82,11 +94,14 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
                 onDisplay = session::selectDisplay,
                 onKeyboard = { view?.toggleKeyboard(!keyboard) },
                 onTouchMode = { mode -> session.change { it.copy(touchMode = mode) } },
+                onGamepad = { session.change { it.copy(virtualGamepad = !it.virtualGamepad) } },
                 onFiles = { browsing = true },
                 onOptions = { options = true },
                 onDisconnect = model::endSession,
             )
-            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+            // Above the gamepad, there is room below the toolbar.
+            val place = if (gamepad) Modifier.align(Alignment.TopCenter).padding(top = 64.dp) else Modifier.align(Alignment.BottomCenter)
+            Column(place.fillMaxWidth()) {
                 if (state.prefs.showStats) streamDetails(state)?.let { StatsHud(it) }
                 state.problem?.let { Notice(it, Modifier.align(Alignment.CenterHorizontally)) }
                 if (keyboard) ModifierBar(session, state.softModifiers, Modifier.align(Alignment.CenterHorizontally))
@@ -109,6 +124,37 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
             confirmButton = { TextButton(model::endSession) { Text("Disconnect") } },
             dismissButton = { TextButton({ leaving = false }) { Text("Stay") } },
         )
+    }
+}
+
+/**
+ * Gives the view only its own fingers. Compose hands Android views all that are on the screen, and none
+ * if the first one is somewhere else.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun Modifier.besideGamepad(view: () -> RemoteView?): Modifier {
+    val fingers = remember { mutableListOf<Offset>() }
+    return pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                // Before the filter, which gets the same event next.
+                val changes = awaitPointerEvent(PointerEventPass.Initial).changes
+                fingers.clear()
+                changes.mapTo(fingers) { it.position }
+            }
+        }
+    }.pointerInteropFilter { event ->
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL,
+            -> {
+                view()?.onTouchBeside(fingers, event)
+                true
+            }
+            // The wheel and the mouse in the air take the usual way.
+            else -> false
+        }
     }
 }
 

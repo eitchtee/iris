@@ -1,4 +1,5 @@
-//! The optional QUIC connection that takes video, sound and mouse movement off the WebSocket.
+//! The optional QUIC connection that takes video, sound, gamepads and mouse movement off the
+//! WebSocket.
 //!
 //! shortcut: a copy of `iris-app/src/quic.rs`, see [`crate::client`].
 
@@ -153,6 +154,18 @@ async fn receive(
                 audio = Some(ClientEvent::AudioPacket { timestamp_us, data });
             }
             frame @ BinaryFrame::Video { .. } => video = Some(frame),
+            BinaryFrame::GamepadRumble {
+                index,
+                low_freq,
+                high_freq,
+            } => {
+                let rumble = ClientEvent::GamepadRumble {
+                    index,
+                    low_freq,
+                    high_freq,
+                };
+                events.send(rumble).await?;
+            }
             _ => {}
         }
         if let Some(sound) = audio {

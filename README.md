@@ -56,7 +56,8 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | --- | --- |
 | **Sound** | Hear the host, mute its speakers meanwhile, or mute it on your side |
 | **Clipboard** | Text and images, in both directions |
-| **Gamepads** | Up to four, as Xbox 360 gamepads on Windows hosts that have the [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver. Windows clients also pass on rumble |
+| **Gamepads** | Up to four, as Xbox 360 gamepads on Windows hosts that have the [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver, from controllers on Windows, macOS and Android. Windows and Android clients also pass on rumble |
+| **Virtual gamepad** | On Android, an Xbox gamepad on the screen for hosts with gamepads. Its button in the toolbar shows it, and size and opacity are kept for each host |
 | **File transfer** | Browse the host's drives and folders, and upload and download |
 
 ### Security

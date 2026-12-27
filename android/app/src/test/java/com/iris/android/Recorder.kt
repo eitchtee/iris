@@ -1,5 +1,6 @@
 package com.iris.android
 
+import com.iris.android.input.GamepadState
 import com.iris.android.input.RemoteInput
 
 /** Writes down what would reach the host. */
@@ -41,5 +42,12 @@ class Recorder : RemoteInput {
 
     override fun releaseAll() {
         sent += "release all"
+    }
+
+    /** Not in [take], which has only text. */
+    val gamepads = mutableListOf<Pair<Int, GamepadState>>()
+
+    override fun gamepad(index: Int, state: GamepadState) {
+        gamepads += index to state
     }
 }

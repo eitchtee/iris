@@ -176,6 +176,10 @@ sealed interface SessionEvent {
     @Serializable @SerialName("cursorShape")
     data class Cursor(val shape: CursorShape) : SessionEvent
 
+    /** Speeds from 0 to 65535, from now on. */
+    @Serializable @SerialName("gamepadRumble")
+    data class GamepadRumble(val index: Int, val lowFreq: Int, val highFreq: Int) : SessionEvent
+
     /** The link was lost. [Connected] follows once a retry succeeds. */
     @Serializable @SerialName("error")
     data class Error(val attempt: Int, val reason: String) : SessionEvent
@@ -198,4 +202,5 @@ object Capabilities {
     const val QUIC_MEDIA = 1 shl 14
     const val STREAM_QUALITY = 1 shl 15
     const val KEEP_AWAKE = 1 shl 16
+    const val GAMEPAD = 1 shl 17
 }

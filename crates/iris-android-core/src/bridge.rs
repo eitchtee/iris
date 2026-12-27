@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, watch};
 use crate::client::{normalize_address, ClientCommand, ClientEvent, IrisClient};
 use crate::clipboard::ClipboardGuard;
 use crate::files::{self, FileSession};
+use crate::gamepad;
 use crate::identity;
 use crate::messages::{parse_control, Event, Request, SessionConfig, SessionState};
 
@@ -386,6 +387,25 @@ extern "system" fn Java_com_iris_android_core_IrisCore_sendRawKey(
             hid_usage: HidUsage(usage),
             down: down != 0,
         });
+    }
+}
+
+#[no_mangle]
+extern "system" fn Java_com_iris_android_core_IrisCore_sendGamepad(
+    _: JNIEnv,
+    _: JObject,
+    index: jint,
+    buttons: jint,
+    left_trigger: jint,
+    right_trigger: jint,
+    lx: jint,
+    ly: jint,
+    rx: jint,
+    ry: jint,
+) {
+    let triggers = [left_trigger, right_trigger];
+    if let Some(command) = gamepad::command(index, buttons, triggers, [lx, ly, rx, ry]) {
+        send(command);
     }
 }
 

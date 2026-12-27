@@ -14,7 +14,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use iris_proto::auth::{content_sha256, DeviceId, DeviceIdentity};
-use iris_proto::frame::BinaryFrame;
+use iris_proto::frame::{BinaryFrame, GamepadState};
 use iris_proto::hid::HidUsage;
 use iris_proto::protocol::*;
 use iris_proto::ProtoError;
@@ -28,11 +28,12 @@ use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
-use tokio::time::{interval, sleep, timeout};
+use tokio::time::{interval, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{self, http::uri::Authority, Message};
 use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::clipboard::ClipboardUpdate;
+use crate::gamepad::Gamepads;
 use crate::quic::{self, QuicLink};
 
 const DEFAULT_PORT: u16 = 7890;
@@ -69,7 +70,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::CURSOR_SHAPE.0
         | Capabilities::QUIC_MEDIA.0
         | Capabilities::STREAM_QUALITY.0
-        | Capabilities::KEEP_AWAKE.0,
+        | Capabilities::KEEP_AWAKE.0
+        | Capabilities::GAMEPAD.0,
 );
 
 /// How the user wants video and sound to travel from a host.
@@ -139,6 +141,14 @@ pub enum ClientEvent {
         timestamp_us: u64,
         data: Bytes,
     },
+    /// How fast the motors of a gamepad run from now on.
+    GamepadRumble {
+        index: u8,
+        /// The heavy motor.
+        low_freq: u16,
+        /// The light motor.
+        high_freq: u16,
+    },
     Pong {
         rtt_ms: f32,
     },
@@ -176,6 +186,11 @@ pub enum ClientCommand {
     SendRawKey {
         hid_usage: HidUsage,
         down: bool,
+    },
+    /// Repeated as needed. Not sent to hosts without [`Capabilities::GAMEPAD`].
+    SendGamepad {
+        index: u8,
+        state: GamepadState,
     },
     SendSas,
     WakeDisplay,
@@ -706,6 +721,15 @@ where
                 BinaryFrame::Audio { timestamp_us, data } => {
                     ClientEvent::AudioPacket { timestamp_us, data }
                 }
+                BinaryFrame::GamepadRumble {
+                    index,
+                    low_freq,
+                    high_freq,
+                } => ClientEvent::GamepadRumble {
+                    index,
+                    low_freq,
+                    high_freq,
+                },
                 _ => continue,
             },
             Message::Text(json) => match serde_json::from_str(&json)? {
@@ -762,6 +786,7 @@ fn understands(host: Capabilities, command: &ClientCommand) -> bool {
         ClientCommand::SetMediaTransport(_) => host.contains(Capabilities::QUIC_MEDIA),
         ClientCommand::SetStreamQuality(_) => host.contains(Capabilities::STREAM_QUALITY),
         ClientCommand::SetKeepHostAwake(_) => host.contains(Capabilities::KEEP_AWAKE),
+        ClientCommand::SendGamepad { .. } => host.contains(Capabilities::GAMEPAD),
         _ => true,
     }
 }
@@ -781,32 +806,57 @@ where
         send(&mut sink, encode(command)?).await?;
     }
     let mut pings = interval(PING_INTERVAL);
+    let mut gamepads = Gamepads::default();
     loop {
-        let message = tokio::select! {
+        let repeat = async {
+            match gamepads.next_repeat() {
+                Some((due, command)) => {
+                    sleep_until(due.into()).await;
+                    command
+                }
+                None => pending().await,
+            }
+        };
+        let command = tokio::select! {
             command = commands.recv() => match command {
                 None | Some(ClientCommand::Disconnect) => {
                     // The session is over either way; a dead link must not hold it open.
                     let _ = timeout(PING_INTERVAL, sink.close()).await;
                     return Ok(());
                 }
-                Some(command) => {
-                    choices.remember(&command);
-                    if !understands(host, &command) {
+                command => command,
+            },
+            command = repeat => Some(command),
+            _ = pings.tick() => None,
+        };
+        let message = if let Some(command) = command {
+            choices.remember(&command);
+            if !understands(host, &command) {
+                continue;
+            }
+            // The next movement makes up for a lost one, and gamepads repeat themselves. Nothing
+            // would make up for a lost key.
+            let expendable = match command {
+                ClientCommand::SendGamepad { index, state } => {
+                    if !gamepads.is_due(index, state, Instant::now()) {
                         continue;
                     }
-                    // The next movement makes up for a lost one. Nothing would for a lost key.
-                    let expendable = matches!(command, ClientCommand::SendRawMouse { .. });
-                    match (encode(command)?, &*quic.borrow()) {
-                        (Message::Binary(data), Some(connection))
-                            if expendable && connection.send_datagram(data.clone()).is_ok() =>
-                        {
-                            continue;
-                        }
-                        (message, _) => message,
-                    }
+                    true
                 }
-            },
-            _ = pings.tick() => text(&ControlMessage::Ping { client_ts_us: micros(started) })?,
+                ClientCommand::SendRawMouse { .. } => true,
+                _ => false,
+            };
+            match (encode(command)?, &*quic.borrow()) {
+                (Message::Binary(data), Some(connection))
+                    if expendable && connection.send_datagram(data.clone()).is_ok() =>
+                {
+                    continue;
+                }
+                (message, _) => message,
+            }
+        } else {
+            let client_ts_us = micros(started);
+            text(&ControlMessage::Ping { client_ts_us })?
         };
         match send(&mut sink, message).await {
             // The read loop reports why the host closed.
@@ -830,6 +880,9 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         }
         ClientCommand::SendRawKey { hid_usage, down } => {
             return binary(BinaryFrame::RawKey { hid_usage, down })
+        }
+        ClientCommand::SendGamepad { index, state } => {
+            return binary(BinaryFrame::Gamepad { index, state })
         }
         ClientCommand::SelectDisplay(display_id) => ControlMessage::SelectDisplay { display_id },
         ClientCommand::SetFollowMode(mode) => ControlMessage::SetFollowMode { mode },
@@ -1172,7 +1225,12 @@ mod tests {
             timestamp_us: 1,
             data: packet.clone(),
         };
-        for frame in [&video, &audio] {
+        let rumble = BinaryFrame::GamepadRumble {
+            index: 1,
+            low_freq: 2,
+            high_freq: 3,
+        };
+        for frame in [&video, &audio, &rumble] {
             let mut encoded = BytesMut::new();
             frame.encode(&mut encoded);
             let message = Message::Binary(encoded.freeze());
@@ -1184,6 +1242,14 @@ mod tests {
             Some(ClientEvent::AudioPacket {
                 timestamp_us: 1,
                 data: packet
+            })
+        );
+        assert_eq!(
+            events.recv().await,
+            Some(ClientEvent::GamepadRumble {
+                index: 1,
+                low_freq: 2,
+                high_freq: 3,
             })
         );
 
@@ -1487,6 +1553,52 @@ mod tests {
                 assert_eq!(heard(&mut socket).await, text(message).unwrap());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_hosts_with_gamepads_get_them_and_hear_of_a_release_again() {
+        let mut host = TestHost::start().await;
+        let gamepad = |lx| {
+            let state = GamepadState {
+                lx,
+                ..Default::default()
+            };
+            (0, state)
+        };
+        let press = |client: &IrisClient, lx| {
+            let (index, state) = gamepad(lx);
+            client.send(ClientCommand::SendGamepad { index, state });
+        };
+        let (client, mut events) = host.connect(None);
+        let mut socket = host.admit(&mut events).await;
+        press(&client, 5);
+        client.send(ClientCommand::RequestKeyframe);
+        let keyframe = text(&ControlMessage::RequestKeyframe).unwrap();
+        assert_eq!(heard(&mut socket).await, keyframe);
+
+        host.capabilities = host.capabilities | Capabilities::GAMEPAD;
+        drop(socket);
+        reconnecting(&mut events, 1).await;
+        let mut socket = host.admit(&mut events).await;
+        press(&client, 5);
+        let mut frames = Vec::new();
+        while frames.len() < 7 {
+            // Twice more by itself, and then the release four times.
+            if frames.len() == 3 {
+                press(&client, 0);
+            }
+            let Message::Binary(data) = heard(&mut socket).await else {
+                panic!("expected a binary frame")
+            };
+            let BinaryFrame::Gamepad { index, state } = BinaryFrame::decode(data).unwrap() else {
+                panic!("expected a gamepad")
+            };
+            frames.push((index, state));
+        }
+        assert_eq!(frames[..3], [gamepad(5); 3]);
+        assert_eq!(frames[3..], [gamepad(0); 4]);
+        let more = timeout(Duration::from_millis(300), heard(&mut socket)).await;
+        assert!(more.is_err(), "{more:?}");
     }
 
     #[tokio::test]

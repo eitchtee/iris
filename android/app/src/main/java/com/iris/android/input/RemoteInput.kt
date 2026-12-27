@@ -22,6 +22,7 @@ interface RemoteInput {
     fun rawKey(hidUsage: Int, down: Boolean)
     fun text(text: String)
     fun releaseAll()
+    fun gamepad(index: Int, state: GamepadState)
 }
 
 fun RemoteInput.click(button: Int) {
@@ -38,6 +39,9 @@ object CoreInput : RemoteInput {
     override fun rawKey(hidUsage: Int, down: Boolean) = IrisCore.sendRawKey(hidUsage, down)
     override fun text(text: String) = IrisCore.sendText(text)
     override fun releaseAll() = IrisCore.releaseAllKeys()
+    override fun gamepad(index: Int, state: GamepadState) = with(state) {
+        IrisCore.sendGamepad(index, buttons, leftTrigger, rightTrigger, lx, ly, rx, ry)
+    }
 }
 
 /** Where the pointer is on the streamed display. In game mode only its movement counts. */

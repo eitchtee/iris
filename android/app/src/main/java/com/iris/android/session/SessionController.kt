@@ -22,6 +22,7 @@ import com.iris.android.data.StreamQuality
 import com.iris.android.data.TouchMode
 import com.iris.android.data.VideoCodecPref
 import com.iris.android.input.CoreInput
+import com.iris.android.input.Gamepads
 import com.iris.android.input.KeyForwarder
 import com.iris.android.input.RemotePointer
 import com.iris.android.input.SoftKeyboard
@@ -78,6 +79,7 @@ class SessionController(
 
     val pointer = RemotePointer(CoreInput)
     val keys = KeyForwarder(CoreInput, KeyCharacterMap::getDeadChar)
+    val gamepads = Gamepads(context, CoreInput)
     val softKeyboard = SoftKeyboard(CoreInput) { held -> mutableState.update { it.copy(softModifiers = held) } }
 
     private val decoder = VideoDecoder(
@@ -159,9 +161,11 @@ class SessionController(
                 val look = cursors.look(event.shape)
                 mutableState.update { it.copy(pointerLook = look) }
             }
+            is SessionEvent.GamepadRumble -> gamepads.rumble(event.index, event.lowFreq, event.highFreq)
             is SessionEvent.Error -> {
                 mutableState.update { it.copy(phase = Phase.Reconnecting) }
                 releaseInput()
+                gamepads.release()
             }
             is SessionEvent.Disconnected -> end(event.reason)
         }
@@ -180,6 +184,7 @@ class SessionController(
             )
         }
         clipboard.enabled = prefs.shareClipboard && state.value.has(Capabilities.CLIPBOARD)
+        gamepads.enabled = state.value.has(Capabilities.GAMEPAD)
         // The core repeats the choices after a lost link.
         if (!everConnected) restore(prefs)
         everConnected = true
@@ -291,6 +296,7 @@ class SessionController(
     fun setSurface(surface: Surface?) = decoder.setSurface(surface)
 
     fun focusChanged(focused: Boolean) {
+        gamepads.focusChanged(focused)
         if (focused) clipboard.check() else releaseInput()
     }
 
@@ -303,6 +309,7 @@ class SessionController(
     fun close() {
         if (closed) return
         closed = true
+        gamepads.close()
         IrisCore.disconnectSession()
         clipboard.stop()
         audio.release()

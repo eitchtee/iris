@@ -48,6 +48,21 @@ object IrisCore {
 
     external fun sendRawKey(hidUsage: Int, down: Boolean)
 
+    /**
+     * Everything that is held on the gamepad [index], from 0 to 3. The units are those of the protocol.
+     * The core repeats it as needed, and only hosts with [Capabilities.GAMEPAD] get it.
+     */
+    external fun sendGamepad(
+        index: Int,
+        buttons: Int,
+        leftTrigger: Int,
+        rightTrigger: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int,
+    )
+
     external fun sendText(text: String)
 
     external fun releaseAllKeys()
