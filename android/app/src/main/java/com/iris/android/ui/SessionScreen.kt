@@ -34,6 +34,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -77,6 +78,8 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
     val files = remember(session) { FileBrowser(activity.applicationContext, model.viewModelScope) }
     var browsing by remember { mutableStateOf(false) }
     var options by remember { mutableStateOf(false) }
+    // Opens where the user left it.
+    var tab by rememberSaveable { mutableStateOf(OptionsTab.VIEW) }
     var leaving by remember { mutableStateOf(false) }
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     // The keyboard leaves no room for it, and in view-only mode it would only be in the way.
@@ -148,6 +151,8 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
             session,
             state,
             touchMode,
+            tab,
+            onTab = { tab = it },
             onScreenshot = { withStorage(screenshot) },
             onRecord = { withStorage(session::toggleRecording) },
             onDismiss = { options = false },

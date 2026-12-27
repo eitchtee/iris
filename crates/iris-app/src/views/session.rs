@@ -1,6 +1,7 @@
 //! The remote screen, input forwarding and the floating toolbar.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -51,8 +52,8 @@ use crate::toolbar_prefs::{
     fraction, snap_to_border, ToolbarEdge, ToolbarPrefs, ToolbarPrefsStore,
 };
 use crate::ui::{
-    badge, banner, button, dot, icon, icon_button, muted, navigate_focus, notice, theme,
-    title_and_detail, with_tooltip, ButtonKind,
+    badge, banner, button, dot, icon, icon_button, muted, navigate_focus, notice, segment,
+    segments, switch, theme, title_and_detail, with_tooltip, ButtonKind,
 };
 use crate::views::devices::SessionTarget;
 use crate::views::files_drawer::{self, FilesDrawer};
@@ -70,6 +71,9 @@ const TOAST_TIME: Duration = Duration::from_secs(4);
 const RESIZE_WAIT: Duration = Duration::from_millis(400);
 /// Between the ends of a border and the toolbar.
 const TOOLBAR_MARGIN: f32 = 12.0;
+/// With less room than this, the toolbar's menus have no labels.
+const LABELS_WIDTH: f32 = 1100.0;
+const MENU_WIDTH: f32 = 348.0;
 const LINES_PER_NOTCH: f32 = 3.0;
 const PIXELS_PER_NOTCH: f32 = 40.0;
 const NO_QUIC: &str = "QUIC (UDP) unavailable — using TCP";
@@ -168,11 +172,15 @@ pub struct SessionView {
     prefs: Option<HostSessionPrefs>,
     /// The saved display, until the host lists its displays.
     wanted_display: Option<String>,
-    /// As known when the last menu was opened.
+    /// As known when the session connected or the last menu was opened.
     host_os: Option<HostOs>,
     toolbar_drag: Option<ToolbarDrag>,
     /// As of the last frame.
     toolbar_bounds: Bounds<Pixels>,
+    /// The centers of the buttons that open menus, as of the last frame.
+    menu_buttons: HashMap<ToolbarMenu, Point<Pixels>>,
+    /// Whether there is room for labels in the toolbar.
+    labels: bool,
     capture: SessionCaptureBridge,
     capture_failure: Option<CaptureFailure>,
     gamepads: SessionGamepads,
@@ -296,6 +304,8 @@ impl SessionView {
             host_os: None,
             toolbar_drag: None,
             toolbar_bounds: Bounds::default(),
+            menu_buttons: HashMap::new(),
+            labels: false,
             capture: connection.capture,
             capture_failure: None,
             gamepads: connection.gamepads,
@@ -437,6 +447,7 @@ impl SessionView {
                 self.target.address = saved;
             }
         }
+        self.host_os = self.env.store.host_os(&self.target.address);
         self.file_session = host
             .session_token
             .clone()
@@ -954,6 +965,14 @@ impl SessionView {
                 self.toggle_fullscreen(window, cx);
             }
             cx.stop_propagation();
+        } else if event.keystroke.key == "escape"
+            && self.hud.open_menu.is_some()
+            && !self.screen_focus.is_focused(window)
+        {
+            self.hud.open_menu = None;
+            self.back_to_screen(window, cx);
+            cx.notify();
+            cx.stop_propagation();
         }
     }
 
@@ -1327,6 +1346,27 @@ impl SessionView {
         }
     }
 
+    /// What the open file drawer covers.
+    fn drawer_width(&self) -> f32 {
+        if self.hud.files_open {
+            files_drawer::WIDTH
+        } else {
+            0.
+        }
+    }
+
+    /// Where along the border a menu goes, so that it is next to its button.
+    fn menu_position(&self, menu: ToolbarMenu, edge: ToolbarEdge) -> Option<f32> {
+        let center = self.menu_buttons.get(&menu.opened_by())?;
+        let (center, length) = if edge.is_vertical() {
+            (center.y, self.screen_area.height)
+        } else {
+            (center.x, self.screen_area.width - self.drawer_width())
+        };
+        let length = length - 2. * TOOLBAR_MARGIN;
+        Some(fraction(f32::from(center) - TOOLBAR_MARGIN, length))
+    }
+
     fn start_toolbar_drag(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
         let (edge, position) = self.dock(cx);
         self.hud.open_menu = None;
@@ -1346,15 +1386,12 @@ impl SessionView {
     ) {
         // The remote pointer stays where it is.
         cx.stop_propagation();
+        let width = self.screen_area.width - self.drawer_width();
         let Some(drag) = &mut self.toolbar_drag else {
             return;
         };
         let (x, y) = (event.event.position.x.into(), event.event.position.y.into());
         let height = self.screen_area.height;
-        let mut width = self.screen_area.width;
-        if self.hud.files_open {
-            width -= files_drawer::WIDTH;
-        }
         let (edge, mut position) = snap_to_border(x, y, width, height);
         // Keeps the grip under the pointer. Around a corner the toolbar has another length, which
         // the next frame tells.
@@ -1586,17 +1623,11 @@ impl SessionView {
     /// Shows only while files are dragged over the screen, all of which it covers.
     fn drop_overlay(&self, cx: &gpui::App) -> Div {
         let hint = self.files.as_ref().map(|files| files.read(cx).drop_hint());
-        // The open drawer covers the screen there.
-        let drawer = if self.hud.files_open {
-            files_drawer::WIDTH
-        } else {
-            0.
-        };
         div()
             .absolute()
             .inset_0()
             .p_2()
-            .pr(px(8. + drawer))
+            .pr(px(8. + self.drawer_width()))
             .invisible()
             .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
             .child(
@@ -1815,9 +1846,7 @@ impl SessionView {
         let vertical = edge.is_vertical();
         let items = self.env.toolbar.read(cx).prefs().collapsed_items;
         let small = |button: Stateful<Div>| button.h(px(20.)).min_w(px(20.)).px(px(1.));
-        let monitors = items
-            .monitors
-            .then(|| self.monitor_buttons(vertical, true, cx));
+        let monitors = items.monitors.then(|| self.monitor_buttons(true, cx));
         let status = items.capture_status.then(|| self.capture_status(vertical));
         glass()
             .id("collapsed")
@@ -1841,7 +1870,7 @@ impl SessionView {
             .children(self.mic_badge())
             .children(status.into_iter().flatten())
             .children(self.recording_pill(cx).map(small))
-            .children(items.disconnect.then(|| small(disconnect_button())))
+            .children(items.disconnect.then(|| small(self.disconnect_button())))
             .child(
                 small(icon_button(
                     "expand",
@@ -1887,10 +1916,14 @@ impl SessionView {
 
     fn full_bar(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> impl IntoElement {
         let vertical = edge.is_vertical();
+        let labels = self.labels && !vertical;
         let groups = [
-            self.monitor_buttons(vertical, false, cx),
-            self.tools_group(vertical, cx),
+            self.host_button(labels, cx).into_iter().collect(),
+            self.monitor_buttons(false, cx),
+            self.tools_group(labels, cx),
+            self.status_group(vertical, cx),
             self.window_group(edge, cx),
+            vec![self.disconnect_button().into_any_element()],
         ];
         let shown = groups.into_iter().filter(|group| !group.is_empty());
         let items = shown.enumerate().flat_map(|(index, group)| {
@@ -1944,14 +1977,13 @@ impl SessionView {
     }
 
     /// A button for each display, or one for the menu of them.
-    fn monitor_buttons(
-        &self,
-        vertical: bool,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    fn monitor_buttons(&self, compact: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let streamed = self.hud.streamed_display();
         let displays = &self.hud.displays;
+        // There is nothing to choose.
+        if displays.len() < 2 {
+            return Vec::new();
+        }
         if displays.len() > MAX_MONITOR_PILLS {
             let number = displays
                 .iter()
@@ -1962,13 +1994,10 @@ impl SessionView {
             let menu = icon_button("displays", icons::MONITOR, name, kind)
                 .when(compact, |button| button.h(px(20.)).px(px(2.)))
                 .children(number)
-                .when(!vertical, |button| {
-                    button.child(icon(icons::CHEVRON_DOWN, 12., theme::MUTED))
-                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_menu(ToolbarMenu::Displays, cx);
                 }));
-            return vec![menu.into_any_element()];
+            return vec![self.opens(ToolbarMenu::Displays, menu, cx)];
         }
         let buttons = displays.iter().enumerate().map(|(index, display)| {
             let active = streamed.is_some_and(|streamed| streamed.id == display.id);
@@ -1980,65 +2009,151 @@ impl SessionView {
             let number = index + 1;
             let id = display.id.clone();
             let name = display_label(display);
-            let button = if compact {
-                let pill = button(("monitor", number), number.to_string(), kind, true)
-                    .debug_selector(|| format!("monitor-{number}"))
-                    .aria_label(name.clone())
-                    .h(px(18.))
-                    .min_w(px(20.))
-                    .px(px(5.))
-                    .text_size(px(11.));
-                with_tooltip(pill, name)
+            let (height, width, text) = if compact {
+                (18., 20., 11.)
             } else {
-                icon_button(("monitor", number), icons::MONITOR, name, kind)
-                    .child(number.to_string())
+                (26., 26., 13.)
             };
-            button
+            let pill = button(("monitor", number), number.to_string(), kind, true)
+                .debug_selector(|| format!("monitor-{number}"))
+                .aria_label(name.clone())
+                .h(px(height))
+                .min_w(px(width))
+                .px(px(5.))
+                .text_size(px(text))
+                .when(!active && !compact, |pill| {
+                    pill.bg(rgba(0)).border_color(rgba(0))
+                });
+            with_tooltip(pill, name)
                 .aria_selected(active)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_display(id.clone(), window, cx);
                 }))
                 .into_any_element()
         });
-        buttons.collect()
+        let screens = (!compact).then(|| {
+            let screens = div().flex().flex_none().justify_center();
+            screens
+                .child(icon(icons::MONITOR, 16., theme::MUTED))
+                .into_any_element()
+        });
+        screens.into_iter().chain(buttons).collect()
     }
 
-    fn menu_button(
+    /// Notes where `button` is, for the menu that it opens.
+    fn opens(
         &self,
-        id: &'static str,
-        path: &'static str,
-        name: &'static str,
         menu: ToolbarMenu,
+        button: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let open = self.hud.open_menu == Some(menu);
-        icon_button(id, path, name, on_or_quiet(open))
-            .aria_expanded(open)
-            .gap_0p5()
-            .child(icon(icons::CHEVRON_DOWN, 10., theme::MUTED))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(menu, cx)))
+        let view = cx.entity();
+        div()
+            .flex_none()
+            .child(button)
+            .on_children_prepainted(move |children, _, cx| {
+                view.update(cx, |this, _| {
+                    this.menu_buttons.insert(menu, children[0].center());
+                });
+            })
             .into_any_element()
     }
 
-    fn tools_group(&self, vertical: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// `hint` tells what is in the menu.
+    fn menu_button(
+        &self,
+        menu: ToolbarMenu,
+        (id, path): (&'static str, &'static str),
+        name: impl Into<SharedString>,
+        hint: &'static str,
+        label: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = name.into();
+        let open = self.hud.open_menu.map(ToolbarMenu::opened_by) == Some(menu);
+        let button = icon_button(id, path, format!("{name}: {hint}"), on_or_quiet(open))
+            .aria_expanded(open)
+            .when(label, |button| labelled(button, name))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(menu, cx)));
+        self.opens(menu, button, cx)
+    }
+
+    /// Whether the host has anything for its menu.
+    fn controls_host(&self) -> bool {
+        [
+            Capabilities::PRIVACY_SCREEN,
+            Capabilities::KEEP_AWAKE,
+            Capabilities::HOST_ACTIONS,
+            Capabilities::REMOTE_UNLOCK_SAS,
+        ]
+        .into_iter()
+        .any(|capability| self.hud.capabilities.contains(capability))
+    }
+
+    fn host_button(&self, label: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let path = match self.host_os {
+            Some(HostOs::MacOs) => icons::OS_APPLE,
+            Some(HostOs::Windows) => icons::OS_WINDOWS,
+            None => icons::OS_GENERIC,
+        };
+        self.controls_host().then(|| {
+            self.menu_button(
+                ToolbarMenu::Host,
+                ("host-menu", path),
+                self.target.name.clone(),
+                "lock, restart and privacy",
+                label,
+                cx,
+            )
+        })
+    }
+
+    fn tools_group(&self, labels: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let volume = if self.muted.load(Relaxed) {
             icons::VOLUME_MUTED
         } else {
             icons::VOLUME
         };
-        let mut group = vec![
+        vec![
             self.menu_button(
-                "input-menu",
-                icons::SLIDERS,
-                "Input & Display Options",
-                ToolbarMenu::Input,
+                ToolbarMenu::View,
+                ("view-menu", icons::SLIDERS),
+                "View",
+                "screenshots, picture and connection",
+                labels,
                 cx,
             ),
-            self.menu_button("audio-menu", volume, "Audio", ToolbarMenu::Audio, cx),
-            icon_toggle("files", icons::FOLDER, "Files", self.hud.files_open)
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_files(window, cx)))
-                .into_any_element(),
-        ];
+            self.menu_button(
+                ToolbarMenu::Input,
+                ("input-menu", icons::KEYBOARD),
+                "Input",
+                "keyboard, mouse and clipboard",
+                labels,
+                cx,
+            ),
+            self.menu_button(
+                ToolbarMenu::Audio,
+                ("audio-menu", volume),
+                "Sound",
+                "speakers and microphone",
+                labels,
+                cx,
+            ),
+            icon_toggle(
+                "files",
+                icons::FOLDER,
+                "Files: browse, upload and download",
+                self.hud.files_open,
+            )
+            .when(labels, |button| labelled(button, "Files"))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_files(window, cx)))
+            .into_any_element(),
+        ]
+    }
+
+    /// What the user should know about while it lasts.
+    fn status_group(&self, vertical: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut group = Vec::new();
         let unlocks = self
             .hud
             .capabilities
@@ -2115,8 +2230,13 @@ impl SessionView {
                 cx.notify();
             }))
             .into_any_element(),
-            disconnect_button().into_any_element(),
         ]
+    }
+
+    fn disconnect_button(&self) -> Stateful<Div> {
+        let name = format!("Disconnect from {}", self.target.name);
+        icon_button("disconnect", icons::UNPLUG, name, ButtonKind::Danger)
+            .on_click(|_, window, _| window.remove_window())
     }
 
     fn select_display(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2169,20 +2289,24 @@ impl SessionView {
     fn menu(&self, menu: ToolbarMenu, cx: &mut Context<Self>) -> Stateful<Div> {
         let items = match menu {
             ToolbarMenu::Displays => self.display_items(cx),
+            ToolbarMenu::Host => self.host_items(cx),
+            ToolbarMenu::View => self.view_items(cx),
             ToolbarMenu::Input => self.input_items(cx),
             ToolbarMenu::Audio => self.audio_items(cx),
             ToolbarMenu::ConfirmRestart => self.restart_items(cx),
         };
         glass()
-            .id("menu")
+            // Each scrolls on its own.
+            .id(("menu", menu as usize))
             .debug_selector(|| "menu".into())
+            .w(px(MENU_WIDTH))
             .flex_col()
             .items_stretch()
             .gap_0p5()
             .min_h_0()
             .overflow_y_scroll()
             .p_1p5()
-            .rounded_lg()
+            .rounded_xl()
             .text_size(px(13.))
             .children(items)
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -2216,312 +2340,342 @@ impl SessionView {
         items.collect()
     }
 
-    fn input_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let hud = &self.hud;
-        let has = |capability| hud.capabilities.contains(capability);
+    fn view_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let has = |capability| self.hud.capabilities.contains(capability);
         let mut items = Vec::new();
         if self.picture.is_some() {
             items.push(self.capture_row(cx).into_any_element());
         }
-        if has(Capabilities::AUTO_FOLLOW) {
-            items.push(self.follow_row(cx).into_any_element());
-        }
-        items.push(self.codec_row(cx).into_any_element());
-        items.push(self.transport_row(cx).into_any_element());
         if has(Capabilities::STREAM_QUALITY) {
             items.push(self.quality_row(cx).into_any_element());
         }
         if has(Capabilities::TARGET_FPS) {
             items.push(self.frame_rate_row(cx).into_any_element());
         }
+        if has(Capabilities::AUTO_FOLLOW) {
+            items.push(self.follow_row(cx).into_any_element());
+        }
         if has(Capabilities::MATCH_RESOLUTION) {
+            let on = self.matches_resolution();
             items.push(
-                check_row(
+                switch_item(
                     "match-resolution",
-                    "Match client resolution",
-                    self.matches_resolution(),
+                    "Fit host display to this window",
+                    "",
+                    on,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_match_resolution(cx)))
                 .into_any_element(),
             );
         }
+        if !items.is_empty() {
+            items.push(divider());
+        }
+        items.push(self.codec_row(cx).into_any_element());
+        items.push(self.transport_row(cx).into_any_element());
         items.push(
-            check_row("view-only", "View-only mode", hud.view_only)
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_view_only(window, cx)))
+            switch_item("show-stats", "Statistics", "", self.shows_stats())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_stats(cx)))
                 .into_any_element(),
         );
+        items.push(divider());
+        let awake = self.hud.keep_client_awake;
+        items.push(
+            switch_item("keep-client-awake", "Keep this screen awake", "", awake)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_keep_client_awake(cx)))
+                .into_any_element(),
+        );
+        items
+    }
+
+    fn input_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let hud = &self.hud;
+        let has = |capability| hud.capabilities.contains(capability);
+        let mut items = vec![
+            switch_item(
+                "view-only",
+                "View only",
+                "The host gets no keys, clicks or files",
+                hud.view_only,
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_view_only(window, cx)))
+            .into_any_element(),
+            divider(),
+        ];
         if has(Capabilities::FULL_HOTKEY_CAPTURE) {
+            let detail = format!("Such as Alt+Tab. {ESCAPE_CHORD} to release");
+            let on = hud.capture_hotkeys;
             items.push(
-                check_row("hotkeys", "Capture all hotkeys", hud.capture_hotkeys)
+                switch_item("hotkeys", "Send system shortcuts to host", detail, on)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_hotkeys(window, cx)))
                     .into_any_element(),
             );
         }
+        let swap = self.keys.swap_ctrl_cmd;
         items.push(
-            check_row(
-                "swap-ctrl-cmd",
-                "Swap Ctrl & Cmd/Win",
-                self.keys.swap_ctrl_cmd,
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_swap_ctrl_cmd(window, cx)))
-            .into_any_element(),
+            switch_item("swap-ctrl-cmd", "Swap Ctrl and Cmd/Win", "", swap)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_swap_ctrl_cmd(window, cx)))
+                .into_any_element(),
         );
-        if has(Capabilities::AUTO_GAME_MODE) {
-            items.push(
-                check_row("auto-game-mode", "Auto Game Mode", hud.auto_game_mode)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_auto_game_mode(window, cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
-        if has(Capabilities::GAME_MODE) && !hud.view_only {
-            let row = check_row("game-mode", "Game Mode (Pointer Lock)", hud.game_mode)
-                .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx)));
-            // The menu is gone by the time the user needs to know this.
-            let row = with_tooltip(row, format!("{ESCAPE_CHORD} to exit"));
-            items.push(row.into_any_element());
-        }
         if has(Capabilities::CLIPBOARD) {
             items.push(
-                check_row("clipboard", "Clipboard sync", self.clipboard_enabled())
+                switch_item("clipboard", "Share clipboard", "", self.clipboard_enabled())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard(cx)))
                     .into_any_element(),
             );
         }
+        let mut mouse = Vec::new();
+        if has(Capabilities::GAME_MODE) && !hud.view_only {
+            // The menu is gone by the time the user needs to know the keys.
+            let detail = format!("Locks the pointer. {ESCAPE_CHORD} to exit");
+            mouse.push(
+                switch_item("game-mode", "Game mode", detail, hud.game_mode)
+                    .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx)))
+                    .into_any_element(),
+            );
+        }
+        if has(Capabilities::AUTO_GAME_MODE) {
+            mouse.push(
+                switch_item(
+                    "auto-game-mode",
+                    "Automatic game mode",
+                    "On while a game on the host holds the mouse",
+                    hud.auto_game_mode,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_auto_game_mode(window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
         if has(Capabilities::HOST_CURSOR) {
-            items.push(
-                check_row(
-                    "host-cursor",
-                    "Show original host cursor",
-                    hud.show_host_cursor,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_host_cursor(cx)))
-                .into_any_element(),
+            let on = hud.show_host_cursor;
+            mouse.push(
+                switch_item("host-cursor", "Show the host's own cursor", "", on)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_host_cursor(cx)))
+                    .into_any_element(),
             );
         }
-        items.push(
-            check_row(
-                "keep-client-awake",
-                "Keep client screen awake",
-                hud.keep_client_awake,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_keep_client_awake(cx)))
-            .into_any_element(),
-        );
-        if has(Capabilities::KEEP_AWAKE) {
+        if !mouse.is_empty() {
+            items.push(divider());
+            items.extend(mouse);
+        }
+        items
+    }
+
+    fn host_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let hud = &self.hud;
+        let has = |capability| hud.capabilities.contains(capability);
+        let mut items = Vec::new();
+        if has(Capabilities::HOST_ACTIONS) {
+            let (lock, tasks) = (HostAction::Lock, HostAction::TaskManager);
+            let task_manager = if self.host_os == Some(HostOs::MacOs) {
+                "Activity Monitor"
+            } else {
+                "Task Manager"
+            };
             items.push(
-                check_row(
-                    "keep-host-awake",
-                    "Keep host screen awake",
-                    hud.keep_host_awake,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_keep_host_awake(cx)))
-                .into_any_element(),
+                action_row("host-lock", icons::LOCK, "Lock")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.host_action(lock, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                action_row("host-tasks", icons::ACTIVITY, task_manager)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.host_action(tasks, window, cx);
+                    }))
+                    .into_any_element(),
             );
         }
-        if has(Capabilities::PRIVACY_SCREEN) {
-            let row = check_row("privacy-screen", "Privacy screen", hud.privacy_screen)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_privacy_screen(cx)));
-            let row = with_tooltip(row, "Blacks out the host's own displays");
-            items.push(row.into_any_element());
-        }
-        items.push(
-            check_row("show-stats", "Show statistics", self.shows_stats())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_stats(cx)))
-                .into_any_element(),
-        );
-        let (actions, unlocks) = (
-            has(Capabilities::HOST_ACTIONS),
-            has(Capabilities::REMOTE_UNLOCK_SAS),
-        );
-        if actions || unlocks {
-            let divider = div().flex_none().h(px(1.)).my_1();
-            items.push(divider.bg(rgba(theme::GLASS_BORDER)).into_any_element());
-        }
-        if actions {
-            items.push(self.actions_row(cx).into_any_element());
-        }
-        if unlocks {
+        if has(Capabilities::REMOTE_UNLOCK_SAS) {
             items.push(
                 action_row("menu-sas", icons::SHIELD_ALERT, "Send Ctrl+Alt+Del")
                     .on_click(cx.listener(|this, _, window, cx| this.send_sas(window, cx)))
                     .into_any_element(),
             );
         }
+        if has(Capabilities::HOST_ACTIONS) {
+            items.push(
+                action_row("host-restart", icons::RESTART, "Restart…")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_menu(ToolbarMenu::ConfirmRestart, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let mut switches = Vec::new();
+        if has(Capabilities::PRIVACY_SCREEN) {
+            switches.push(
+                switch_item(
+                    "privacy-screen",
+                    "Privacy screen",
+                    "Blacks out the host's own displays",
+                    hud.privacy_screen,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_privacy_screen(cx)))
+                .into_any_element(),
+            );
+        }
+        if has(Capabilities::KEEP_AWAKE) {
+            let on = hud.keep_host_awake;
+            switches.push(
+                switch_item("keep-host-awake", "Keep host awake", "", on)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_keep_host_awake(cx)))
+                    .into_any_element(),
+            );
+        }
+        if !items.is_empty() && !switches.is_empty() {
+            items.push(divider());
+        }
+        items.extend(switches);
         items
     }
 
-    /// Side by side, because the menu is as high as the smallest window.
     fn capture_row(&self, cx: &mut Context<Self>) -> Div {
-        let record = if self.is_recording() {
-            "Stop recording"
+        let (color, record) = if self.is_recording() {
+            (theme::DANGER, "Stop recording")
         } else {
-            "Record"
+            (theme::TEXT, "Record")
         };
-        let screenshot = action_row("screenshot", icons::CAMERA, "Screenshot")
+        let screenshot = tile("screenshot", icons::CAMERA, theme::TEXT, "Screenshot")
             .on_click(cx.listener(|this, _, window, cx| this.take_screenshot(window, cx)));
-        let record = action_row("record", icons::RECORD, record)
+        let record = tile("record", icons::RECORD, color, record)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_recording(window, cx)));
-        let row = div().flex().flex_none().gap_1();
-        row.child(screenshot.flex_1()).child(record.flex_1())
+        let row = div().flex().flex_none().gap_1p5().mb_1();
+        row.child(screenshot).child(record)
     }
 
-    fn follow_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn follow_row(&self, cx: &mut Context<Self>) -> Div {
         let modes = [
             FollowMode::Off,
             FollowMode::Cursor,
             FollowMode::ActiveWindow,
             FollowMode::Both,
         ];
-        let pills = modes.map(|mode| {
-            let label = follow_mode_label(mode);
-            pill(label, self.hud.follow_mode == mode, true)
-                .debug_selector(|| format!("follow-{label}"))
-                .aria_label(format!("Auto-follow: {label}"))
+        let name = "Auto-follow";
+        let choices = modes.map(|mode| {
+            let on = self.hud.follow_mode == mode;
+            choice("follow", name, follow_mode_label(mode), on)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_follow_mode(mode, cx)))
         });
-        pill_row("Auto-follow", pills)
+        choice_row(name, choices)
     }
 
-    fn codec_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn codec_row(&self, cx: &mut Context<Self>) -> Div {
         let hevc = self.hud.capabilities.contains(Capabilities::HEVC);
         let prefs = [
             VideoCodecPref::Auto,
             VideoCodecPref::H264,
             VideoCodecPref::Hevc,
         ];
-        let pills = prefs.map(|pref| {
-            let label = pref.label();
-            let enabled = hevc || pref != VideoCodecPref::Hevc;
-            let pill = pill(label, self.hud.video_codec == pref, enabled)
-                .debug_selector(|| format!("codec-{label}"))
-                .aria_label(format!("Video codec: {label}"));
-            if enabled {
-                pill.on_click(cx.listener(move |this, _, _, cx| this.set_video_codec(pref, cx)))
+        let name = "Video codec";
+        let choices = prefs.map(|pref| {
+            let choice = choice("codec", name, pref.label(), self.hud.video_codec == pref);
+            if hevc || pref != VideoCodecPref::Hevc {
+                choice.on_click(cx.listener(move |this, _, _, cx| this.set_video_codec(pref, cx)))
             } else {
-                with_tooltip(pill, "Needs HEVC hardware on both computers")
+                unavailable(choice, "Needs HEVC hardware on both computers")
             }
         });
-        pill_row("Video codec", pills)
+        choice_row(name, choices)
     }
 
-    fn transport_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn transport_row(&self, cx: &mut Context<Self>) -> Div {
         let quic = self.hud.capabilities.contains(Capabilities::QUIC_MEDIA);
         let prefs = [
             MediaTransportPref::Auto,
             MediaTransportPref::Quic,
             MediaTransportPref::Tcp,
         ];
-        let pills = prefs.map(|pref| {
-            let label = pref.label();
-            let enabled = quic || pref != MediaTransportPref::Quic;
-            let pill = pill(label, self.hud.media_transport == pref, enabled)
-                .debug_selector(|| format!("transport-{label}"))
-                .aria_label(format!("Transport: {label}"));
-            if enabled {
-                pill.on_click(cx.listener(move |this, _, _, cx| this.set_media_transport(pref, cx)))
+        let name = "Transport";
+        let choices = prefs.map(|pref| {
+            let on = self.hud.media_transport == pref;
+            let choice = choice("transport", name, pref.label(), on);
+            if quic || pref != MediaTransportPref::Quic {
+                choice
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_media_transport(pref, cx)))
             } else {
-                with_tooltip(pill, "The host doesn't offer QUIC")
+                unavailable(choice, "The host doesn't offer QUIC")
             }
         });
-        pill_row("Transport", pills)
+        choice_row(name, choices)
     }
 
-    fn quality_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn quality_row(&self, cx: &mut Context<Self>) -> Div {
         let qualities = [
             StreamQuality::Balanced,
             StreamQuality::Sharp,
             StreamQuality::Native,
         ];
-        let pills = qualities.map(|quality| {
-            let label = quality_label(quality);
-            pill(label, self.hud.stream_quality == quality, true)
-                .debug_selector(|| format!("quality-{label}"))
-                .aria_label(format!("Sharpness: {label}"))
+        let name = "Sharpness";
+        let choices = qualities.map(|quality| {
+            let on = self.hud.stream_quality == quality;
+            choice("quality", name, quality_label(quality), on)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_stream_quality(quality, cx)))
         });
-        pill_row("Sharpness", pills)
+        choice_row(name, choices)
     }
 
-    fn frame_rate_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let pills = TARGET_FPS.map(|fps| {
+    fn frame_rate_row(&self, cx: &mut Context<Self>) -> Div {
+        let name = "Frame rate";
+        let choices = TARGET_FPS.map(|fps| {
             let label = match fps {
                 AUTO_FPS => "Auto".into(),
                 fps => fps.to_string(),
             };
-            pill(label.clone(), self.target_fps() == fps, true)
-                .debug_selector(|| format!("fps-{label}"))
-                .aria_label(format!("Frame rate: {label}"))
+            choice("fps", name, label, self.target_fps() == fps)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_target_fps(fps, cx)))
         });
-        pill_row("Frame rate", pills)
-    }
-
-    fn actions_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let task_manager = if self.host_os == Some(HostOs::MacOs) {
-            "Activity Monitor"
-        } else {
-            "Task Manager"
-        };
-        let buttons = [
-            small_button("host-lock", "Lock", ButtonKind::Secondary).on_click(
-                cx.listener(|this, _, window, cx| this.host_action(HostAction::Lock, window, cx)),
-            ),
-            small_button("host-tasks", task_manager, ButtonKind::Secondary).on_click(cx.listener(
-                |this, _, window, cx| this.host_action(HostAction::TaskManager, window, cx),
-            )),
-            small_button("host-restart", "Restart…", ButtonKind::Secondary).on_click(
-                cx.listener(|this, _, _, cx| this.toggle_menu(ToolbarMenu::ConfirmRestart, cx)),
-            ),
-        ];
-        pill_row("Host", buttons)
+        choice_row(name, choices)
     }
 
     fn restart_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let buttons = [
-            small_button("confirm-restart", "Restart", ButtonKind::Danger).on_click(
-                cx.listener(|this, _, window, cx| {
-                    this.host_action(HostAction::Restart, window, cx)
-                }),
-            ),
-            small_button("cancel-restart", "Cancel", ButtonKind::Secondary).on_click(
-                cx.listener(|this, _, _, cx| this.toggle_menu(ToolbarMenu::ConfirmRestart, cx)),
-            ),
-        ];
-        let question = format!("Restart {}?", self.target.name);
-        vec![pill_row(question, buttons).into_any_element()]
+        let cancel = small_button("cancel-restart", "Cancel", ButtonKind::Secondary).on_click(
+            cx.listener(|this, _, _, cx| this.toggle_menu(ToolbarMenu::ConfirmRestart, cx)),
+        );
+        let restart = small_button("confirm-restart", "Restart", ButtonKind::Danger).on_click(
+            cx.listener(|this, _, window, cx| this.host_action(HostAction::Restart, window, cx)),
+        );
+        let buttons = div().flex().justify_end().gap_1p5();
+        let question = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_3()
+            .p_2()
+            .child(format!("Restart {}?", self.target.name))
+            .child(buttons.child(cancel).child(restart));
+        vec![question.into_any_element()]
     }
 
     fn audio_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mute = check_row("mute", "Mute client audio", self.muted.load(Relaxed))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
-        let mut items = vec![mute.into_any_element()];
-        if self.hud.capabilities.contains(Capabilities::MIC) {
-            let row = check_row("mic", "Microphone", self.mic.is_some());
-            let row = if self
-                .hud
-                .capabilities
-                .contains(Capabilities::MIC_VIRTUAL_DEVICE)
-            {
-                row.on_click(cx.listener(|this, _, _, cx| this.toggle_mic(cx)))
-            } else {
-                let why = mic_needs(self.host_os);
-                let row = row.opacity(0.5).cursor_default();
-                with_tooltip(row.aria_label(format!("Microphone. {why}")), why)
-            };
-            items.push(row.into_any_element());
-        }
-        if self
-            .hud
-            .capabilities
-            .contains(Capabilities::HOST_AUDIO_MUTE)
-        {
+        let has = |capability| self.hud.capabilities.contains(capability);
+        let audible = !self.muted.load(Relaxed);
+        let mut items = vec![switch_item("mute", "Play on this device", "", audible)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
+            .into_any_element()];
+        if has(Capabilities::HOST_AUDIO_MUTE) {
+            let audible = !self.hud.host_audio_muted;
             items.push(
-                check_row("host-mute", "Mute host speakers", self.hud.host_audio_muted)
+                switch_item("host-mute", "Play on the host", "", audible)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_host_mute(cx)))
                     .into_any_element(),
             );
+        }
+        if has(Capabilities::MIC) {
+            let (name, on) = ("Send microphone to host", self.mic.is_some());
+            let row = if has(Capabilities::MIC_VIRTUAL_DEVICE) {
+                switch_item("mic", name, "", on)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_mic(cx)))
+            } else {
+                switch_item("mic", name, mic_needs(self.host_os), on)
+                    .text_color(rgb(theme::MUTED))
+                    .cursor_default()
+            };
+            items.push(divider());
+            items.push(row.into_any_element());
         }
         items
     }
@@ -2536,11 +2690,7 @@ impl SessionView {
             })
         };
         // The open drawer would cover the button that closes it.
-        let drawer = px(if self.hud.files_open {
-            files_drawer::WIDTH
-        } else {
-            0.
-        });
+        let drawer = px(self.drawer_width());
         let view = cx.entity();
         let toolbar = lane(edge, position, self.toolbar(edge, cx)).on_children_prepainted(
             move |children, _, cx| {
@@ -2554,10 +2704,20 @@ impl SessionView {
             ToolbarEdge::Left => place.flex().flex_row(),
             ToolbarEdge::Right => place.flex().flex_row_reverse(),
         };
-        let menu = self.hud.open_menu;
+        // A reconnect can take away what the host's menu had.
+        let has_items =
+            |menu: &ToolbarMenu| menu.opened_by() != ToolbarMenu::Host || self.controls_host();
+        let menu = self.hud.open_menu.filter(has_items);
         // Scrolls where the window is too low for it.
         let menu = menu.map(|menu| {
-            let menu = lane(edge, position, self.menu(menu, cx).into_any_element());
+            let beside = self.menu_position(menu, edge).unwrap_or(position);
+            // The same animation for all menus, so that it does not repeat from one to the next.
+            let menu = self.menu(menu, cx).with_animation(
+                "open-menu",
+                Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+                |menu, progress| menu.opacity(progress),
+            );
+            let menu = lane(edge, beside, menu.into_any_element());
             from_edge(div().absolute().inset_0()).child(menu.flex_shrink(1.).min_h_0())
         });
         from_edge(div())
@@ -2658,6 +2818,8 @@ impl Render for SessionView {
         let live = self.is_live();
         let reconnecting = self.reconnecting(cx);
         self.fullscreen = window.is_fullscreen();
+        let width = f32::from(window.viewport_size().width) - self.drawer_width();
+        self.labels = width >= LABELS_WIDTH;
         // Windows does not say that the pointer left for the title bar.
         if !window.is_window_hovered() {
             self.leave_picture();
@@ -3024,11 +3186,6 @@ fn chevrons(edge: ToolbarEdge) -> (&'static str, &'static str) {
     }
 }
 
-fn disconnect_button() -> Stateful<Div> {
-    icon_button("disconnect", icons::POWER, "Disconnect", ButtonKind::Danger)
-        .on_click(|_, window, _| window.remove_window())
-}
-
 /// Keeps this device's cursor invisible until dropped. GPUI has no cursor style for that.
 struct HiddenCursor(());
 
@@ -3085,10 +3242,9 @@ fn menu_row(id: &'static str, name: &'static str) -> Stateful<Div> {
         .flex_none()
         .items_center()
         .gap_2()
-        .h(px(30.))
+        .min_h(px(34.))
         .px_2()
         .rounded_md()
-        .whitespace_nowrap()
         .cursor_pointer()
         .hover(|style| style.bg(rgba(theme::GLASS_BORDER)))
         .focus_visible(|style| style.bg(rgba(theme::GLASS_BORDER)))
@@ -3101,71 +3257,105 @@ fn action_row(id: &'static str, path: &'static str, name: &'static str) -> State
         .child(name)
 }
 
-/// One of the choices in a [`pill_row`].
-fn pill(label: impl Into<SharedString>, on: bool, enabled: bool) -> Stateful<Div> {
-    let label = label.into();
-    let kind = if on {
-        ButtonKind::Primary
-    } else {
-        ButtonKind::Secondary
-    };
-    button(label.clone(), label, kind, enabled)
-        .aria_selected(on)
-        .h(px(22.))
-        .px_2()
-        .text_size(px(11.))
+/// An action that stands out from the rows below it.
+fn tile(id: &'static str, path: &'static str, color: u32, name: &'static str) -> Stateful<Div> {
+    menu_row(id, name)
+        .role(Role::Button)
+        .flex_1()
+        .justify_center()
+        .bg(rgba(0xFFFFFF0D))
+        .child(icon(path, 16., color))
+        .child(name)
 }
 
-/// As large as a [`pill`].
-fn small_button(id: &'static str, label: &'static str, kind: ButtonKind) -> Stateful<Div> {
-    button(id, label, kind, true)
-        .debug_selector(|| id.into())
-        .h(px(22.))
-        .px_2()
-        .text_size(px(11.))
+fn divider() -> AnyElement {
+    let line = div().flex_none().h(px(1.)).mx_2().my_1();
+    line.bg(rgba(theme::GLASS_BORDER)).into_any_element()
 }
 
-fn pill_row(
-    name: impl Into<SharedString>,
-    pills: impl IntoIterator<Item = Stateful<Div>>,
+/// Adds a name beside the icon of a toolbar button.
+fn labelled(button: Stateful<Div>, name: impl Into<SharedString>) -> Stateful<Div> {
+    let name = div().max_w(px(120.)).truncate().child(name.into());
+    button.px_2().gap_1p5().child(name)
+}
+
+/// One of the choices in a [`choice_row`]. `name` is that of the row.
+fn choice(
+    group: &'static str,
+    name: &'static str,
+    label: impl Into<SharedString>,
+    on: bool,
 ) -> Stateful<Div> {
-    let name = name.into();
+    let label = label.into();
+    segment(format!("{group}-{label}"), label.clone(), None, on)
+        .role(Role::RadioButton)
+        .aria_label(format!("{name}: {label}"))
+        .aria_toggled(toggled(on))
+        .flex_1()
+        .justify_center()
+        .h(px(24.))
+        .px_0()
+        .text_size(px(12.))
+        .map(|choice| {
+            let color = if on {
+                rgb(theme::BORDER_STRONG)
+            } else {
+                rgba(0)
+            };
+            choice.bg(color).border_color(color)
+        })
+}
+
+/// A choice without a click handler, and why it has none.
+fn unavailable(choice: Stateful<Div>, why: &'static str) -> Stateful<Div> {
+    with_tooltip(choice.opacity(0.45).cursor_default(), why)
+}
+
+/// The choices of all rows are equally wide together, so that they line up.
+fn choice_row(name: &'static str, choices: impl IntoIterator<Item = Stateful<Div>>) -> Div {
     div()
-        // Rows can have pills with the same label, and so the same ID.
-        .id(name.clone())
         .flex()
         .flex_none()
         .items_center()
         .justify_between()
-        .gap_3()
-        .px_2()
-        .py_1()
+        .h(px(36.))
+        .pl_2()
         .child(name)
-        .child(div().flex().gap_0p5().children(pills))
+        .child(
+            segments()
+                .w(px(236.))
+                .gap_0()
+                .p(px(2.))
+                .bg(rgb(theme::BACKGROUND))
+                .children(choices),
+        )
 }
 
-fn check_row(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
-    let (fill, border) = if on {
-        (theme::ACCENT, theme::ACCENT)
-    } else {
-        (theme::BACKGROUND, theme::FAINT)
-    };
-    let mark = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(16.))
-        .rounded_sm()
-        .border_1()
-        .border_color(rgb(border))
-        .bg(rgb(fill))
-        .when(on, |mark| mark.child(icon(icons::CHECK, 12., 0xFFFFFF)));
-    menu_row(id, name)
-        .role(Role::CheckBox)
-        .aria_toggled(toggled(on))
-        .child(mark)
-        .child(name)
+fn small_button(id: &'static str, label: &'static str, kind: ButtonKind) -> Stateful<Div> {
+    button(id, label, kind, true)
+        .debug_selector(|| id.into())
+        .h(px(28.))
+}
+
+/// `detail` is a quieter line below the name, or empty.
+fn switch_item(
+    id: &'static str,
+    name: &'static str,
+    detail: impl Into<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    let detail = detail.into();
+    let text = div().flex_1().min_w_0().child(name);
+    let row = menu_row(id, name)
+        .role(Role::Switch)
+        .aria_toggled(toggled(on));
+    if detail.is_empty() {
+        return row.child(text).child(switch(on));
+    }
+    row.py(px(5.))
+        .aria_label(format!("{name}. {detail}"))
+        .child(text.child(muted(detail).text_size(px(11.))))
+        .child(switch(on))
 }
 
 /// Why the microphone is disabled for a host without a virtual audio cable.
@@ -3585,7 +3775,7 @@ mod tests {
         // Focus moves on the way, which releases held keys.
         commands(&mut receiver);
         assert!(cx.debug_bounds("sas").is_none());
-        click("input-menu", cx);
+        click("host-menu", cx);
         click("menu-sas", cx);
         assert!(commands(&mut receiver).contains(&ClientCommand::SendSas));
         assert!(cx.debug_bounds("menu").is_none());
@@ -4221,7 +4411,7 @@ mod tests {
             view.hud.collapsed = false;
             cx.notify();
         });
-        click("input-menu", cx);
+        click("view-menu", cx);
         click("match-resolution", cx);
         assert_eq!(sent(), [pixels(900., 600.)]);
         for width in [1000., 1100., 1200.] {
@@ -4260,11 +4450,12 @@ mod tests {
             view.hud.collapsed = false;
             cx.notify();
         });
-        click("input-menu", cx);
+        click("view-menu", cx);
         for on in [false, true] {
             click("keep-client-awake", cx);
             assert_eq!(awake(cx), on);
         }
+        click("host-menu", cx);
         commands(&mut receiver);
         for on in [false, true] {
             click("keep-host-awake", cx);
@@ -4273,8 +4464,8 @@ mod tests {
         }
         // An older host has nothing to switch.
         connect_with(&view, Capabilities::default(), cx);
-        assert!(cx.debug_bounds("keep-client-awake").is_some());
-        assert!(cx.debug_bounds("keep-host-awake").is_none());
+        assert!(cx.debug_bounds("host-menu").is_none());
+        assert!(cx.debug_bounds("menu").is_none());
 
         client_event(&view, ClientEvent::Disconnected("over".into()), cx);
         assert!(!awake(cx));
@@ -4347,7 +4538,7 @@ mod tests {
             ("host-lock", HostAction::Lock),
             ("host-tasks", HostAction::TaskManager),
         ] {
-            click("input-menu", cx);
+            click("host-menu", cx);
             click(button, cx);
             assert_eq!(actions(), [action]);
             assert!(cx.debug_bounds("menu").is_none());
@@ -4356,7 +4547,7 @@ mod tests {
             ("cancel-restart", vec![]),
             ("confirm-restart", vec![HostAction::Restart]),
         ] {
-            click("input-menu", cx);
+            click("host-menu", cx);
             click("host-restart", cx);
             assert_eq!(actions(), []);
             click(button, cx);
@@ -4365,8 +4556,8 @@ mod tests {
         }
 
         connect_with(&view, Capabilities::default(), cx);
-        click("input-menu", cx);
-        assert!(cx.debug_bounds("host-lock").is_none());
+        assert!(cx.debug_bounds("host-menu").is_none());
+        click("view-menu", cx);
         assert!(cx.debug_bounds("fps-60").is_none());
     }
 
@@ -4384,7 +4575,7 @@ mod tests {
             view.hud.collapsed = false;
             cx.notify();
         });
-        click("input-menu", cx);
+        click("host-menu", cx);
         commands(&mut receiver);
         for enabled in [true, false, true] {
             click("privacy-screen", cx);
@@ -4653,18 +4844,6 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// In small windows, not all of it fits.
-    fn scroll_menu_to_end(cx: &mut VisualTestContext) {
-        let position = bounds("menu", cx).center();
-        let delta = ScrollDelta::Lines(point(0., -100.));
-        cx.simulate_event(ScrollEvent {
-            position,
-            delta,
-            ..Default::default()
-        });
-        cx.run_until_parked();
-    }
-
     fn displays(count: usize) -> Vec<DisplayInfo> {
         (1..=count)
             .map(|number| DisplayInfo {
@@ -4809,13 +4988,13 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("stats-hud").is_none());
-        click("input-menu", cx);
-        // The longest menu does not leave the window.
-        let menu = bounds("menu", cx);
+        click("view-menu", cx);
+        // The longest menu fits without scrolling.
+        let (menu, last) = (bounds("menu", cx), bounds("keep-client-awake", cx));
+        assert!(last.bottom() < menu.bottom(), "{last:?} {menu:?}");
         assert!(menu.bottom() <= px(520.), "{menu:?}");
-        scroll_menu_to_end(cx);
         click("show-stats", cx);
-        click("input-menu", cx);
+        click("view-menu", cx);
 
         for edge in [
             ToolbarEdge::Top,
@@ -4842,10 +5021,10 @@ mod tests {
                 cx.run_until_parked();
                 let toast = bounds("toast", cx);
                 assert!(!toast.intersects(&bar) && !toast.intersects(&hud));
-                click("input-menu", cx);
+                click("view-menu", cx);
                 assert!(cx.debug_bounds("menu").is_some());
                 assert_eq!((bounds("stats-hud", cx), bounds("toast", cx)), (hud, toast));
-                click("input-menu", cx);
+                click("view-menu", cx);
             }
         }
 
@@ -4862,8 +5041,7 @@ mod tests {
         assert!(cx.debug_bounds("stats-hud").is_none());
         connect_with(&view, NO_CLIPBOARD, cx);
         assert!(cx.debug_bounds("stats-hud").is_some());
-        click("input-menu", cx);
-        scroll_menu_to_end(cx);
+        click("view-menu", cx);
         click("show-stats", cx);
         assert!(cx.debug_bounds("stats-hud").is_none());
     }
@@ -5063,7 +5241,7 @@ mod tests {
                 ..Default::default()
             };
             set_prefs(&view, dir.path(), prefs, cx);
-            for button in ["input-menu", "audio-menu"] {
+            for button in ["host-menu", "view-menu", "input-menu", "audio-menu"] {
                 click(button, cx);
                 let (bar, menu) = (bounds("toolbar", cx), bounds("menu", cx));
                 let gap = match edge {
@@ -5073,6 +5251,14 @@ mod tests {
                     ToolbarEdge::Right => bar.left() - menu.right(),
                 };
                 assert_eq!(gap, px(8.), "{edge:?}");
+                // It is next to its button.
+                let center = bounds(button, cx).center();
+                let beside = if edge.is_vertical() {
+                    menu.top() <= center.y && center.y <= menu.bottom()
+                } else {
+                    menu.left() <= center.x && center.x <= menu.right()
+                };
+                assert!(beside, "{edge:?} {button}: {menu:?} {center:?}");
                 assert!(menu.left() >= px(0.) && menu.right() <= px(800.));
                 assert!(menu.top() >= px(0.) && menu.bottom() <= px(600.));
             }
@@ -5090,6 +5276,12 @@ mod tests {
             }
             assert_eq!(open(cx), None, "{elsewhere}");
         }
+        // Escape closes it too, and typing goes on where it was.
+        click("expand", cx);
+        click("input-menu", cx);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(open(cx), None);
+        assert!(view.read_with(cx, |view, _| view.input_active));
     }
 
     #[gpui::test]
@@ -5124,6 +5316,7 @@ mod tests {
             click(item, cx);
         }
         assert_eq!(state(cx), [true, false, false, true, false, false, true]);
+        click("view-menu", cx);
         commands(&mut receiver);
         click("follow-Window", cx);
         let follow = ClientCommand::SetFollowMode(FollowMode::ActiveWindow);
@@ -5174,16 +5367,15 @@ mod tests {
             view.hud.capabilities = Capabilities::default();
             cx.notify();
         });
-        click("input-menu", cx);
-        for item in [
-            "follow-Off",
-            "quality-Balanced",
-            "hotkeys",
-            "game-mode",
-            "host-cursor",
-            "menu-sas",
+        assert!(cx.debug_bounds("host-menu").is_none());
+        for (menu, items) in [
+            ("input-menu", ["hotkeys", "game-mode", "host-cursor"]),
+            ("view-menu", ["follow-Off", "quality-Balanced", "fps-60"]),
         ] {
-            assert!(cx.debug_bounds(item).is_none(), "{item}");
+            click(menu, cx);
+            for item in items {
+                assert!(cx.debug_bounds(item).is_none(), "{item}");
+            }
         }
         click("codec-HEVC", cx);
         let chosen = view.read_with(cx, |view, _| view.hud.video_codec);
@@ -5197,7 +5389,7 @@ mod tests {
     fn a_recording_shows_in_the_toolbar_and_is_saved_at_the_end(cx: &mut TestAppContext) {
         let (view, mut receiver, cx) = live_view(None, cx);
         view.update(cx, |view, _| view.hud.collapsed = false);
-        click("input-menu", cx);
+        click("view-menu", cx);
         // There is nothing to capture yet.
         assert!(cx.debug_bounds("screenshot").is_none());
         view.update_in(cx, |view, window, cx| {
@@ -5577,6 +5769,20 @@ mod tests {
         let last = cx.debug_bounds("disconnect").unwrap();
         assert!(last.right() <= bar.right(), "{last:?} is outside {bar:?}");
         assert!(bar.left() >= px(0.) && bar.right() <= px(860.));
+
+        // Labels come only once there is room for them and everything else.
+        let narrow = bounds("view-menu", cx).size.width;
+        cx.simulate_resize(gpui::size(px(LABELS_WIDTH), px(520.)));
+        view.update(cx, |view, cx| {
+            view.target.name = "A computer with quite a long name".into();
+            view.hud.view_only = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(bounds("view-menu", cx).size.width > narrow);
+        let (bar, last) = (bounds("toolbar", cx), bounds("disconnect", cx));
+        assert!(last.right() <= bar.right(), "{last:?} is outside {bar:?}");
+        assert!(bar.left() >= px(0.) && bar.right() <= px(LABELS_WIDTH));
     }
 
     #[gpui::test]

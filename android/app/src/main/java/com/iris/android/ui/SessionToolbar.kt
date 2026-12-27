@@ -166,7 +166,7 @@ fun SessionToolbar(
                 IconButton(onOptions, fit) { Icon(painterResource(R.drawable.ic_sliders), "Options") }
                 IconButton({ collapsed = true }, fit) { Icon(painterResource(R.drawable.ic_collapse), "Collapse the toolbar") }
                 IconButton(onDisconnect, fit) {
-                    Icon(painterResource(R.drawable.ic_power), "Disconnect", tint = Palette.Danger)
+                    Icon(painterResource(R.drawable.ic_unplug), "Disconnect from ${state.hostName}", tint = Palette.Danger)
                 }
             }
         }

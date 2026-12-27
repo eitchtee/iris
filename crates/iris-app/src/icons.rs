@@ -13,6 +13,7 @@ macro_rules! icons {
 }
 
 icons! {
+    ACTIVITY = "activity.svg";
     ARROW_UP = "arrow-up.svg";
     CAMERA = "camera.svg";
     CHECK = "check.svg";
@@ -28,6 +29,7 @@ icons! {
     GAMEPAD = "gamepad.svg";
     GRIP = "grip.svg";
     KEYBOARD = "keyboard.svg";
+    LOCK = "lock.svg";
     MIC = "mic.svg";
     MAXIMIZE = "maximize-2.svg";
     MINIMIZE = "minimize-2.svg";
@@ -36,12 +38,13 @@ icons! {
     OS_APPLE = "os-apple.svg";
     OS_GENERIC = "os-generic.svg";
     OS_WINDOWS = "os-windows.svg";
-    POWER = "power.svg";
     RECORD = "record.svg";
+    RESTART = "restart.svg";
     SETTINGS = "settings.svg";
     SHARE = "share.svg";
     SHIELD_ALERT = "shield-alert.svg";
     SLIDERS = "sliders.svg";
+    UNPLUG = "unplug.svg";
     UPLOAD = "upload.svg";
     VOLUME = "volume-2.svg";
     VOLUME_MUTED = "volume-x.svg";

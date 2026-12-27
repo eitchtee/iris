@@ -598,13 +598,25 @@ impl Store {
 }
 
 /// A menu that a button of the session toolbar opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolbarMenu {
+    Host,
     Displays,
+    View,
     Input,
     Audio,
-    /// Asks whether to restart the host. Comes from `Input`.
+    /// Asks whether to restart the host. Comes from `Host`.
     ConfirmRestart,
+}
+
+impl ToolbarMenu {
+    /// The menu whose button leads to this one.
+    pub fn opened_by(self) -> Self {
+        match self {
+            Self::ConfirmRestart => Self::Host,
+            menu => menu,
+        }
+    }
 }
 
 /// What the session toolbar shows and which input mode it asks for.

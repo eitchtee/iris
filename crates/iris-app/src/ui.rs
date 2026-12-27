@@ -240,11 +240,6 @@ pub fn switch_row(
     label: &'static str,
     on: bool,
 ) -> Stateful<Div> {
-    let track = if on {
-        theme::ACCENT
-    } else {
-        theme::BORDER_STRONG
-    };
     row(first)
         .min_h(px(54.))
         .text_size(px(15.))
@@ -257,18 +252,26 @@ pub fn switch_row(
         .hover(|style| style.bg(rgb(theme::RAISED)))
         .focus_visible(|style| style.bg(rgb(theme::RAISED)))
         .child(div().flex_1().child(label))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .when(on, |track| track.justify_end())
-                .w(px(34.))
-                .h(px(20.))
-                .p(px(3.))
-                .rounded_full()
-                .bg(rgb(track))
-                .child(div().size(px(14.)).rounded_full().bg(rgb(theme::TEXT))),
-        )
+        .child(switch(on))
+}
+
+/// Shows whether the row that it is in is on.
+pub fn switch(on: bool) -> Div {
+    let track = if on {
+        theme::ACCENT
+    } else {
+        theme::BORDER_STRONG
+    };
+    div()
+        .flex()
+        .flex_none()
+        .when(on, |track| track.justify_end())
+        .w(px(34.))
+        .h(px(20.))
+        .p(px(3.))
+        .rounded_full()
+        .bg(rgb(track))
+        .child(div().size(px(14.)).rounded_full().bg(rgb(theme::TEXT)))
 }
 
 pub fn page(title: &'static str) -> Stateful<Div> {
@@ -372,11 +375,13 @@ pub fn segments() -> Div {
 
 /// One of a few choices next to each other. Callers set its role.
 pub fn segment(
-    id: &'static str,
-    label: &'static str,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
     count: Option<usize>,
     selected: bool,
 ) -> Stateful<Div> {
+    let (id, label) = (id.into(), label.into());
+    let selector = id.to_string();
     let (background, text) = if selected {
         (theme::BORDER, theme::TEXT)
     } else {
@@ -384,8 +389,8 @@ pub fn segment(
     };
     div()
         .id(id)
-        .debug_selector(|| id.into())
-        .aria_label(label)
+        .debug_selector(|| selector)
+        .aria_label(label.clone())
         .tab_index(0)
         .flex()
         .flex_none()
