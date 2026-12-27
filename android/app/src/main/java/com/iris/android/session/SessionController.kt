@@ -1,10 +1,12 @@
 package com.iris.android.session
 
+import android.Manifest
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyCharacterMap
 import android.view.Surface
+import androidx.annotation.RequiresPermission
 import com.iris.android.core.Capabilities
 import com.iris.android.core.DesktopState
 import com.iris.android.core.DisplayInfo
@@ -55,6 +57,8 @@ data class SessionState(
     val gameMode: Boolean = false,
     /** Sends no input to the host. Every session starts without it. */
     val viewOnly: Boolean = false,
+    /** Whether the host gets the microphone. Every connection starts without it. */
+    val microphone: Boolean = false,
     val desktop: DesktopState = DesktopState.UNKNOWN,
     val pointerLook: PointerLook = DEFAULT_POINTER,
     val softModifiers: Set<SoftKeyboard.Modifier> = emptySet(),
@@ -97,6 +101,7 @@ class SessionController(
         requestKeyframe = { main.post { if (live) control(SessionControl.RequestKeyframe) } },
     )
     private val audio = AudioPlayer()
+    private var mic: MicCapture? = null
     private val clipboard = ClipboardSync(context) { control(SessionControl.ClipboardUpdate(it)) }
     private val cursors = CursorImages()
     private var everConnected = false
@@ -180,6 +185,8 @@ class SessionController(
             is SessionEvent.GamepadRumble -> gamepads.rumble(event.index, event.lowFreq, event.highFreq)
             is SessionEvent.Error -> {
                 mutableState.update { it.copy(phase = Phase.Reconnecting) }
+                // The connection may come back when the user no longer thinks of it.
+                stopMicrophone()
                 releaseInput()
                 gamepads.release()
             }
@@ -300,6 +307,32 @@ class SessionController(
         if (hostGrabbed) followGrab(true)
     }
 
+    @RequiresPermission(Manifest.permission.RECORD_AUDIO)
+    fun startMicrophone() {
+        // The link can be lost while Android asks the user.
+        if (!live || mic != null) return
+        lateinit var started: MicCapture
+        started = MicCapture {
+            main.post {
+                if (mic === started) {
+                    stopMicrophone()
+                    mutableState.update { it.copy(problem = "The microphone can't be used.") }
+                }
+            }
+        }
+        mic = started
+        mutableState.update { it.copy(microphone = true, problem = null) }
+    }
+
+    fun stopMicrophone() {
+        mic?.release()
+        mic = null
+        mutableState.update { it.copy(microphone = false) }
+    }
+
+    fun microphoneDenied() =
+        mutableState.update { it.copy(problem = "Allow the microphone for Iris in Android's settings.") }
+
     /** For when the app loses the focus, and before keys change their meaning. */
     fun releaseInput() {
         softKeyboard.reset()
@@ -364,6 +397,7 @@ class SessionController(
         closed = true
         main.removeCallbacks(sendResolution)
         gamepads.close()
+        stopMicrophone()
         IrisCore.disconnectSession()
         clipboard.stop()
         audio.release()

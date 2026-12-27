@@ -71,7 +71,10 @@ pub enum BinaryFrame {
         timestamp_us: u64,
         data: Bytes,
     },
-    /// Opus packet, client to host.
+    /// Client to host: 48 kHz mono `i16` samples, little-endian. Only for hosts with
+    /// [`Capabilities::MIC`].
+    ///
+    /// [`Capabilities::MIC`]: crate::protocol::Capabilities::MIC
     Mic {
         data: Bytes,
     },

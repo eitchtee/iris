@@ -71,7 +71,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::GAMEPAD.0
         | Capabilities::TARGET_FPS.0
         | Capabilities::HOST_ACTIONS.0
-        | Capabilities::MATCH_RESOLUTION.0,
+        | Capabilities::MATCH_RESOLUTION.0
+        | Capabilities::MIC.0,
 );
 
 #[derive(Debug, Clone)]
@@ -159,6 +160,9 @@ pub enum ClientCommand {
         index: u8,
         state: GamepadState,
     },
+    /// 48 kHz mono `i16` samples, little-endian, 20 ms at a time. Not sent to hosts without
+    /// [`Capabilities::MIC`].
+    SendMic(Bytes),
     SendSas,
     /// Whether the host silences its own speakers.
     SetHostAudioMute(bool),
@@ -791,6 +795,7 @@ fn understands(host: Capabilities, command: &ClientCommand) -> bool {
         }
         ClientCommand::HostAction(_) => host.contains(Capabilities::HOST_ACTIONS),
         ClientCommand::SendGamepad { .. } => host.contains(Capabilities::GAMEPAD),
+        ClientCommand::SendMic(_) => host.contains(Capabilities::MIC),
         _ => true,
     }
 }
@@ -822,6 +827,13 @@ where
                     choices.remember(&command);
                     if !understands(host, &command) {
                         continue;
+                    }
+                    if let (ClientCommand::SendMic(pcm), Some(connection)) =
+                        (&command, &*quic.borrow())
+                    {
+                        if quic::send_mic(connection, pcm) {
+                            continue;
+                        }
                     }
                     // The next movement makes up for a lost one, and gamepads repeat themselves.
                     // Nothing would make up for a lost key.
@@ -867,6 +879,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SendGamepad { index, state } => {
             return binary(BinaryFrame::Gamepad { index, state })
         }
+        ClientCommand::SendMic(data) => return binary(BinaryFrame::Mic { data }),
         ClientCommand::SelectDisplay(display_id) => ControlMessage::SelectDisplay { display_id },
         ClientCommand::SetFollowMode(mode) => ControlMessage::SetFollowMode { mode },
         ClientCommand::RequestKeyframe => ControlMessage::RequestKeyframe,
@@ -1506,6 +1519,8 @@ mod tests {
         let fast = ControlMessage::SetTargetFps { fps: 120 };
         let (width, height) = (2560, 1600);
         let matching = ControlMessage::SetPreferredResolution { width, height };
+        let pcm = Bytes::from_static(&[1, 2]);
+        let mic = encode(ClientCommand::SendMic(pcm.clone())).unwrap();
         let action = HostAction::Lock;
         let lock = ControlMessage::HostAction { action };
         let keyframe = ControlMessage::RequestKeyframe;
@@ -1517,6 +1532,7 @@ mod tests {
         client.send(ClientCommand::SetTargetFps(120));
         client.send(ClientCommand::SetPreferredResolution { width, height });
         client.send(ClientCommand::HostAction(action));
+        client.send(ClientCommand::SendMic(pcm.clone()));
         let tcp = ClientCommand::SetMediaTransport(MediaTransportPref::Tcp);
         client.send(tcp);
         client.send(ClientCommand::RequestKeyframe);
@@ -1548,6 +1564,13 @@ mod tests {
                 assert_eq!(heard(&mut socket).await, text(message).unwrap());
             }
         }
+
+        host.capabilities = old | Capabilities::MIC;
+        drop(socket);
+        reconnecting(&mut events, 1).await;
+        socket = host.admit(&mut events).await;
+        client.send(ClientCommand::SendMic(pcm));
+        assert_eq!(heard(&mut socket).await, mic);
     }
 
     #[tokio::test]

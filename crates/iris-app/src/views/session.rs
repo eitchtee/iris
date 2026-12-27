@@ -37,6 +37,7 @@ use crate::integration::{
     DecoderFactory, FileSession, FileTransferBridge, FrameReceiver, VideoError, VideoPicture,
 };
 use crate::keys::KeyForwarder;
+use crate::mic::Microphone;
 use crate::native_cursor::RemoteCursor;
 use crate::state::{
     codec_label, display_label, follow_mode_label, quality_label, transport_label, HostOs,
@@ -202,6 +203,9 @@ pub struct SessionView {
     keep_awake: Option<KeepAwakeGuard>,
     /// Followed by the thread that plays the sound.
     muted: Arc<AtomicBool>,
+    /// Set while the host gets this device's microphone, with what waits for it to fail. Only the user
+    /// turns it on, for one connection at a time.
+    mic: Option<(Microphone, Task<()>)>,
     _updates: Task<()>,
     _pictures: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -304,6 +308,7 @@ impl SessionView {
             clipboard: None,
             keep_awake: None,
             muted,
+            mic: None,
             _updates: connection.updates,
             _pictures: connection.pictures,
             _subscriptions: subscriptions,
@@ -562,6 +567,8 @@ impl SessionView {
         self.phase = Phase::Reconnecting { attempt, reason };
         self.sync_keep_awake();
         self.clipboard = None;
+        // The connection may come back when the user no longer thinks of it.
+        self.mic = None;
         self.leave_picture();
         self.sync_focus(window, cx);
         // Only the first time, so that Tab can reach the button.
@@ -577,6 +584,7 @@ impl SessionView {
         self.stop_capture();
         self.files = None;
         self.clipboard = None;
+        self.mic = None;
         self.leave_picture();
         self.input_active = false;
         self.gamepads.set_active(false);
@@ -1010,6 +1018,28 @@ impl SessionView {
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         let muted = !self.muted.fetch_not(Relaxed);
         self.change_prefs(|prefs| prefs.audio_muted = muted);
+        cx.notify();
+    }
+
+    fn toggle_mic(&mut self, cx: &mut Context<Self>) {
+        if self.mic.take().is_none() {
+            let (failed, mut failure) = mpsc::unbounded_channel();
+            // Weak, because a sender would keep the session open.
+            let commands = self.client.sender().downgrade();
+            let mic = Microphone::start(commands, move |error| {
+                let _ = failed.send(error);
+            });
+            let failure = cx.spawn(async move |this, cx| {
+                if let Some(error) = failure.recv().await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.mic = None;
+                        this.notice = Some(error);
+                        cx.notify();
+                    });
+                }
+            });
+            self.mic = Some((mic, failure));
+        }
         cx.notify();
     }
 
@@ -1515,6 +1545,18 @@ impl SessionView {
         })
     }
 
+    fn mic_badge(&self) -> Option<AnyElement> {
+        self.mic.as_ref()?;
+        let badge = div()
+            .id("mic-badge")
+            .debug_selector(|| "mic-badge".into())
+            .flex()
+            .flex_none()
+            .justify_center()
+            .child(icon(icons::MIC, 14., theme::ACCENT_BRIGHT));
+        Some(with_tooltip(badge, "The host gets your microphone").into_any_element())
+    }
+
     /// In game mode the pointer is locked, so nothing in the full bar could be clicked.
     fn collapsed(&self) -> bool {
         self.hud.collapsed || self.hud.game_mode
@@ -1523,7 +1565,10 @@ impl SessionView {
     fn toolbar(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> AnyElement {
         if !self.collapsed() {
             self.full_bar(edge, cx).into_any_element()
-        } else if self.hud.view_only || self.env.toolbar.read(cx).prefs().collapsed_items.any() {
+        } else if self.hud.view_only
+            || self.mic.is_some()
+            || self.env.toolbar.read(cx).prefs().collapsed_items.any()
+        {
             self.collapsed_bar(edge, cx).into_any_element()
         } else {
             self.handle_bar(edge, cx).into_any_element()
@@ -1631,6 +1676,7 @@ impl SessionView {
             .child(self.grip(vertical, cx))
             .children(monitors.into_iter().flatten())
             .children(self.view_only_badge(vertical))
+            .children(self.mic_badge())
             .children(status.into_iter().flatten())
             .children(items.disconnect.then(|| small(disconnect_button())))
             .child(
@@ -1849,6 +1895,7 @@ impl SessionView {
             _ => group.extend(self.desktop_badge(vertical)),
         }
         group.extend(self.view_only_badge(vertical));
+        group.extend(self.mic_badge());
         group
     }
 
@@ -2221,6 +2268,13 @@ impl SessionView {
         let mute = check_row("mute", "Mute client audio", self.muted.load(Relaxed))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
         let mut items = vec![mute.into_any_element()];
+        if self.hud.capabilities.contains(Capabilities::MIC) {
+            items.push(
+                check_row("mic", "Microphone", self.mic.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_mic(cx)))
+                    .into_any_element(),
+            );
+        }
         if self
             .hud
             .capabilities
@@ -3108,6 +3162,52 @@ mod tests {
             view.toggle_clipboard(cx);
         });
         assert_eq!(state(), (false, true));
+    }
+
+    #[gpui::test]
+    fn the_microphone_is_off_until_asked_for_and_after_a_lost_link(cx: &mut TestAppContext) {
+        let (view, _commands, cx) = live_view(None, cx);
+        connect_with(&view, Capabilities::default(), cx);
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            cx.notify();
+        });
+        click("audio-menu", cx);
+        assert!(cx.debug_bounds("mic").is_none(), "the host lacks it");
+        connect_with(&view, Capabilities::MIC, cx);
+        assert!(cx.debug_bounds("mic").is_some());
+        assert!(cx.debug_bounds("mic-badge").is_none());
+
+        let turn_on = |cx: &mut VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.mic = Some((Microphone::for_test(), Task::ready(())));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        turn_on(cx);
+        assert!(cx.debug_bounds("mic-badge").is_some());
+        click("mic", cx);
+        assert!(view.read_with(cx, |view, _| view.mic.is_none()));
+
+        turn_on(cx);
+        // Also without any items in the collapsed toolbar.
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("mic-badge").is_some());
+        let reason = "gone".into();
+        let lost = ClientEvent::Reconnecting { attempt: 1, reason };
+        client_event(&view, lost, cx);
+        connect_with(&view, Capabilities::MIC, cx);
+        assert!(view.read_with(cx, |view, _| view.mic.is_none()));
+        assert!(cx.debug_bounds("mic-badge").is_none());
+
+        turn_on(cx);
+        client_event(&view, ClientEvent::Disconnected("bye".into()), cx);
+        assert!(view.read_with(cx, |view, _| view.mic.is_none()));
     }
 
     #[gpui::test]

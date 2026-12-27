@@ -43,6 +43,7 @@ use tokio::{
 };
 
 use crate::{
+    backend::Microphone,
     clean_name, discovery, quic,
     server::{Host, Live},
     ActiveSessionInfo, CapturedFrame, HostBackend, HostSessionEvent, PairingPrompt,
@@ -66,6 +67,8 @@ const MOUSE_GRAB_TICK: Duration = Duration::from_millis(100);
 const CURSOR_SHAPE_TICK: Duration = Duration::from_millis(50);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const STREAM_RETRY: Duration = Duration::from_secs(2);
+/// A client whose microphone is silent for this long has turned it off.
+const MIC_IDLE: Duration = Duration::from_secs(2);
 
 const MIN_KBPS: u32 = 500;
 
@@ -525,6 +528,8 @@ struct Session {
     /// To the thread that has the virtual gamepads, since the first input for one. It unplugs them
     /// when this is dropped.
     gamepads: Option<Sender<GamepadInput>>,
+    /// Plays the client's microphone while it sends, and when it last did.
+    mic: Option<(Microphone, Instant)>,
     /// Set while the client wants the displays to stay on.
     keep_awake: Option<KeepAwakeGuard>,
     /// Of the client's last update, and of ours.
@@ -611,6 +616,7 @@ impl Session {
             cursor_shape: CursorShapeTracker::default(),
             mode: InputMode::Desktop,
             gamepads: None,
+            mic: None,
             keep_awake: None,
             clipboard_sequence: None,
             clipboard_sent: 0,
@@ -672,6 +678,7 @@ impl Session {
         }
 
         self.follow_displays()?;
+        self.mic.take_if(|(_, last)| last.elapsed() > MIC_IDLE);
 
         let stopped = self
             .stream
@@ -861,6 +868,9 @@ impl Session {
                 let _ = gamepads.send(GamepadInput::ReleaseAll);
             }
         }
+        if !allowed.audio {
+            self.mic = None;
+        }
         if !allowed.clipboard {
             // Either side may copy something else before it is allowed again.
             self.clipboard_hash = None;
@@ -905,8 +915,8 @@ impl Session {
                         self.input(InputEvent::RawKey { hid_usage, down })
                     }
                     BinaryFrame::Gamepad { index, state } => self.gamepad(index, state),
+                    BinaryFrame::Mic { data } => self.play_mic(&data),
                     BinaryFrame::GamepadRumble { .. }
-                    | BinaryFrame::Mic { .. }
                     | BinaryFrame::Video { .. }
                     | BinaryFrame::Audio { .. } => {}
                 }
@@ -1045,6 +1055,20 @@ impl Session {
         };
         if allowed {
             self.host.backend.input(event, self.active.as_ref());
+        }
+    }
+
+    fn play_mic(&mut self, pcm: &[u8]) {
+        if !self.allowed.borrow().audio {
+            return;
+        }
+        let now = Instant::now();
+        if self.mic.is_none() {
+            self.mic = self.host.backend.microphone().map(|play| (play, now));
+        }
+        if let Some((play, last)) = &mut self.mic {
+            play(pcm);
+            *last = now;
         }
     }
 

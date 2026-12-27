@@ -116,10 +116,12 @@ fun SessionToolbar(
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
     ) {
         if (collapsed) {
-            val label = if (state.viewOnly) "Show the toolbar. $VIEW_ONLY" else "Show the toolbar"
+            val label = listOfNotNull("Show the toolbar", VIEW_ONLY.takeIf { state.viewOnly }, MIC_ON.takeIf { state.microphone })
+                .joinToString(". ")
             TextButton({ collapsed = false }, Modifier.semantics { contentDescription = label }) {
                 Text(state.hostName, color = Palette.Text)
                 if (state.viewOnly) Badge(VIEW_ONLY)
+                if (state.microphone) MicBadge()
             }
             return@Surface
         }
@@ -149,6 +151,7 @@ fun SessionToolbar(
                     }
                     if (gamepad) Toggle(R.drawable.ic_gamepad, "Gamepad", state.prefs.virtualGamepad, fit, onGamepad)
                     if (state.viewOnly) Badge(VIEW_ONLY)
+                    if (state.microphone) MicBadge()
                     Locked(state.desktop)
                 }
                 if (files) {
@@ -166,6 +169,15 @@ fun SessionToolbar(
 
 private val PADDING = 6.dp
 private const val VIEW_ONLY = "View only"
+private const val MIC_ON = "Microphone on"
+
+@Composable
+private fun MicBadge() = Icon(
+    painterResource(R.drawable.ic_mic),
+    MIC_ON,
+    Modifier.padding(horizontal = 6.dp).size(18.dp),
+    tint = MaterialTheme.colorScheme.primary,
+)
 
 /** All displays in the room of one button. */
 @Composable

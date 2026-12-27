@@ -1,5 +1,9 @@
 package com.iris.android.ui
 
+import android.Manifest
+import android.annotation.SuppressLint
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -43,7 +47,7 @@ import com.iris.android.session.SessionController
 import com.iris.android.session.SessionState
 import kotlin.math.roundToInt
 
-/** Everything but game mode and view-only mode is kept for the next session with the host. */
+/** Everything but game mode, view-only mode and the microphone is kept for the next session with the host. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionOptions(
@@ -133,6 +137,7 @@ fun SessionOptions(
         Option("Share the clipboard", prefs.shareClipboard, state.has(Capabilities.CLIPBOARD)) {
             session.change { old -> old.copy(shareClipboard = it) }
         }
+        if (state.has(Capabilities.MIC)) Microphone(session, state.microphone)
         Option("Mute here", prefs.audioMuted) { session.change { old -> old.copy(audioMuted = it) } }
         Option("Mute the host's speakers", prefs.hostAudioMuted, state.has(Capabilities.HOST_AUDIO_MUTE)) {
             session.change { old -> old.copy(hostAudioMuted = it) }
@@ -153,6 +158,18 @@ fun SessionOptions(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
             ) { Text("Send Ctrl+Alt+Del") }
         }
+    }
+}
+
+/** Asks for the permission when it is turned on, which does nothing if there is one. */
+@SuppressLint("MissingPermission")
+@Composable
+private fun Microphone(session: SessionController, on: Boolean) {
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) session.startMicrophone() else session.microphoneDenied()
+    }
+    Option("Microphone", on) {
+        if (it) permission.launch(Manifest.permission.RECORD_AUDIO) else session.stopMicrophone()
     }
 }
 

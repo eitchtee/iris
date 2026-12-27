@@ -45,6 +45,8 @@ pub mod keep_awake;
 pub mod live_audio;
 pub mod live_capture;
 pub mod live_input;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod live_mic;
 pub mod login;
 #[cfg(target_os = "macos")]
 pub mod mac;

@@ -17,7 +17,7 @@ use crate::{server::Host, session::SILENCE_TIMEOUT};
 /// For the TLS handshake and the token together.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TOKEN: usize = 128;
-/// Input frames are tiny, and Opus packets have at most 1275 bytes.
+/// Input frames are tiny, and 20 ms of a microphone have 1920 bytes.
 const MAX_INPUT: usize = 4 << 10;
 /// How much may be on its way. More would queue up on a slow connection, where the encoder
 /// should notice and lower the bitrate.

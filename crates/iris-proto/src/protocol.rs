@@ -57,6 +57,10 @@ impl Capabilities {
     /// The host can change the resolution of its displays, for clients that ask with
     /// [`ControlMessage::SetPreferredResolution`].
     pub const MATCH_RESOLUTION: Self = Self(1 << 21);
+    /// The host plays [`BinaryFrame::Mic`].
+    ///
+    /// [`BinaryFrame::Mic`]: crate::frame::BinaryFrame::Mic
+    pub const MIC: Self = Self(1 << 22);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

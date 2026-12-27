@@ -31,6 +31,9 @@ use iris_voxl::{
 use parking_lot::Mutex;
 use tokio::sync::{mpsc as async_mpsc, watch};
 
+/// Plays 48 kHz mono `i16` samples, little-endian, until it is dropped. Must not block.
+pub type Microphone = Box<dyn FnMut(&[u8]) + Send>;
+
 /// What sessions do to the host machine. Sessions share one backend.
 ///
 /// Every method except [`open_display`](Self::open_display) and [`gamepads`](Self::gamepads) is
@@ -122,6 +125,11 @@ pub trait HostBackend: Send + Sync {
     /// Starts capturing what the machine plays, until the receiver is dropped. It gets only
     /// [`BinaryFrame::Audio`]. `None` if this backend has no sound.
     fn audio(&self) -> Option<async_mpsc::Receiver<BinaryFrame>> {
+        None
+    }
+
+    /// Opens a device that plays a client's microphone. `None` if this backend has none.
+    fn microphone(&self) -> Option<Microphone> {
         None
     }
 
@@ -252,7 +260,8 @@ impl HostBackend for LiveHostBackend {
             all = all
                 | Capabilities::CURSOR_SHAPE
                 | Capabilities::STREAM_QUALITY
-                | Capabilities::MATCH_RESOLUTION;
+                | Capabilities::MATCH_RESOLUTION
+                | Capabilities::MIC;
         }
         // Not kept, so that the driver can be installed while the host runs.
         if gamepad_available() {
@@ -333,6 +342,14 @@ impl HostBackend for LiveHostBackend {
         live_audio::stream()
             .inspect_err(|e| log::warn!("no sound: {e}"))
             .ok()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn microphone(&self) -> Option<Microphone> {
+        let sink = iris_voxl::live_mic::MicSink::open()
+            .inspect_err(|e| log::warn!("cannot play the client's microphone: {e}"))
+            .ok()?;
+        Some(Box::new(move |pcm| sink.push(pcm)))
     }
 
     fn set_audio_muted(&self, muted: bool) {

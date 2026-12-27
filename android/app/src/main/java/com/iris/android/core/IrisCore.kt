@@ -63,6 +63,9 @@ object IrisCore {
         ry: Int,
     )
 
+    /** 20 ms of the microphone: 48 kHz, mono, 16 bits, little-endian. Only hosts with [Capabilities.MIC] get it. */
+    external fun sendMic(pcmData: ByteArray)
+
     external fun sendText(text: String)
 
     external fun releaseAllKeys()

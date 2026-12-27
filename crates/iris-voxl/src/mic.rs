@@ -57,6 +57,19 @@ pub struct Queue {
     dropped: usize,
     /// Times the jitter queue ran dry mid-stream (each one is an audible gap).
     underruns: usize,
+    /// Set once nothing more will be played, which closes the device.
+    pub closed: bool,
+}
+
+impl Queue {
+    pub fn push(&mut self, samples: impl IntoIterator<Item = i16>) {
+        self.samples.extend(samples);
+        let over = self.samples.len().saturating_sub(MAX_QUEUED);
+        if over > 0 {
+            self.samples.drain(..over);
+            self.dropped += over;
+        }
+    }
 }
 
 /// The next 20 ms to play: queued audio once the jitter buffer has filled, else silence.
@@ -149,9 +162,9 @@ pub fn spawn(sink: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
         #[cfg(target_os = "linux")]
         let run = move || writer(std::ffi::CString::new(sink).unwrap(), queue);
         #[cfg(target_os = "macos")]
-        let run = move || crate::mac::mic::play(&sink, queue);
+        let run = move || crate::mac::mic::play(Some(&sink), queue);
         #[cfg(windows)]
-        let run = move || crate::win::mic::play(&sink, queue);
+        let run = move || crate::win::mic::play(Some(&sink), queue);
         std::thread::Builder::new()
             .name("mic-out".into())
             .spawn(run)
@@ -178,15 +191,7 @@ pub fn spawn(sink: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
                     c.send(Out::Text(format!("{{\"t\":\"mic\",\"on\":{on}}}")));
                 }
             };
-            let push = |samples: &[i16]| {
-                let mut q = queue.lock();
-                q.samples.extend(samples);
-                let over = q.samples.len().saturating_sub(MAX_QUEUED);
-                if over > 0 {
-                    q.samples.drain(..over);
-                    q.dropped += over;
-                }
-            };
+            let push = |samples: &[i16]| queue.lock().push(samples.iter().copied());
             let reset = || {
                 let mut q = queue.lock();
                 let stats = (q.dropped, q.underruns);

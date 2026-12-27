@@ -224,4 +224,5 @@ object Capabilities {
     const val TARGET_FPS = 1 shl 18
     const val HOST_ACTIONS = 1 shl 19
     const val MATCH_RESOLUTION = 1 shl 21
+    const val MIC = 1 shl 22
 }

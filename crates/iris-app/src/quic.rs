@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use iris_proto::frame::BinaryFrame;
 use iris_proto::protocol::{MediaTransport, QUIC_ALPN, QUIC_ATTACHED};
 use quinn::crypto::rustls::QuicClientConfig;
@@ -24,6 +24,8 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FRAME: usize = 32 << 20;
 /// Pictures on their way, and some sound. A client that is this far behind slows the host down.
 const MAX_STREAMS: u32 = 64;
+/// 10 ms of the microphone. The usual 20 ms are too large for a datagram.
+const MIC_DATAGRAM: usize = 960;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -118,6 +120,17 @@ pub(crate) async fn run(
             return pending().await;
         }
     }
+}
+
+/// Sends 48 kHz mono `i16` samples in datagrams, because sound that is sent again comes too late.
+/// Returns whether that worked.
+pub(crate) fn send_mic(connection: &Connection, pcm: &Bytes) -> bool {
+    pcm.chunks(MIC_DATAGRAM).all(|part| {
+        let data = pcm.slice_ref(part);
+        let mut buffer = BytesMut::new();
+        BinaryFrame::Mic { data }.encode(&mut buffer);
+        connection.send_datagram(buffer.freeze()).is_ok()
+    })
 }
 
 /// Reads all streams at the same time, so that a lost packet holds up only what depends on it.

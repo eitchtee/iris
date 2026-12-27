@@ -21,7 +21,8 @@ pub mod trust;
 pub mod win_service;
 
 pub use backend::{
-    CapturedFrame, CapturedPlane, FrameSource, HostBackend, LiveHostBackend, StubBackend,
+    CapturedFrame, CapturedPlane, FrameSource, HostBackend, LiveHostBackend, Microphone,
+    StubBackend,
 };
 pub use error::HostError;
 pub use files::FileAccess;

@@ -4,10 +4,13 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- For the motors of gamepads. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Asked for when the user turns on the microphone in a session. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- For updates of the app itself. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <!-- No backups: a second device with the same key would pass for this one. -->
     <application

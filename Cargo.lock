@@ -3070,6 +3070,7 @@ dependencies = [
  "arboard",
  "bytes",
  "clipboard-win",
+ "cpal",
  "dirs",
  "form_urlencoded",
  "futures-util",

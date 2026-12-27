@@ -44,7 +44,7 @@ pub fn find_device(name: Option<&str>) -> Option<String> {
         }
         None => {
             log::warn!(
-                "microphone off: no {} (install a virtual audio cable such as VB-CABLE, or \
+                "microphone: no {} (install a virtual audio cable such as VB-CABLE, or \
                  pick one with --microphone-device). Output devices: {}",
                 name.map(|n| format!("output device \"{n}\""))
                     .unwrap_or_else(|| "virtual cable output device".into()),
@@ -58,11 +58,11 @@ pub fn find_device(name: Option<&str>) -> Option<String> {
     }
 }
 
-/// Plays into the device until it fails.
-fn run(id: &str, queue: &Mutex<Queue>, frame: &mut [i16]) -> Result<(), String> {
+/// Plays into the device until it fails or the queue is closed.
+fn run(id: Option<&str>, queue: &Mutex<Queue>, frame: &mut [i16]) -> Result<(), String> {
     let e = |e: windows::core::Error| e.to_string();
     unsafe {
-        let client: IAudioClient = device(Some(id))?.Activate(CLSCTX_ALL, None).map_err(e)?;
+        let client: IAudioClient = device(id)?.Activate(CLSCTX_ALL, None).map_err(e)?;
         let fmt = wave_format(1, false);
         // 60 ms of buffer; kept 40-60 ms full.
         client
@@ -78,7 +78,7 @@ fn run(id: &str, queue: &Mutex<Queue>, frame: &mut [i16]) -> Result<(), String> 
         let size = client.GetBufferSize().map_err(e)? as usize;
         let render: IAudioRenderClient = client.GetService().map_err(e)?;
         let mut started = false;
-        loop {
+        while !queue.lock().closed {
             let free = size - client.GetCurrentPadding().map_err(e)? as usize;
             if free >= FRAME {
                 let p = render.GetBuffer(FRAME as u32).map_err(e)?;
@@ -94,16 +94,18 @@ fn run(id: &str, queue: &Mutex<Queue>, frame: &mut [i16]) -> Result<(), String> 
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    Ok(())
 }
 
-/// Plays the microphone queue into the device with ID `id`, forever.
-pub fn play(id: &str, queue: Arc<Mutex<Queue>>) {
+/// Plays the microphone queue into the device with ID `id`, or the default output device, until the
+/// queue is closed.
+pub fn play(id: Option<&str>, queue: Arc<Mutex<Queue>>) {
     com_init();
     let mut frame = vec![0i16; FRAME];
-    loop {
+    while !queue.lock().closed {
         if let Err(e) = run(id, &queue, &mut frame) {
             log::warn!("microphone: playback failed ({e}); retrying");
+            std::thread::sleep(Duration::from_secs(2));
         }
-        std::thread::sleep(Duration::from_secs(2));
     }
 }

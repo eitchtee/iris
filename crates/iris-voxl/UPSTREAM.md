@@ -29,6 +29,7 @@ Added:
 - `src/win/gpu.rs`: keeps Windows pictures on the GPU, from capture to encoder.
 - `src/follow.rs`: which display has the cursor and the active window, and when to follow them.
 - `src/live_input.rs`: injects input for both modes, on any display, and releases what is held.
+- `src/live_mic.rs`: plays a client's microphone without voxl's `Hub`, until it is dropped.
 - `src/gamepad.rs`: virtual Xbox 360 gamepads, through the ViGEmBus driver on Windows.
 - `src/win_desktop.rs`: which Windows desktop has the input, following it, and Ctrl+Alt+Del.
 - `src/cursor_shape.rs`: what the cursor looks like, and what to tell a client about it.
@@ -41,7 +42,10 @@ Changed:
 - `build.rs`: x264, libyuv, Opus and esbuild run only for the features below.
 - `src/lib.rs`: modules are public. The server start-up code moved unchanged to `src/serve.rs`.
 - `src/win/audio_device.rs`: split from `src/win/audio.rs`, so the microphone builds without Opus.
-- `src/mic.rs`: Opus packets are ignored without `opus-audio`; PCM still works.
+- `src/mic.rs`: Opus packets are ignored without `opus-audio`; PCM still works. `Queue::push` was
+  split out, and `Queue::closed` added.
+- `src/win/mic.rs`, `src/mac/mic.rs`: `play` ends once its queue is closed, and plays into the default
+  output device without an ID.
 - `src/server.rs`: the web page's routes need `web-client`.
 - `src/win/capture.rs`: `Capturer::convert` needs `x264`, because it uses libyuv. `open_dup` takes
   the output to duplicate, and it and `Dup` are visible to the crate. `duplicate` was split out of it.

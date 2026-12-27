@@ -15,7 +15,7 @@ use iris_app::Store;
 use iris_host::trust::{load_or_create_identity, TrustStore};
 use iris_host::{
     control_ipc, FileAccess, FrameSource, HostBackend, HostConfig, HostHandle, HostServer,
-    SessionPermissions, StubBackend,
+    Microphone, SessionPermissions, StubBackend,
 };
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
@@ -371,6 +371,14 @@ impl HostBackend for GreyDisplay {
 
 /// Shares [`GreyDisplay`] with a client that is paired already.
 async fn share_grey_display(dir: &std::path::Path, client: &DeviceIdentity) -> HostHandle {
+    share(dir, client, Arc::new(GreyDisplay)).await
+}
+
+async fn share(
+    dir: &std::path::Path,
+    client: &DeviceIdentity,
+    backend: Arc<dyn HostBackend>,
+) -> HostHandle {
     load_or_create_identity(dir).unwrap();
     let trust = TrustStore::load(dir).unwrap();
     trust.add_trusted(&client.public_key(), "laptop").unwrap();
@@ -378,7 +386,7 @@ async fn share_grey_display(dir: &std::path::Path, client: &DeviceIdentity) -> H
     let mut config = HostConfig::new(dir.into(), pairing);
     config.bind_addr = (Ipv4Addr::LOCALHOST, 0).into();
     config.files = FileAccess::Jailed(dir.join("files"));
-    config.backend = Arc::new(GreyDisplay);
+    config.backend = backend;
     HostServer::start(config).await.unwrap()
 }
 
@@ -436,6 +444,51 @@ async fn the_transport_switches_while_the_video_goes_on() {
         plays_over(&mut events, transport, &mut last).await;
     }
     client.send(ClientCommand::Disconnect);
+}
+
+/// Passes on what clients' microphones send.
+struct Listener(mpsc::UnboundedSender<Vec<u8>>);
+
+impl HostBackend for Listener {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::MIC
+    }
+
+    fn displays(&self) -> Result<Vec<DisplayInfo>, String> {
+        Ok(Vec::new())
+    }
+
+    fn open_display(&self, _: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
+        Err("there is none".into())
+    }
+
+    fn microphone(&self) -> Option<Microphone> {
+        let heard = self.0.clone();
+        Some(Box::new(move |pcm| heard.send(pcm.into()).unwrap()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_microphone_takes_datagrams_or_tcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = DeviceIdentity::generate();
+    let (sender, mut heard) = mpsc::unbounded_channel();
+    let host = share(dir.path(), &laptop, Arc::new(Listener(sender))).await;
+    let (client, mut events) = connect(host.status().bind_addr.port(), &laptop);
+    // 20 ms, too much for a datagram.
+    let pcm: Vec<u8> = (0..1920).map(|n| n as u8).collect();
+    for (transport, frames) in [(MediaTransport::Quic, 2), (MediaTransport::Tcp, 1)] {
+        until!(events, ClientEvent::MediaTransport(now) if now == transport => ());
+        client.send(ClientCommand::SendMic(pcm.clone().into()));
+        let mut got = Vec::new();
+        for _ in 0..frames {
+            let frame = timeout(Duration::from_secs(5), heard.recv()).await;
+            got.push(frame.expect("nothing came").unwrap());
+        }
+        assert!(got.iter().all(|frame| frame.len() == pcm.len() / frames));
+        assert_eq!(got.concat(), pcm);
+        client.send(ClientCommand::SetMediaTransport(MediaTransportPref::Tcp));
+    }
 }
 
 /// Passes TCP connections and one client's UDP packets on to `host`. Aborting the second task

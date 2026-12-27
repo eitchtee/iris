@@ -16,7 +16,7 @@ use iris_host::{
     tls::certificate_fingerprint,
     ActiveSessionInfo, CapturedFrame, CapturedPlane, FileAccess, FrameSource, HostBackend,
     HostConfig, HostError, HostHandle, HostServer, HostSessionEvent, KeepAwakeGuard,
-    LiveHostBackend, PairingPrompt, SessionPermissions, TrustStore,
+    LiveHostBackend, Microphone, PairingPrompt, SessionPermissions, TrustStore,
 };
 use iris_proto::{
     auth::{content_sha256, DeviceIdentity},
@@ -77,6 +77,8 @@ struct TestBackend {
     /// The frame rates that capturing was told.
     rates: Arc<Mutex<Vec<u32>>>,
     gamepads: Arc<Mutex<Vec<GamepadCall>>>,
+    /// What the device for microphones did.
+    mic: Arc<Mutex<Vec<String>>>,
     /// The displays whose width a client has changed, and the changes in order.
     widths: Arc<Mutex<Widths>>,
 }
@@ -96,6 +98,14 @@ impl Drop for MockMode {
         let held = widths.now.iter().position(|(id, _)| *id == self.1);
         widths.now.remove(held.unwrap());
         widths.log.push(format!("{} back", self.1));
+    }
+}
+
+struct MockMic(Arc<Mutex<Vec<String>>>);
+
+impl Drop for MockMic {
+    fn drop(&mut self) {
+        self.0.lock().push("closed".into());
     }
 }
 
@@ -253,6 +263,14 @@ impl HostBackend for TestBackend {
         let (sender, receiver) = mpsc::channel(4);
         self.audio.lock().push(sender);
         Some(receiver)
+    }
+
+    fn microphone(&self) -> Option<Microphone> {
+        let device = MockMic(self.mic.clone());
+        device.0.lock().push("open".into());
+        Some(Box::new(move |pcm| {
+            device.0.lock().push(format!("{pcm:?}"));
+        }))
     }
 
     fn set_audio_muted(&self, muted: bool) {
@@ -1571,7 +1589,7 @@ async fn attach(host: &HostHandle, token: &str) -> Result<quinn::Connection, Str
     tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
     let config = quinn::ClientConfig::new(Arc::new(crypto));
-    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
     let connection = endpoint
         .connect_with(config, host.status().bind_addr, "iris")
         .unwrap()
@@ -2552,6 +2570,56 @@ async fn sound_can_be_turned_off_and_on() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_microphone_plays_only_while_it_sends_and_sound_is_allowed() {
+    let mut f = start().await;
+    let (mut client, token) = Client::paired(&f).await;
+    let id = session_id(&mut f).await;
+    let mic = |sample| BinaryFrame::Mic {
+        data: vec![sample, 0].into(),
+    };
+    let done = f.backend.mic.clone();
+    let took = || std::mem::take(&mut *done.lock());
+    client.sync().await;
+    assert!(took().is_empty(), "opened before there was any sound");
+    client.send_frame(mic(1)).await;
+    client.send_frame(mic(2)).await;
+    client.sync().await;
+    assert_eq!(took(), ["open", "[1, 0]", "[2, 0]"]);
+
+    let audio = false;
+    f.host
+        .set_session_permissions(id, SessionPermissions { audio, ..ALL });
+    eventually(|| !done.lock().is_empty()).await;
+    client.send_frame(mic(3)).await;
+    client.sync().await;
+    assert_eq!(took(), ["closed"]);
+
+    f.host.set_session_permissions(id, ALL);
+    let quic = attach(&f.host, &token).await.unwrap();
+    let encoded = |sample| {
+        let mut buffer = Default::default();
+        mic(sample).encode(&mut buffer);
+        buffer.freeze()
+    };
+    quic.send_datagram(encoded(4)).unwrap();
+    eventually(|| done.lock().len() == 2).await;
+    let mut stream = quic.open_uni().await.unwrap();
+    stream.write_all(&encoded(5)).await.unwrap();
+    stream.finish().unwrap();
+    eventually(|| done.lock().len() == 3).await;
+    assert_eq!(took(), ["open", "[4, 0]", "[5, 0]"]);
+
+    // The client has turned it off.
+    eventually(|| !done.lock().is_empty()).await;
+    assert_eq!(took(), ["closed"]);
+    client.send_frame(mic(6)).await;
+    client.sync().await;
+    drop(client);
+    eventually(|| done.lock().len() == 3).await;
+    assert_eq!(took(), ["open", "[6, 0]", "closed"]);
 }
 
 #[tokio::test]

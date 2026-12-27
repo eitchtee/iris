@@ -10,7 +10,7 @@ use iris_proto::frame::BinaryFrame;
 use iris_proto::hid::HidUsage;
 use iris_proto::protocol::{InputEvent, MouseButton, VideoCodec};
 use jni::errors::Error as JniError;
-use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jstring};
 use jni::{JNIEnv, JavaVM};
 use tokio::runtime::Runtime;
@@ -406,6 +406,18 @@ extern "system" fn Java_com_iris_android_core_IrisCore_sendGamepad(
     let triggers = [left_trigger, right_trigger];
     if let Some(command) = gamepad::command(index, buttons, triggers, [lx, ly, rx, ry]) {
         send(command);
+    }
+}
+
+#[no_mangle]
+extern "system" fn Java_com_iris_android_core_IrisCore_sendMic(
+    env: JNIEnv,
+    _: JObject,
+    pcm: JByteArray,
+) {
+    // Fails only if an exception is on its way already.
+    if let Ok(pcm) = env.convert_byte_array(&pcm) {
+        send(ClientCommand::SendMic(pcm.into()));
     }
 }
 

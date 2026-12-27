@@ -122,6 +122,7 @@ Unknown bits are ignored.
 | 18 | `TARGET_FPS` (see [Frame rate](#frame-rate)) |
 | 19 | `HOST_ACTIONS` (see [Host actions](#host-actions)) |
 | 21 | `MATCH_RESOLUTION` (see [Matching the client's resolution](#matching-the-clients-resolution)) |
+| 22 | `MIC` (see [Microphone](#microphone)) |
 
 ## Binary frames
 
@@ -132,7 +133,7 @@ WebSocket message, QUIC stream or datagram.
 | --- | --- | --- |
 | `0x01` | Video, H.264 or HEVC NAL units in Annex B format | `flags: u8`, `timestamp_us: u64`, `display_gen: u32`, data: rest |
 | `0x02` | [Audio](#audio), host → client | `timestamp_us: u64`, data: rest |
-| `0x03` | Microphone, Opus, client → host | data: rest |
+| `0x03` | [Microphone](#microphone), client → host | PCM: rest |
 | `0x04` | Relative mouse move | `dx: i32`, `dy: i32` |
 | `0x05` | Raw key | `hid_usage: u16`, `down: u8` (0 or 1) |
 | `0x06` | [Gamepad](#gamepads), client → host | `index: u8`, `buttons: u16`, `left_trigger: u8`, `right_trigger: u8`, `lx: i16`, `ly: i16`, `rx: i16`, `ry: i16` |
@@ -165,7 +166,8 @@ generations, which can still arrive on the transport before.
 | --- | --- |
 | Video | A unidirectional stream for each frame, opened in the order of the frames |
 | Audio | A datagram, or a unidirectional stream if it is too large for one. PCM always is |
-| Relative mouse move, microphone | A datagram, or a unidirectional stream |
+| Relative mouse move | A datagram, or a unidirectional stream |
+| Microphone | Datagrams of up to 10 ms each. Hosts also take a unidirectional stream |
 | Gamepad | A datagram. Hosts also take a unidirectional stream |
 | Gamepad rumble | A datagram. When both motors stop, also the WebSocket |
 | Raw key | The WebSocket, because nothing makes up for a lost key. Hosts also take it over QUIC |
@@ -405,6 +407,23 @@ Clients skip formats they do not know. Nothing is sent during silence.
 `set_host_audio_mute` mutes or unmutes the host's default output device, and needs
 `HOST_AUDIO_MUTE`. The state is shared by all clients. When the last one disconnects, the host puts
 its speakers back as they were.
+
+### Microphone
+
+Hosts that can play a client's microphone set `MIC`, and clients send frame `0x03` only to those. After
+the type byte, it has nothing but samples: PCM, 48 kHz, mono, `i16`, **little-endian**. Clients send
+20 ms at a time, 960 samples or 1920 bytes. That is too large for a datagram, so over QUIC they send
+two frames of 10 ms. Hosts take any length up to 120 ms.
+
+No message starts or ends it. The host opens an output device at the first frame, and closes it when
+none has come for 2 seconds, when the session ends, or when its user turns off sound for the session.
+It waits for 40 ms of sound before it plays, and drops the oldest when more than 120 ms are waiting.
+
+The device is the first virtual audio cable found, whose other end programs record from: VB-CABLE,
+Voicemeeter and the like on Windows, and BlackHole, Loopback, VB-Cable or Soundflower on macOS. Without
+one it is the default output device. Clients with `AUDIO` can then hear themselves.
+
+Clients start every session with the microphone off, and turn it off when the connection is lost.
 
 ## Clipboard
 

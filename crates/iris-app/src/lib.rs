@@ -15,6 +15,7 @@ mod host_windows;
 mod icons;
 pub mod integration;
 mod keys;
+mod mic;
 mod native_cursor;
 mod quic;
 pub mod state;

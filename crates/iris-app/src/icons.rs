@@ -27,6 +27,7 @@ icons! {
     GAMEPAD = "gamepad.svg";
     GRIP = "grip.svg";
     KEYBOARD = "keyboard.svg";
+    MIC = "mic.svg";
     MAXIMIZE = "maximize-2.svg";
     MINIMIZE = "minimize-2.svg";
     MONITOR = "monitor.svg";

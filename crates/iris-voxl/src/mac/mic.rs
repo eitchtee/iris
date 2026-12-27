@@ -9,6 +9,7 @@ use crate::mic::{next_frame, Queue, FRAME, RATE};
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Names of loopback devices picked when --microphone-device isn't given.
 const LOOPBACK: &[&str] = &["BlackHole", "Loopback", "VB-Cable", "Soundflower"];
@@ -111,11 +112,14 @@ pub fn find_device(name: Option<&str>) -> Option<String> {
         }
         None => {
             log::warn!(
-                "microphone off: no {} (install a loopback device, e.g. `brew install blackhole-2ch`, \
+                "microphone: no {} (install a loopback device, e.g. `brew install blackhole-2ch`, \
                  or pick one with --microphone-device). Output devices: {}",
                 name.map(|n| format!("output device \"{n}\""))
                     .unwrap_or_else(|| "loopback output device".into()),
-                devs.iter().map(|d| format!("\"{}\"", d.0)).collect::<Vec<_>>().join(", ")
+                devs.iter()
+                    .map(|d| format!("\"{}\"", d.0))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
             None
         }
@@ -142,8 +146,9 @@ extern "C" fn refill(user: *mut c_void, aq: AudioQueueRef, buf: *mut AudioQueueB
     }
 }
 
-/// Plays the microphone queue into the device with UID `uid`, forever.
-pub fn play(uid: &str, queue: Arc<Mutex<Queue>>) {
+/// Plays the microphone queue into the device with UID `uid`, or the default output device, until the
+/// queue is closed.
+pub fn play(uid: Option<&str>, queue: Arc<Mutex<Queue>>) {
     let fmt = AudioStreamBasicDescription {
         mSampleRate: RATE as f64,
         mFormatID: kAudioFormatLinearPCM,
@@ -155,9 +160,9 @@ pub fn play(uid: &str, queue: Arc<Mutex<Queue>>) {
         mBitsPerChannel: 16,
         mReserved: 0,
     };
-    // Lives as long as the queue, which runs until voxl exits.
+    // Lives as long as the AudioQueue.
     let ctx = Box::into_raw(Box::new(Ctx {
-        queue,
+        queue: queue.clone(),
         frame: vec![0; FRAME],
     }));
     unsafe {
@@ -176,19 +181,21 @@ pub fn play(uid: &str, queue: Arc<Mutex<Queue>>) {
             drop(Box::from_raw(ctx));
             return;
         }
-        let uid = objc2_core_foundation::CFString::from_str(uid);
-        let uid_ref: CFStringRef = &*uid as *const _ as CFStringRef;
-        let st = AudioQueueSetProperty(
-            aq,
-            kAudioQueueProperty_CurrentDevice,
-            &uid_ref as *const _ as *const c_void,
-            std::mem::size_of::<CFStringRef>() as u32,
-        );
-        if st != 0 {
-            log::error!("microphone: cannot select the output device ({st})");
-            AudioQueueDispose(aq, true);
-            drop(Box::from_raw(ctx));
-            return;
+        if let Some(uid) = uid {
+            let uid = objc2_core_foundation::CFString::from_str(uid);
+            let uid_ref: CFStringRef = &*uid as *const _ as CFStringRef;
+            let st = AudioQueueSetProperty(
+                aq,
+                kAudioQueueProperty_CurrentDevice,
+                &uid_ref as *const _ as *const c_void,
+                std::mem::size_of::<CFStringRef>() as u32,
+            );
+            if st != 0 {
+                log::error!("microphone: cannot select the output device ({st})");
+                AudioQueueDispose(aq, true);
+                drop(Box::from_raw(ctx));
+                return;
+            }
         }
         // Three 20 ms buffers: 40-60 ms between the jitter queue and the device.
         for _ in 0..3 {
@@ -201,5 +208,11 @@ pub fn play(uid: &str, queue: Arc<Mutex<Queue>>) {
         if st != 0 {
             log::error!("microphone: AudioQueueStart failed ({st})");
         }
+        while !queue.lock().closed {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Waits for `refill`, which is not called again.
+        AudioQueueDispose(aq, true);
+        drop(Box::from_raw(ctx));
     }
 }
