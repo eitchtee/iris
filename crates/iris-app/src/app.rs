@@ -27,7 +27,8 @@ use crate::toolbar_prefs::ToolbarPrefsStore;
 use crate::tray::{self, Command, Entry, Tray};
 use crate::ui::{button, dot, icon, muted, navigate_focus, theme, window_frame, ButtonKind};
 use crate::updater;
-use crate::views::devices::{ConnectRequested, DevicesView, SessionTarget};
+use crate::views::camera_monitor::{monitor_title, CameraMonitorView};
+use crate::views::devices::{ConnectRequested, DevicesView, MonitorRequested, SessionTarget};
 use crate::views::host::{status_color, HostView};
 use crate::views::host_session::HostSessionView;
 use crate::views::pairing_popup::PairingPopup;
@@ -292,8 +293,10 @@ struct IrisApp {
     host_windows: Option<Entity<HostWindows>>,
     settings: Entity<SettingsView>,
     sessions: Vec<OpenSession>,
+    /// The windows for cameras and microphones, by address. `None` while one is opening.
+    monitors: Vec<(String, Option<AnyWindowHandle>)>,
     focus: FocusHandle,
-    _subscriptions: [Subscription; 8],
+    _subscriptions: [Subscription; 9],
 }
 
 impl IrisApp {
@@ -339,6 +342,9 @@ impl IrisApp {
             _subscriptions: [
                 cx.subscribe(&devices, |this, _, ConnectRequested(target), cx| {
                     this.open_session(target.clone(), cx);
+                }),
+                cx.subscribe(&devices, |this, _, MonitorRequested(target), cx| {
+                    this.open_monitor(target.clone(), cx);
                 }),
                 cx.observe(&devices, |this, _, cx| this.refresh_tray(cx)),
                 // The rail and the tray show the sharing status.
@@ -395,6 +401,7 @@ impl IrisApp {
             host,
             settings,
             sessions: Vec::new(),
+            monitors: Vec::new(),
             focus: cx.focus_handle(),
         }
     }
@@ -522,6 +529,7 @@ impl IrisApp {
     fn should_be_accessory(&self, cx: &App) -> bool {
         self.tray.is_some()
             && self.sessions.is_empty()
+            && self.monitors.is_empty()
             && match self.main {
                 MainState::Hidden(main) => cx.windows() == [main],
                 MainState::Closed => cx.windows().is_empty(),
@@ -632,6 +640,44 @@ impl IrisApp {
         .detach();
     }
 
+    /// As [`Self::open_session`], for the host's cameras and microphone.
+    fn open_monitor(&mut self, target: SessionTarget, cx: &mut Context<Self>) {
+        let mut monitors = self.monitors.iter();
+        if let Some((_, window)) = monitors.find(|(address, _)| *address == target.address) {
+            if let Some(window) = *window {
+                activate(window, cx);
+            }
+            return;
+        }
+        let address = target.address.clone();
+        self.monitors.push((address.clone(), None));
+        self.update_accessory(true, cx);
+        let env = self.env.clone();
+        let options = window_options(monitor_title(&target.name), cx);
+        let opening = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| CameraMonitorView::new(env, target, window, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            let _ = this.update(cx, |this, cx| match opened {
+                Ok(window) => {
+                    let mut monitors = this.monitors.iter_mut();
+                    if let Some((_, open)) = monitors.find(|(opened, _)| *opened == address) {
+                        *open = Some(window.into());
+                    }
+                }
+                Err(error) => {
+                    this.monitors.retain(|(opened, _)| *opened != address);
+                    this.update_accessory(false, cx);
+                    this.devices.update(cx, |devices, cx| {
+                        devices.fail(format!("Could not open a window: {error}"), cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
     fn session_opened(
         &mut self,
         view: &Entity<SessionView>,
@@ -656,6 +702,8 @@ impl IrisApp {
             let window = open.window.as_ref().map(|handle| handle.window.window_id());
             window != Some(closed)
         });
+        self.monitors
+            .retain(|(_, window)| window.is_none_or(|window| window.window_id() != closed));
         if matches!(self.main, MainState::Open(window) | MainState::Hidden(window) if window.window_id() == closed)
         {
             self.main = MainState::Closed;
@@ -1155,6 +1203,7 @@ mod tests {
             device_id: "AAAA".into(),
             device_name: "laptop".into(),
             permissions: SessionPermissions::default(),
+            camera_monitor: false,
         };
         events.send(HostEvent::PairingRequested(peer)).unwrap();
         cx.run_until_parked();
@@ -1325,6 +1374,7 @@ mod tests {
             device_id: "AAAA".into(),
             device_name: "laptop".into(),
             permissions: SessionPermissions::default(),
+            camera_monitor: false,
         };
         events.send(HostEvent::SessionStarted(session)).unwrap();
         cx.run_until_parked();
@@ -1466,6 +1516,38 @@ mod tests {
         }
         cx.run_until_parked();
         assert!(cx.windows().is_empty());
+    }
+
+    #[gpui::test]
+    fn a_monitor_has_one_window_beside_the_session(cx: &mut TestAppContext) {
+        // It never runs what it is given.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        store.save_devices(&[device("desk", false)]).unwrap();
+        let (app, main) = open_app(store, Integrations::default(), handle, cx);
+        for expected in [2, 2] {
+            let mut devices = VisualTestContext::from_window(main, cx);
+            for selector in ["device-menu-0", "camera-mic"] {
+                devices.run_until_parked();
+                let bounds = devices.debug_bounds(selector).unwrap();
+                devices.simulate_click(bounds.center(), Modifiers::none());
+            }
+            cx.run_until_parked();
+            assert_eq!(cx.windows().len(), expected);
+        }
+        let monitor = app.read_with(cx, |app, _| {
+            assert!(app.sessions.is_empty());
+            app.monitors[0].1.unwrap()
+        });
+        monitor
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.monitors.is_empty()));
     }
 
     #[gpui::test]

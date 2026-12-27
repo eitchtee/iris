@@ -30,6 +30,9 @@ pub struct AppConfig {
     /// Whether opening the app resumes sharing.
     #[serde(default)]
     pub auto_share: bool,
+    /// Whether paired devices may use the cameras and the microphone of this one.
+    #[serde(default)]
+    pub allow_camera_monitor: bool,
     /// Whether closing the main window leaves the app running in the tray.
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -53,6 +56,7 @@ impl Default for AppConfig {
         Self {
             host_port: DEFAULT_PORT,
             auto_share: false,
+            allow_camera_monitor: false,
             close_to_tray: true,
             start_on_login: false,
             start_minimized: false,
@@ -1045,6 +1049,7 @@ mod tests {
         let config = AppConfig {
             host_port: 9000,
             auto_share: true,
+            allow_camera_monitor: true,
             close_to_tray: false,
             start_on_login: true,
             start_minimized: true,
@@ -1067,6 +1072,7 @@ mod tests {
         let old = AppConfig {
             host_port: 8000,
             auto_share: false,
+            allow_camera_monitor: false,
             close_to_tray: true,
             start_on_login: false,
             start_minimized: false,

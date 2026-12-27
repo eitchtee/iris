@@ -23,6 +23,8 @@ data class SessionConfig(
     val pinnedCert: String?,
     val mediaTransport: MediaTransportPref,
     val hevc: Boolean,
+    /** Asks for the host's cameras and microphone, and nothing else. */
+    val cameraMonitor: Boolean = false,
 )
 
 @Serializable
@@ -90,6 +92,10 @@ sealed interface SessionControl {
     @Serializable @SerialName("clipboardUpdate")
     data class ClipboardUpdate(val text: String) : SessionControl
 
+    /** All that a camera monitor gets from now on. */
+    @Serializable @SerialName("setCameraMonitor")
+    data class SetCameraMonitor(val cameraIds: List<String>, val listenMic: Boolean) : SessionControl
+
     @Serializable @SerialName("requestKeyframe")
     data object RequestKeyframe : SessionControl
 
@@ -116,6 +122,9 @@ data class DisplayInfo(
     val height: Int,
     @SerialName("is_primary") val isPrimary: Boolean,
 )
+
+@Serializable
+data class CameraInfo(val id: String, val name: String)
 
 @Serializable
 enum class DesktopState {
@@ -201,6 +210,9 @@ sealed interface SessionEvent {
     /** Speeds from 0 to 65535, from now on. */
     @Serializable @SerialName("gamepadRumble")
     data class GamepadRumble(val index: Int, val lowFreq: Int, val highFreq: Int) : SessionEvent
+
+    @Serializable @SerialName("cameras")
+    data class Cameras(val cameras: List<CameraInfo>) : SessionEvent
 
     /** The link was lost. [Connected] follows once a retry succeeds. */
     @Serializable @SerialName("error")

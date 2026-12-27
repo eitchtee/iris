@@ -16,8 +16,8 @@ use crate::icons;
 use crate::integration::HostBackendBridge;
 use crate::state::{AppConfig, HostEvent, HostPanelState, HostStatus, ServiceState, Store};
 use crate::ui::{
-    self, button, card, dot, icon, notice, overflow_menu, row, segment, segments, theme,
-    title_and_detail, ButtonKind, MenuItem,
+    self, button, card, dot, icon, notice, overflow_menu, row, segment, segments, switch_row,
+    theme, title_and_detail, ButtonKind, MenuItem,
 };
 use crate::views::devices::InlineEdit;
 
@@ -84,6 +84,7 @@ impl HostView {
         let backend: Option<Rc<dyn HostBackendBridge>> = backend.map(Rc::from);
         if let Some(backend) = &backend {
             backend.subscribe_blocked(blocked_sender);
+            backend.allow_camera_monitor(config.allow_camera_monitor);
             backend.subscribe(sender);
             if config.auto_share {
                 state.starting();
@@ -230,12 +231,14 @@ impl HostView {
         let AppConfig {
             host_port,
             auto_share,
+            allow_camera_monitor,
             ..
         } = self.config;
         // The settings page changes the rest.
         let saved = self.store.update_config(|config| {
             config.host_port = host_port;
             config.auto_share = auto_share;
+            config.allow_camera_monitor = allow_camera_monitor;
         });
         if let Err(error) = saved {
             self.state.error = Some(format!("Could not save settings: {error}"));
@@ -314,6 +317,16 @@ impl HostView {
         if let Some(backend) = &self.backend {
             backend.block(public_key, name);
         }
+    }
+
+    fn toggle_camera_monitor(&mut self, cx: &mut Context<Self>) {
+        let allowed = !self.config.allow_camera_monitor;
+        self.config.allow_camera_monitor = allowed;
+        if let Some(backend) = &self.backend {
+            backend.allow_camera_monitor(allowed);
+        }
+        self.save_config();
+        cx.notify();
     }
 
     pub fn set_permissions(
@@ -422,7 +435,12 @@ impl HostView {
         // Remote users can click here, so what decides about them is in windows of its own.
         let mut items = Vec::from_iter(sessions.map(|(index, session)| {
             let shows = HostWindow::Session(session.session_id);
-            let label = format!("Manage {}", session.device_name);
+            let what = if session.camera_monitor {
+                " (Camera & Mic)"
+            } else {
+                ""
+            };
+            let label = format!("Manage {}{what}", session.device_name);
             let manage = cx.listener(move |_, _, _, cx| cx.emit(WindowRequested(shows)));
             MenuItem::new(("manage", index), label, manage)
         }));
@@ -536,6 +554,16 @@ impl HostView {
                 row(false)
                     .child(div().flex_none().text_size(px(15.)).child("Port"))
                     .child(port.editor(Self::save_port, Self::cancel_port, cx))
+            }))
+            .children(self.backend.is_some().then(|| {
+                switch_row(
+                    "camera-monitor",
+                    false,
+                    "Allow camera & microphone monitoring",
+                    self.config.allow_camera_monitor,
+                )
+                .debug_selector(|| "camera-monitor".into())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_camera_monitor(cx)))
             }))
     }
 
@@ -767,7 +795,7 @@ mod tests {
     type BlockedSender = Rc<RefCell<Option<mpsc::UnboundedSender<Vec<BlockedClient>>>>>;
 
     /// The port of each start, with `None` for each stop, the renames, the changes of remote
-    /// unlock, who was revoked, blocked and unblocked, and where to send the list of blocked devices.
+    /// unlock, who was revoked, blocked and unblocked and who may use the cameras, and where to send the list of blocked devices.
     #[derive(Clone, Default)]
     struct Calls(
         Rc<RefCell<Vec<Option<u16>>>>,
@@ -808,6 +836,30 @@ mod tests {
         }
         fn set_remote_unlock(&self, enabled: bool) {
             self.2.borrow_mut().push(enabled);
+        }
+        fn allow_camera_monitor(&self, allowed: bool) {
+            self.3.borrow_mut().push(format!("cameras {allowed}"));
+        }
+    }
+
+    #[gpui::test]
+    fn the_cameras_are_allowed_from_the_next_start_on_too(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let calls = Calls::default();
+        let id = DeviceIdentity::generate().device_id();
+        for expected in [
+            ["cameras false", "cameras true"],
+            ["cameras true", "cameras false"],
+        ] {
+            let (backend, store) = (Box::new(calls.clone()), store.clone());
+            let (_, cx) = cx.add_window_view(|_, cx| {
+                HostView::new(store, Some(backend), id, "desk".into(), cx)
+            });
+            cx.run_until_parked();
+            let switch = cx.debug_bounds("camera-monitor").unwrap().center();
+            cx.simulate_click(switch, gpui::Modifiers::default());
+            assert_eq!(calls.3.take(), expected);
         }
     }
 
@@ -884,6 +936,7 @@ mod tests {
             cx.run_until_parked();
         };
         cx.run_until_parked();
+        calls.3.take();
         assert!(cx.debug_bounds("blocked").is_none());
         for item in ["revoke", "block"] {
             click(cx, "trusted-menu-0");

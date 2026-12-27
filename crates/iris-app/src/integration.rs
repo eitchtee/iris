@@ -89,6 +89,9 @@ pub trait HostBackendBridge {
     fn rename(&self, _public_key: [u8; 32], _label: String) {}
     /// Takes effect at once.
     fn set_session_permissions(&self, _session_id: u64, _permissions: SessionPermissions) {}
+    /// Whether clients may use the cameras and the microphone, from now on and in every later start.
+    /// They may not until this is called. Taking it back ends their sessions.
+    fn allow_camera_monitor(&self, _allowed: bool) {}
     /// Answered by `SessionEnded`.
     fn disconnect_session(&self, _session_id: u64) {}
     /// Installs, updates or removes the service for remote unlock, once an administrator has agreed.

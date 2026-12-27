@@ -32,6 +32,9 @@ const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
 const NOT_PAUSED_BY_SERVICE: &str = "This version of the Remote Unlock Service cannot stop \
     sharing. Update or disable it in the menu under Share.";
 
+const NO_MONITOR_IN_SERVICE: &str = "This version of the Remote Unlock Service has no camera and \
+    microphone monitoring. Update it in the menu under Share.";
+
 const NOT_REVOKED_BY_SERVICE: &str = "This device was revoked in the app, but the Remote Unlock \
     Service did not confirm it and may still let the device connect. To revoke it there too, \
     disable Remote Unlock and enable it again.";
@@ -69,6 +72,7 @@ enum Command {
     Rename([u8; 32], String),
     SetPermissions(u64, SessionPermissions),
     Disconnect(u64),
+    AllowCameraMonitor(bool),
     SetRemoteUnlock(bool),
 }
 
@@ -146,6 +150,10 @@ impl HostBackendBridge for HostBridge {
 
     fn disconnect_session(&self, session_id: u64) {
         self.send(Command::Disconnect(session_id));
+    }
+
+    fn allow_camera_monitor(&self, allowed: bool) {
+        self.send(Command::AllowCameraMonitor(allowed));
     }
 
     fn set_remote_unlock(&self, enabled: bool) {
@@ -341,6 +349,10 @@ struct Sharing {
     service_connected: bool,
     /// Whether the connected service shares only while an app wants it to.
     service_pausable: bool,
+    /// Whether the connected service can let clients use the cameras and the microphone.
+    service_has_monitor: bool,
+    /// Whether clients may, which the service is told whenever it connects.
+    camera_monitor: bool,
     /// The user has stopped sharing, which the service is told whenever it connects.
     paused: bool,
     /// IDs of devices that the service was told to revoke, block or unblock and has not answered
@@ -373,6 +385,8 @@ async fn run(
         query_service,
         service_connected: false,
         service_pausable: false,
+        service_has_monitor: false,
+        camera_monitor: false,
         paused: false,
         unconfirmed: Vec::new(),
         service_sessions: Vec::new(),
@@ -552,6 +566,13 @@ impl Sharing {
                     host.disconnect_session(id);
                 }
             }
+            Command::AllowCameraMonitor(allowed) => {
+                self.camera_monitor = allowed;
+                if let Some(host) = &self.host {
+                    host.allow_camera_monitor(allowed);
+                }
+                self.tell_camera_monitor();
+            }
             Command::SetRemoteUnlock(enabled) => {
                 // An update leaves the service as it is until it is replaced.
                 if enabled && !self.service_connected {
@@ -573,6 +594,16 @@ impl Sharing {
             self.emit(HostEvent::Error(NOT_PAUSED_BY_SERVICE.into()));
         } else {
             self.service_shares(true);
+        }
+    }
+
+    fn tell_camera_monitor(&self) {
+        let allowed = self.camera_monitor;
+        if self.service_has_monitor {
+            let message = AppMessage::AllowCameraMonitor { allowed };
+            let _ = self.service.send(message);
+        } else if self.service_connected && allowed {
+            self.emit(HostEvent::Error(NO_MONITOR_IN_SERVICE.into()));
         }
     }
 
@@ -599,6 +630,7 @@ impl Sharing {
         let mut config = HostConfig::new(settings.data_dir.clone(), self.pairing.clone());
         config.files = settings.files.clone();
         config.sessions = Some(self.sessions.clone());
+        config.allow_camera_monitor = self.camera_monitor;
         config.bind_addr = (settings.ip, port).into();
         match HostServer::start(config).await {
             Ok(host) => {
@@ -693,8 +725,11 @@ impl Sharing {
                 sessions,
                 pending_pairings,
                 sharing_enabled,
+                camera_monitor,
             }) => {
                 self.service_connected = true;
+                self.service_has_monitor = camera_monitor.is_some();
+                self.tell_camera_monitor();
                 self.service_pausable = sharing_enabled.is_some();
                 if self.service_pausable {
                     self.share_by_service();
@@ -749,6 +784,7 @@ impl Sharing {
             }
             None => {
                 // Another program may have answered instead, while the app shares.
+                self.service_has_monitor = false;
                 if std::mem::take(&mut self.service_connected) {
                     self.service_shares(false);
                 }
@@ -998,9 +1034,15 @@ mod tests {
         }
 
         assert!(!host.is_sharing_enabled());
+        assert!(!host.is_camera_monitor_allowed());
         let (bridge, mut events) = follow(dir.path(), || Some(ServiceState::Running));
+        // Most likely before the service is connected, which is told then.
+        bridge.allow_camera_monitor(true);
         assert!(shares(&mut events).await);
         assert!(host.is_sharing_enabled());
+        while !host.is_camera_monitor_allowed() {
+            sleep(Duration::from_millis(20)).await;
+        }
         bridge.stop();
         assert!(!shares(&mut events).await);
         assert!(!host.is_sharing_enabled());

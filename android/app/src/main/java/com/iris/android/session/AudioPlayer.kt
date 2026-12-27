@@ -13,8 +13,8 @@ private const val SAMPLE_RATE = 48_000
 /** Each packet has 20 ms. What comes on top of these is late, and would stay late. */
 private const val MAX_WAITING = 6
 
-/** Plays the sound of the host: 48 kHz, stereo, 16 bits. */
-class AudioPlayer {
+/** Plays the sound of the host: 48 kHz, 16 bits. [channels] is one of the masks of [AudioFormat]. */
+class AudioPlayer(private val channels: Int = AudioFormat.CHANNEL_OUT_STEREO) {
     @Volatile
     var muted = false
 
@@ -55,7 +55,6 @@ class AudioPlayer {
     }
 
     private fun open(): AudioTrack {
-        val channels = AudioFormat.CHANNEL_OUT_STEREO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         return AudioTrack.Builder()
             .setAudioAttributes(

@@ -34,6 +34,9 @@ pub struct SessionTarget {
 
 pub struct ConnectRequested(pub SessionTarget);
 
+/// For the host's cameras and microphone.
+pub struct MonitorRequested(pub SessionTarget);
+
 /// A name or another short text being edited in place. `key` tells which.
 pub(super) struct InlineEdit<K> {
     pub key: K,
@@ -143,6 +146,8 @@ pub struct DevicesView {
 }
 
 impl EventEmitter<ConnectRequested> for DevicesView {}
+
+impl EventEmitter<MonitorRequested> for DevicesView {}
 
 impl DevicesView {
     pub fn new(
@@ -270,6 +275,18 @@ impl DevicesView {
     }
 
     pub fn connect(&mut self, address: &str, name: Option<String>, cx: &mut Context<Self>) {
+        if let Some(target) = self.target(address, name, cx) {
+            cx.emit(ConnectRequested(target));
+        }
+    }
+
+    fn target(
+        &mut self,
+        address: &str,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<SessionTarget> {
+        cx.notify();
         let port_typed = address.contains(':');
         match normalize_address(address) {
             Ok(address) => {
@@ -277,7 +294,7 @@ impl DevicesView {
                 let discovered = self.discovered.as_deref().unwrap_or_default();
                 let (known, candidates) =
                     resolve_typed(&address, port_typed, &self.saved, discovered);
-                cx.emit(ConnectRequested(SessionTarget {
+                Some(SessionTarget {
                     name: known
                         .map(|device| device.name.clone())
                         .or(name)
@@ -285,11 +302,13 @@ impl DevicesView {
                     pinned_cert: known.map(|device| device.cert_sha256),
                     candidates,
                     address: known.map_or(address, |device| device.address.clone()),
-                }));
+                })
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => {
+                self.error = Some(error.to_string());
+                None
+            }
         }
-        cx.notify();
     }
 
     /// The hosts on the network that are not saved.
@@ -396,6 +415,13 @@ impl DevicesView {
             });
             let remove = cx.listener(move |this, _, _, cx| this.remove(&removed, cx));
             items.insert(1, MenuItem::new("rename", "Rename", rename));
+            let monitored = address.clone();
+            let monitor = cx.listener(move |this, _, _, cx| {
+                if let Some(target) = this.target(&monitored, None, cx) {
+                    cx.emit(MonitorRequested(target));
+                }
+            });
+            items.push(MenuItem::new("camera-mic", "Camera & Mic", monitor));
             if device.can_wake {
                 let woken = address.clone();
                 let wake = cx.listener(move |this, _, _, cx| this.wake(&woken, cx));

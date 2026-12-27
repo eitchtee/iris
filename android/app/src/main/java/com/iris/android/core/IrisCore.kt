@@ -14,6 +14,12 @@ object IrisCore {
         /** 48 kHz, stereo, 16 bits, little-endian. */
         fun onAudioFrame(timestampUs: Long, pcmData: ByteArray)
 
+        /** Only for a camera monitor. [index] is the place in [SessionEvent.Cameras]. */
+        fun onCameraFrame(index: Int, jpeg: ByteArray) = Unit
+
+        /** Only for a camera monitor. In the format of [sendMic]. */
+        fun onHostMic(pcmData: ByteArray) = Unit
+
         /** A [SessionEvent]. */
         fun onEvent(eventJson: String)
     }

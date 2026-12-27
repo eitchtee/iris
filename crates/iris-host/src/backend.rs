@@ -11,11 +11,12 @@ use bytes::Bytes;
 use iris_proto::{
     frame::BinaryFrame,
     protocol::{
-        Capabilities, ClipboardContent, CursorShape, DesktopState, DisplayInfo, HostAction,
-        InputEvent, StreamQuality,
+        CameraInfo, Capabilities, ClipboardContent, CursorShape, DesktopState, DisplayInfo,
+        HostAction, InputEvent, StreamQuality,
     },
 };
 use iris_voxl::{
+    camera::{self, CameraCapturer},
     clipboard, cursor_shape,
     display_mode::DisplayModeGuard,
     encoder_trait::{hevc_encode_available, FrameFormat},
@@ -37,8 +38,8 @@ pub type Microphone = Box<dyn FnMut(&[u8]) + Send>;
 
 /// What sessions do to the host machine. Sessions share one backend.
 ///
-/// Every method except [`open_display`](Self::open_display) and [`gamepads`](Self::gamepads) is
-/// called from async code, so it must return quickly. [`match_resolution`](Self::match_resolution)
+/// Every method except [`open_display`](Self::open_display), [`gamepads`](Self::gamepads) and those
+/// for the cameras and the host's own microphone is called from async code, so it must return quickly. [`match_resolution`](Self::match_resolution)
 /// may take a second, which is rare enough.
 pub trait HostBackend: Send + Sync {
     /// The features this backend makes work, on top of those the server provides itself.
@@ -138,6 +139,32 @@ pub trait HostBackend: Send + Sync {
     /// Opens a device that plays a client's microphone. `None` if this backend has none.
     fn microphone(&self) -> Option<Microphone> {
         None
+    }
+
+    /// The cameras of the machine.
+    fn cameras(&self) -> Result<Vec<CameraInfo>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Turns a camera on until the result is dropped. `on_frame` gets JPEG pictures of at most `max`
+    /// pixels in each direction, and must not block. It is dropped if the camera stops by itself.
+    fn open_camera(
+        &self,
+        _id: &str,
+        _max: (u32, u32),
+        _on_frame: Box<dyn FnMut(Bytes) + Send>,
+    ) -> Result<Box<dyn Any + Send>, String> {
+        Err("this host has no cameras".into())
+    }
+
+    /// Records the machine's own microphone until the result is dropped. `on_pcm` gets 20 ms of 48 kHz
+    /// mono `i16` samples at a time, little-endian, and must not block. It is dropped if the recording
+    /// stops by itself.
+    fn open_host_mic(
+        &self,
+        _on_pcm: Box<dyn FnMut(Bytes) + Send>,
+    ) -> Result<Box<dyn Any + Send>, String> {
+        Err("this host has no microphone".into())
     }
 
     /// Silences the machine's own speakers, or puts them back as they were. Always called with
@@ -364,6 +391,29 @@ impl HostBackend for LiveHostBackend {
             .inspect_err(|e| log::warn!("cannot play the client's microphone: {e}"))
             .ok()?;
         Some(Box::new(move |pcm| sink.push(pcm)))
+    }
+
+    fn cameras(&self) -> Result<Vec<CameraInfo>, String> {
+        camera::list_cameras()
+    }
+
+    fn open_camera(
+        &self,
+        id: &str,
+        max: (u32, u32),
+        on_frame: Box<dyn FnMut(Bytes) + Send>,
+    ) -> Result<Box<dyn Any + Send>, String> {
+        Ok(Box::new(CameraCapturer::open(id, max, on_frame)?))
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn open_host_mic(
+        &self,
+        on_pcm: Box<dyn FnMut(Bytes) + Send>,
+    ) -> Result<Box<dyn Any + Send>, String> {
+        let failed = |e| log::warn!("cannot record the microphone: {e}");
+        let capturer = iris_voxl::host_mic::MicCapturer::start(on_pcm, failed);
+        Ok(Box::new(capturer))
     }
 
     fn set_audio_muted(&self, muted: bool) {

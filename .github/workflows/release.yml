@@ -159,7 +159,9 @@ jobs:
               <key>NSAccessibilityUsageDescription</key>
               <string>Iris lets the devices you approve use the keyboard and pointer.</string>
               <key>NSMicrophoneUsageDescription</key>
-              <string>Iris sends your microphone to a host when you turn on microphone sharing.</string>
+              <string>Iris sends your microphone to a host when you turn on microphone sharing, and to devices you approve when you allow camera and microphone monitoring.</string>
+              <key>NSCameraUsageDescription</key>
+              <string>Iris shows your cameras to devices you approve when you allow camera and microphone monitoring.</string>
           </dict>
           </plist>
           EOF

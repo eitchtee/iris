@@ -64,6 +64,10 @@ impl Capabilities {
     ///
     /// [`BinaryFrame::Mic`]: crate::frame::BinaryFrame::Mic
     pub const MIC: Self = Self(1 << 22);
+    // Bit 23 is taken by another feature.
+    /// A host sets it while its user allows [`ControlMessage::StartCameraMonitor`]. A client sets it
+    /// only for a connection that is meant for that, which gets no desktop.
+    pub const CAMERA_MONITOR: Self = Self(1 << 24);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -250,6 +254,33 @@ pub enum ControlMessage {
         encode_ms: f32,
         codec: VideoCodec,
     },
+
+    /// Client to host: list the cameras. Answered by `Cameras`, or by `Error` if that is not allowed.
+    StartCameraMonitor,
+    /// Client to host: which cameras and whether the microphone to send from now on.
+    SetCameraMonitor {
+        camera_ids: Vec<String>,
+        listen_mic: bool,
+    },
+    /// Host to client. [`BinaryFrame::CameraFrame`] refers to a place in this list.
+    ///
+    /// [`BinaryFrame::CameraFrame`]: crate::frame::BinaryFrame::CameraFrame
+    Cameras {
+        cameras: Vec<CameraInfo>,
+    },
+    /// Host to client: why it ends the session, for the client's user.
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraInfo {
+    pub id: String,
+    pub name: String,
+    /// Of the largest picture that the camera takes. What the host sends can be smaller.
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -829,6 +860,35 @@ mod tests {
                 },
                 json!({"type": "stream_stats", "fps": 60.0, "bitrate_kbps": 20000,
                        "encode_ms": 2.5, "codec": "h264"}),
+            ),
+            (
+                ControlMessage::StartCameraMonitor,
+                json!({"type": "start_camera_monitor"}),
+            ),
+            (
+                ControlMessage::SetCameraMonitor {
+                    camera_ids: vec!["c1".into()],
+                    listen_mic: true,
+                },
+                json!({"type": "set_camera_monitor", "camera_ids": ["c1"], "listen_mic": true}),
+            ),
+            (
+                ControlMessage::Cameras {
+                    cameras: vec![CameraInfo {
+                        id: "c1".into(),
+                        name: "Webcam".into(),
+                        width: 1280,
+                        height: 720,
+                    }],
+                },
+                json!({"type": "cameras", "cameras":
+                       [{"id": "c1", "name": "Webcam", "width": 1280, "height": 720}]}),
+            ),
+            (
+                ControlMessage::Error {
+                    message: "No".into(),
+                },
+                json!({"type": "error", "message": "No"}),
             ),
         ];
 

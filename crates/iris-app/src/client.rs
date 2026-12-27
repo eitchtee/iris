@@ -88,6 +88,8 @@ pub struct ConnectOptions {
     pub pinned_cert: Option<[u8; 32]>,
     /// Until [`ClientCommand::SetMediaTransport`] changes it.
     pub media_transport: MediaTransportPref,
+    /// Asks for the host's cameras and microphone, and nothing else.
+    pub camera_monitor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +123,16 @@ pub enum ClientEvent {
     /// One Opus packet.
     AudioPacket(Bytes),
     GamepadRumble(Rumble),
+    /// What a camera monitor can watch. Comes with every connection, and is followed by nothing until
+    /// [`ClientCommand::SetCameraMonitor`].
+    Cameras(Vec<CameraInfo>),
+    CameraFrame {
+        /// The place of the camera in [`ClientEvent::Cameras`].
+        index: u8,
+        jpeg: Bytes,
+    },
+    /// As [`ClientCommand::SendMic`].
+    HostMic(Bytes),
     Pong {
         rtt_ms: f32,
     },
@@ -195,6 +207,11 @@ pub enum ClientCommand {
     /// [`Capabilities::PRIVACY_SCREEN`].
     SetPrivacyScreen(bool),
     SendClipboard(ClipboardUpdate),
+    /// All that a camera monitor gets from now on.
+    SetCameraMonitor {
+        camera_ids: Vec<String>,
+        listen_mic: bool,
+    },
     Disconnect,
 }
 
@@ -220,6 +237,10 @@ pub enum ClientError {
     /// In the host's words.
     #[error("{0}")]
     Refused(String),
+    #[error(
+        "Camera & microphone monitoring is disabled on this host, or its Iris is too old for it"
+    )]
+    NoCameraMonitor,
     #[error("The pairing request was declined")]
     PairingDeclined,
     #[error("The host sent an unexpected message during the handshake")]
@@ -550,7 +571,10 @@ async fn handshake(
     let hevc = spawn_blocking(hevc_decode_available);
     let (mut socket, cert_sha256) = open_any(options, reconnecting).await?;
 
-    let capabilities = if hevc.await.unwrap_or(false) {
+    let capabilities = if options.camera_monitor {
+        // Alone, because it tells the host what this connection is for.
+        Capabilities::CAMERA_MONITOR
+    } else if hevc.await.unwrap_or(false) {
         CAPABILITIES | Capabilities::HEVC
     } else {
         CAPABILITIES
@@ -567,6 +591,9 @@ async fn handshake(
     };
     if host.protocol_version != PROTOCOL_VERSION {
         return Err(ClientError::ProtocolVersion(host.protocol_version));
+    }
+    if options.camera_monitor && !host.capabilities.contains(Capabilities::CAMERA_MONITOR) {
+        return Err(ClientError::NoCameraMonitor);
     }
     let ControlMessage::AuthChallenge { nonce } = next_step(&mut socket).await? else {
         return Err(ClientError::UnexpectedMessage);
@@ -606,6 +633,9 @@ async fn handshake(
     }
     if status != AuthStatus::Accepted {
         return Err(ClientError::Rejected);
+    }
+    if options.camera_monitor {
+        send(&mut socket, text(&ControlMessage::StartCameraMonitor)?).await?;
     }
     let link = QuicLink::new(
         peer_address(&socket).filter(|_| host.capabilities.contains(Capabilities::QUIC_MEDIA)),
@@ -749,6 +779,10 @@ where
                     low_freq,
                     high_freq,
                 }),
+                BinaryFrame::CameraFrame { index, jpeg } => {
+                    ClientEvent::CameraFrame { index, jpeg }
+                }
+                BinaryFrame::HostMic { data } => ClientEvent::HostMic(data),
                 _ => continue,
             },
             Message::Text(json) => match serde_json::from_str(&json)? {
@@ -760,6 +794,8 @@ where
                 ControlMessage::MouseGrabChanged { grabbed } => {
                     ClientEvent::MouseGrabChanged(grabbed)
                 }
+                ControlMessage::Cameras { cameras } => ClientEvent::Cameras(cameras),
+                ControlMessage::Error { message } => return Err(ClientError::Refused(message)),
                 ControlMessage::CursorShape { shape } => ClientEvent::CursorShape(shape),
                 ControlMessage::Pong { client_ts_us, .. } => ClientEvent::Pong {
                     rtt_ms: micros(started).saturating_sub(client_ts_us) as f32 / 1000.0,
@@ -925,6 +961,13 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
             content_hash: update.content_hash,
             content: update.content,
         },
+        ClientCommand::SetCameraMonitor {
+            camera_ids,
+            listen_mic,
+        } => ControlMessage::SetCameraMonitor {
+            camera_ids,
+            listen_mic,
+        },
         ClientCommand::Disconnect => return Ok(Message::Close(None)),
     };
     text(&message)
@@ -1087,6 +1130,7 @@ mod tests {
                 device_name: "laptop".into(),
                 pinned_cert,
                 media_transport: MediaTransportPref::Quic,
+                camera_monitor: false,
             };
             let client = IrisClient::connect(&Handle::current(), options, sender);
             (client, events)

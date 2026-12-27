@@ -20,6 +20,7 @@ import com.iris.android.data.nearbyHosts
 import com.iris.android.data.parseMac
 import com.iris.android.data.resolveTyped
 import com.iris.android.data.withConnected
+import com.iris.android.session.CameraMonitor
 import com.iris.android.session.SessionController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -41,6 +42,10 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableSession = MutableStateFlow<SessionController?>(null)
     val session: StateFlow<SessionController?> = mutableSession
 
+    /** Never at the same time as a [session], because the core has one connection. */
+    private val mutableMonitor = MutableStateFlow<CameraMonitor?>(null)
+    val monitor: StateFlow<CameraMonitor?> = mutableMonitor
+
     init {
         if (settings.value.checkForUpdates) updater.check(quiet = true)
     }
@@ -59,6 +64,13 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
     fun connect(host: NearbyHost) {
         val saved = devices.value.find { it.deviceId == host.deviceId }
         if (saved != null) connect(saved) else start(listOf(host.address), null, host.name)
+    }
+
+    /** Shows the cameras of the host and plays its microphone. */
+    fun monitor(device: SavedDevice) {
+        endSession()
+        mutableMonitor.value =
+            CameraMonitor(device.candidates(nearby.value), device.name, device.certSha256, deviceName())
     }
 
     private fun start(addresses: List<String>, saved: SavedDevice?, name: String) {
@@ -100,6 +112,8 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
     fun endSession() {
         mutableSession.value?.close()
         mutableSession.value = null
+        mutableMonitor.value?.close()
+        mutableMonitor.value = null
     }
 
     fun rename(device: SavedDevice, name: String) =

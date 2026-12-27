@@ -61,6 +61,7 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | --- | --- |
 | **Sound** | Hear the host, mute its speakers meanwhile, or mute it on your side |
 | **Microphone** | Send yours to the host, off until you turn it on in each session. For programs there to record it, the host needs a virtual audio cable: [VB-CABLE](https://vb-audio.com/Cable/) on Windows, or [BlackHole](https://github.com/ExistentialAudio/BlackHole) on macOS. Choose the cable as the microphone in those programs. Without one, the host plays it on its speakers, and you may hear yourself |
+| **Camera & Mic** | Watch all webcams of a host and listen to its microphone in a window of their own, from the ⋮ menu of a saved device. Off until you turn on "Allow camera & microphone monitoring" under Share on the host, which shows you who is watching and lets you disconnect them |
 | **Clipboard** | Text and images, in both directions |
 | **Gamepads** | Up to four, as Xbox 360 gamepads on Windows hosts that have the [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver, from controllers on Windows, macOS and Android. Windows and Android clients also pass on rumble |
 | **Virtual gamepad** | On Android, an Xbox gamepad on the screen for hosts with gamepads. Its button in the toolbar shows it, and size and opacity are kept for each host |

@@ -18,6 +18,9 @@ const PERMISSIONS: [(&str, Permission); 4] = [
     ("File transfer", |allowed| &mut allowed.files),
 ];
 
+/// Its place in [`PERMISSIONS`].
+const AUDIO: usize = 2;
+
 pub struct HostSessionView {
     host: Entity<HostView>,
     session_id: u64,
@@ -49,10 +52,13 @@ impl Render for HostSessionView {
         // The window closes once the session is gone.
         let content = session.map(|session| {
             let mut allowed = session.permissions;
+            // The others have nothing to do with the cameras and the microphone.
             let switches = PERMISSIONS.into_iter().enumerate();
+            let switches = switches.filter(|(index, _)| !session.camera_monitor || *index == AUDIO);
             let switches = switches.map(|(index, (label, permission))| {
                 let on = *permission(&mut allowed);
-                switch_row(("permission", index), index == 0, label, on)
+                let first = index == 0 || session.camera_monitor;
+                switch_row(("permission", index), first, label, on)
                     .debug_selector(|| format!("permission-{index}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let mut permissions = session.permissions;
@@ -69,7 +75,11 @@ impl Render for HostSessionView {
                     row(true)
                         .child(dot(theme::ONLINE))
                         .child(name)
-                        .child(ui::muted("Connected")),
+                        .child(ui::muted(if session.camera_monitor {
+                            "Camera & Mic"
+                        } else {
+                            "Connected"
+                        })),
                 ),
                 switches,
                 div().flex().justify_end().child(

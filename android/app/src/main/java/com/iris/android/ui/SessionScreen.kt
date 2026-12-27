@@ -61,7 +61,6 @@ import com.iris.android.session.FileBrowser
 import com.iris.android.session.Phase
 import com.iris.android.session.RemoteView
 import com.iris.android.session.SessionController
-import com.iris.android.session.SessionState
 import com.iris.android.session.saveScreenshot
 import com.iris.android.session.touchModeFor
 import kotlinx.coroutines.Dispatchers
@@ -135,7 +134,7 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
                 if (keyboard) ModifierBar(session, state.softModifiers, Modifier.align(Alignment.CenterHorizontally))
             }
         } else {
-            Status(model, state)
+            Status(model, state.phase, state.hostName)
         }
     }
 
@@ -247,7 +246,7 @@ private fun Notice(text: String, modifier: Modifier) = Surface(
 
 /** What the user waits for, or why the session is over. */
 @Composable
-private fun Status(model: IrisViewModel, state: SessionState) = Box(
+fun Status(model: IrisViewModel, phase: Phase, hostName: String) = Box(
     Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.7f)),
     contentAlignment = Alignment.Center,
 ) {
@@ -256,12 +255,11 @@ private fun Status(model: IrisViewModel, state: SessionState) = Box(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        val phase = state.phase
         val (title, detail) = when (phase) {
-            Phase.Connecting, Phase.Live -> "Connecting to ${state.hostName}" to null
+            Phase.Connecting, Phase.Live -> "Connecting to $hostName" to null
             Phase.AwaitingApproval ->
-                "Waiting for approval on ${state.hostName}" to "Check that it shows this device ID:"
-            Phase.Reconnecting -> "Reconnecting to ${state.hostName}" to null
+                "Waiting for approval on $hostName" to "Check that it shows this device ID:"
+            Phase.Reconnecting -> "Reconnecting to $hostName" to null
             is Phase.Ended -> phase.reason to null
         }
         if (phase !is Phase.Ended) CircularProgressIndicator()
