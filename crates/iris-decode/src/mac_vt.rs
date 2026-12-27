@@ -53,7 +53,7 @@ impl RetainedCvPixelBuffer {
     }
 
     /// A copy as opaque BGRA8, without row padding.
-    pub(crate) fn to_packed_bgra(&self) -> Result<Vec<u8>, DecodeError> {
+    pub fn to_packed_bgra(&self) -> Result<Vec<u8>, DecodeError> {
         let flags = CVPixelBufferLockFlags::ReadOnly;
         // SAFETY: the buffer is valid, and is unlocked below with the same flags.
         let locked = unsafe { CVPixelBufferLockBaseAddress(&self.0, flags) };

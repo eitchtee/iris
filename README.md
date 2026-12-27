@@ -40,6 +40,7 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | **Sharpness** | `Balanced`, `Sharp` or `Native` for each host, from fastest to full resolution |
 | **Transport** | Video, sound and mouse movement use QUIC (UDP) where the network allows it, and fall back to TCP. Both use the same port number, 7890 by default. Choose `Auto`, `QUIC` or `TCP` for each host |
 | **Multiple monitors** | Switch between the host's displays during a session, or let the stream follow the cursor or the active window |
+| **Screenshots and recordings** | Save the picture as PNG, or record the video as MP4 without encoding it again. Both are in the options of a session, and go to an `Iris` folder in your pictures and videos. Recordings have no sound |
 
 ### Input
 

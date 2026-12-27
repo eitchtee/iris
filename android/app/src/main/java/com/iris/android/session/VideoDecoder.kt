@@ -23,7 +23,20 @@ private const val MAX_WAITING = 30
 /** Hosts want clients to wait this long before they ask again. */
 private const val KEYFRAME_INTERVAL_MS = 1000L
 
-class VideoFrame(val codec: Int, val keyframe: Boolean, val timestampUs: Long, val data: ByteArray)
+class VideoFrame(
+    val codec: Int,
+    val keyframe: Boolean,
+    val timestampUs: Long,
+    /** Another one for every new start of the stream. */
+    val displayGen: Int,
+    val data: ByteArray,
+)
+
+fun mimeOf(codec: Int): String =
+    if (codec == IrisCore.CODEC_HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+
+fun sameConfig(a: List<ByteArray>, b: List<ByteArray>) =
+    a.size == b.size && a.indices.all { a[it].contentEquals(b[it]) }
 
 /**
  * Decodes straight onto a surface. Without one, or after an error, it asks for a keyframe once it can
@@ -94,7 +107,7 @@ class VideoDecoder(
         if (frame.keyframe) {
             val config = codecConfig(frame.codec, frame.data)
             // Also after the picture has changed its size, which not all decoders take in passing.
-            if (decoder == null || frame.codec != codec || config.isNotEmpty() && !same(config, this.config)) {
+            if (decoder == null || frame.codec != codec || config.isNotEmpty() && !sameConfig(config, this.config)) {
                 if (!start(frame.codec, config)) return
             }
             waiting.clear()
@@ -106,9 +119,6 @@ class VideoDecoder(
         waiting += frame
         feed()
     }
-
-    private fun same(a: List<ByteArray>, b: List<ByteArray>) =
-        a.size == b.size && a.indices.all { a[it].contentEquals(b[it]) }
 
     private fun start(codec: Int, config: List<ByteArray>): Boolean {
         stop()
@@ -211,9 +221,6 @@ class VideoDecoder(
     }
 
     companion object {
-        private fun mimeOf(codec: Int) =
-            if (codec == IrisCore.CODEC_HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-
         /** Whether the device has a decoder for HEVC that keeps up, which those in software don't. */
         fun hasHevc(): Boolean = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
             val software = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

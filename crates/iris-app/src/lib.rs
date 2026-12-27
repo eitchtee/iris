@@ -17,6 +17,7 @@ pub mod integration;
 mod keys;
 mod native_cursor;
 mod quic;
+mod recorder;
 pub mod state;
 mod text_input;
 pub mod toolbar_prefs;

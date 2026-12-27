@@ -2,6 +2,7 @@ package com.iris.android.session
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -10,6 +11,7 @@ import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.PointerIcon
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -133,6 +135,15 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
             fit()
         }
         place()
+    }
+
+    /** Hands over the picture in the size of the video, or `null` if there is none. */
+    fun screenshot(onPicture: (Bitmap?) -> Unit) {
+        if (videoWidth <= 0 || videoHeight <= 0 || !surface.holder.surface.isValid) return onPicture(null)
+        val picture = Bitmap.createBitmap(videoWidth, videoHeight, Bitmap.Config.ARGB_8888)
+        PixelCopy.request(surface, picture, { result ->
+            onPicture(picture.takeIf { result == PixelCopy.SUCCESS })
+        }, main)
     }
 
     private fun schedule(delayMs: Long, action: () -> Unit): () -> Unit {

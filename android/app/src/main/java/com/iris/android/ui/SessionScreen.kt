@@ -1,8 +1,14 @@
 package com.iris.android.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.view.MotionEvent
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -55,7 +61,11 @@ import com.iris.android.session.Phase
 import com.iris.android.session.RemoteView
 import com.iris.android.session.SessionController
 import com.iris.android.session.SessionState
+import com.iris.android.session.saveScreenshot
 import com.iris.android.session.touchModeFor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SessionScreen(model: IrisViewModel, session: SessionController) {
@@ -71,6 +81,20 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     // The keyboard leaves no room for it.
     val gamepad = state.prefs.virtualGamepad && state.has(Capabilities.GAMEPAD) && !keyboard
+
+    val toast = { text: String -> Toast.makeText(activity.applicationContext, text, Toast.LENGTH_LONG).show() }
+    val screenshot: () -> Unit = {
+        view?.screenshot { picture ->
+            model.viewModelScope.launch {
+                val saved = runCatching {
+                    checkNotNull(picture) { "There is no picture" }
+                    withContext(Dispatchers.IO) { saveScreenshot(activity.applicationContext, picture) }
+                }
+                toast(saved.fold({ "Saved screenshot: $it" }, { "Could not save the screenshot: ${it.message}" }))
+            }
+        }
+    }
+    val withStorage = rememberStorage { toast("Iris may not save files on this device") }
 
     FullScreen(activity)
     BackHandler {
@@ -97,6 +121,7 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
                 onGamepad = { session.change { it.copy(virtualGamepad = !it.virtualGamepad) } },
                 onFiles = { browsing = true },
                 onOptions = { options = true },
+                onStopRecording = session::toggleRecording,
                 onDisconnect = model::endSession,
             )
             // Above the gamepad, there is room below the toolbar.
@@ -116,7 +141,16 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
         onDispose { activity.remoteView = null }
     }
     if (browsing) FilesSheet(files, onDismiss = { browsing = false })
-    if (options) SessionOptions(session, state, touchMode, onDismiss = { options = false })
+    if (options) {
+        SessionOptions(
+            session,
+            state,
+            touchMode,
+            onScreenshot = { withStorage(screenshot) },
+            onRecord = { withStorage(session::toggleRecording) },
+            onDismiss = { options = false },
+        )
+    }
     if (leaving) {
         AlertDialog(
             onDismissRequest = { leaving = false },
@@ -124,6 +158,28 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
             confirmButton = { TextButton(model::endSession) { Text("Disconnect") } },
             dismissButton = { TextButton({ leaving = false }) { Text("Stay") } },
         )
+    }
+}
+
+/** Runs what it is given once the app may save files, which only versions before Android 10 ask the user about. */
+@Composable
+private fun rememberStorage(onDenied: () -> Unit): (() -> Unit) -> Unit {
+    val activity = LocalActivity.current as MainActivity
+    var waiting by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val permission = Manifest.permission.WRITE_EXTERNAL_STORAGE
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) waiting?.invoke() else onDenied()
+        waiting = null
+    }
+    return { save ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+        ) {
+            save()
+        } else {
+            waiting = save
+            ask.launch(permission)
+        }
     }
 }
 

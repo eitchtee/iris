@@ -14,6 +14,7 @@ macro_rules! icons {
 
 icons! {
     ARROW_UP = "arrow-up.svg";
+    CAMERA = "camera.svg";
     CHECK = "check.svg";
     CHEVRON_DOWN = "chevron-down.svg";
     CHEVRON_LEFT = "chevron-left.svg";
@@ -34,6 +35,7 @@ icons! {
     OS_GENERIC = "os-generic.svg";
     OS_WINDOWS = "os-windows.svg";
     POWER = "power.svg";
+    RECORD = "record.svg";
     SETTINGS = "settings.svg";
     SHARE = "share.svg";
     SHIELD_ALERT = "shield-alert.svg";

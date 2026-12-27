@@ -1,6 +1,6 @@
 //! HEVC bitstream helpers: Annex B splitting and conversion to HVCC.
 
-use crate::h264;
+use crate::h264::{self, Bits, PictureFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NalUnitType {
@@ -98,6 +98,64 @@ pub fn annex_b_to_hvcc(annex_b: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What containers want to know of an SPS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpsInfo {
+    pub picture: PictureFormat,
+    /// `general_profile_space` up to `general_level_idc`, as they are in the SPS.
+    pub profile_tier_level: [u8; 12],
+    pub temporal_layers: u8,
+    pub temporal_nesting: bool,
+}
+
+/// `None` if the SPS is malformed.
+pub fn sps_info(sps: &[u8]) -> Option<SpsInfo> {
+    let mut bits = Bits::new(sps);
+    bits.take(16 + 4)?; // header and ID of the VPS
+    let sub_layers = bits.take(3)?;
+    let temporal_nesting = bits.take(1)? == 1;
+    let mut profile_tier_level = [0; 12];
+    for byte in &mut profile_tier_level {
+        *byte = bits.take(8)? as u8;
+    }
+    if sub_layers > 0 {
+        let mut skipped = 0;
+        for layer in 0..8 {
+            let (profile, level) = (bits.take(1)?, bits.take(1)?);
+            if layer < sub_layers {
+                skipped += 88 * profile + 8 * level;
+            }
+        }
+        for _ in 0..skipped / 8 {
+            bits.take(8)?;
+        }
+    }
+    bits.golomb()?; // id
+    let chroma_format = bits.golomb()?;
+    if chroma_format == 3 {
+        bits.take(1)?; // separate planes
+    }
+    let unit = match chroma_format {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    let (width, height) = (bits.golomb()?, bits.golomb()?);
+    let (width, height) = bits.crop(width, height, unit)?;
+    Some(SpsInfo {
+        picture: PictureFormat {
+            width,
+            height,
+            chroma_format: chroma_format.try_into().ok()?,
+            extra_luma_bits: bits.golomb()?.try_into().ok()?,
+            extra_chroma_bits: bits.golomb()?.try_into().ok()?,
+        },
+        profile_tier_level,
+        temporal_layers: sub_layers as u8 + 1,
+        temporal_nesting,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +238,26 @@ mod tests {
                 0, 0, 0, 3, 0x02, 0x01, 0xd0, // slice
             ]
         );
+    }
+
+    #[test]
+    fn the_sps_tells_the_size_without_the_borders() {
+        let clips: [(&[u8], _); 3] = [
+            (include_bytes!("../tests/fixtures/320x180.hevc"), (320, 180)),
+            (include_bytes!("../tests/fixtures/640x360.hevc"), (640, 360)),
+            (
+                include_bytes!("../tests/fixtures/1920x1080.hevc"),
+                (1920, 1080),
+            ),
+        ];
+        for (clip, size) in clips {
+            let [_, sps, _] = extract_vps_sps_pps(clip).unwrap();
+            let picture = sps_info(sps).unwrap().picture;
+            assert_eq!((picture.width, picture.height), size);
+            assert_eq!((picture.chroma_format, picture.extra_luma_bits), (1, 0));
+            for len in 0..16 {
+                assert_eq!(sps_info(&sps[..len]), None);
+            }
+        }
     }
 }

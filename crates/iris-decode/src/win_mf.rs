@@ -25,7 +25,7 @@ use windows::Win32::System::Com::{
 
 use yuv::{yuv_nv12_to_bgra, YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix};
 
-use crate::h264::{nal_units, NalUnitType};
+use crate::h264::{nal_units, Bits, NalUnitType};
 use crate::hevc;
 use crate::video::{Codec, DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
 
@@ -500,42 +500,6 @@ fn sps_without_reordering(sps: &[u8]) -> Option<Vec<u8>> {
         sps.push(byte);
     }
     Some(sps)
-}
-
-/// The bits of a NAL unit without its emulation prevention, and how many of them are read.
-struct Bits(Vec<bool>, usize);
-
-impl Bits {
-    fn new(nal: &[u8]) -> Self {
-        let mut zeros = 0;
-        let mut bits = Vec::with_capacity(nal.len() * 8);
-        for &byte in nal {
-            if zeros >= 2 && byte == 3 {
-                zeros = 0;
-                continue;
-            }
-            zeros = if byte == 0 { zeros + 1 } else { 0 };
-            bits.extend((0..8).rev().map(|i| byte >> i & 1 == 1));
-        }
-        Self(bits, 0)
-    }
-
-    /// At most 32.
-    fn take(&mut self, count: usize) -> Option<u32> {
-        let bits = self.0.get(self.1..self.1 + count)?;
-        self.1 += count;
-        Some(bits.iter().fold(0, |n, &bit| n << 1 | u32::from(bit)))
-    }
-
-    /// An Exp-Golomb number, `ue(v)` in the standard.
-    fn golomb(&mut self) -> Option<u32> {
-        let zeros = self.0.get(self.1..)?.iter().position(|&bit| bit)?;
-        if zeros > 31 {
-            return None;
-        }
-        self.1 += zeros;
-        Some(self.take(zeros + 1)? - 1)
-    }
 }
 
 /// Appends what [`Bits::golomb`] reads.

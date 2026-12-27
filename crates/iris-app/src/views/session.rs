@@ -1,7 +1,9 @@
 //! The remote screen, input forwarding and the floating toolbar.
 
+use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -37,6 +39,7 @@ use crate::integration::{
 };
 use crate::keys::KeyForwarder;
 use crate::native_cursor::RemoteCursor;
+use crate::recorder::{self, Recording, SharedRecording};
 use crate::state::{
     codec_label, display_label, follow_mode_label, quality_label, transport_label,
     HostSessionPrefs, MediaTransportPref, Rect, SessionHudState, Store, ToolbarMenu,
@@ -123,6 +126,8 @@ enum Update {
     Client(ClientEvent),
     /// Video or sound that cannot be played.
     MediaError(String),
+    /// A file of the recording is complete, or why it has stopped.
+    Recorded(Result<PathBuf, String>),
     /// The escape chord or focus loss. Captured input goes straight to the client.
     Capture(CapturedEvent),
 }
@@ -155,8 +160,8 @@ pub struct SessionView {
     capture: SessionCaptureBridge,
     capture_failure: Option<CaptureFailure>,
     gamepads: SessionGamepads,
-    /// Says what the escape chord released, until its timer ends.
-    release_toast: Option<(String, Task<()>)>,
+    /// Says what the escape chord released or what was saved, until its timer ends.
+    toast: Option<(String, Task<()>)>,
     keys: KeyForwarder,
     /// Whether the window gets no key that the capture has sent, as on macOS. On Windows, one that
     /// the capture was too slow for can come twice.
@@ -192,6 +197,8 @@ pub struct SessionView {
     keep_awake: Option<KeepAwakeGuard>,
     /// Followed by the thread that plays the sound.
     muted: Arc<AtomicBool>,
+    /// Goes on when the link is lost and comes back.
+    recording: SharedRecording,
     _updates: Task<()>,
     _pictures: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -215,8 +222,11 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) -> Self {
         let muted = Arc::default();
-        let connection = connect(&env, &target, &muted, window, cx);
-        Self::with_connection(env, target, muted, connection, window, cx)
+        let recording = SharedRecording::default();
+        let connection = connect(&env, &target, &muted, &recording, window, cx);
+        let mut view = Self::with_connection(env, target, muted, connection, window, cx);
+        view.recording = recording;
+        view
     }
 
     fn with_connection(
@@ -263,7 +273,7 @@ impl SessionView {
             capture: connection.capture,
             capture_failure: None,
             gamepads: connection.gamepads,
-            release_toast: None,
+            toast: None,
             keys: KeyForwarder::default(),
             capture_hides_keys: cfg!(target_os = "macos"),
             composing: String::new(),
@@ -291,6 +301,7 @@ impl SessionView {
             clipboard: None,
             keep_awake: None,
             muted,
+            recording: SharedRecording::default(),
             _updates: connection.updates,
             _pictures: connection.pictures,
             _subscriptions: subscriptions,
@@ -306,7 +317,14 @@ impl SessionView {
     }
 
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let connection = connect(&self.env, &self.target, &self.muted, window, cx);
+        let connection = connect(
+            &self.env,
+            &self.target,
+            &self.muted,
+            &self.recording,
+            window,
+            cx,
+        );
         self.client = connection.client;
         self.capture = connection.capture;
         self.capture_failure = None;
@@ -334,6 +352,7 @@ impl SessionView {
             }
             Update::Capture(_) => {}
             Update::MediaError(error) => self.notice = Some(error),
+            Update::Recorded(saved) => self.recorded(saved, cx),
             Update::Client(event) => {
                 self.hud.apply(&event);
                 match event {
@@ -563,6 +582,7 @@ impl SessionView {
         self.gamepads.set_active(false);
         self.forget_held();
         self.drop_picture(cx);
+        self.stop_recording(cx);
         cx.emit(SessionEvent::Ended);
     }
 
@@ -654,7 +674,7 @@ impl SessionView {
                 .send(ClientCommand::SetInputMode(self.hud.input_mode()));
         }
         self.capture.detach();
-        self.release_toast = None;
+        self.toast = None;
     }
 
     /// Makes the capture and the host follow the toolbar's toggles.
@@ -691,17 +711,83 @@ impl SessionView {
         self.hud.escape_capture();
         self.sync_capture(window, cx);
         if let Some(released) = released {
-            let hide = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(TOAST_TIME).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.release_toast = None;
-                    cx.notify();
-                });
-            });
-            self.release_toast = Some((format!("{released} — {ESCAPE_CHORD}"), hide));
+            self.show_toast(format!("{released} — {ESCAPE_CHORD}"), cx);
         }
         if self.hud.capture_mode() == CaptureMode::Disabled {
             self.hud_focus.focus(window, cx);
+        }
+    }
+
+    fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        let hide = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_TIME).await;
+            let _ = this.update(cx, |this, cx| {
+                this.toast = None;
+                cx.notify();
+            });
+        });
+        self.toast = Some((text, hide));
+        cx.notify();
+    }
+
+    fn take_screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.open_menu = None;
+        self.back_to_screen(window, cx);
+        cx.notify();
+        let Some(surface) = self.picture.as_ref().map(|p| p.surface.clone()) else {
+            return;
+        };
+        let saving = cx.background_executor().spawn(async move {
+            recorder::save_screenshot(&surface.to_rgba()?, &recorder::screenshot_folder()?)
+        });
+        cx.spawn(async move |this, cx| {
+            let saved = saving.await;
+            let _ = this.update(cx, |this, cx| match saved {
+                Ok(path) => this.show_toast(format!("Saved screenshot: {}", file_name(&path)), cx),
+                Err(error) => {
+                    this.notice = Some(format!("Could not save the screenshot: {error}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn is_recording(&self) -> bool {
+        recorder::lock(&self.recording).is_some()
+    }
+
+    fn toggle_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.open_menu = None;
+        self.back_to_screen(window, cx);
+        cx.notify();
+        if self.is_recording() {
+            return self.stop_recording(cx);
+        }
+        match recorder::recording_folder() {
+            Ok(folder) => {
+                *recorder::lock(&self.recording) = Some(Recording::new(folder));
+                self.client.send(ClientCommand::RequestKeyframe);
+            }
+            Err(error) => self.recorded(Err(error), cx),
+        }
+    }
+
+    /// Does not leave the end of the file to another thread, which would not outlast the app.
+    fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(recording) = recorder::lock(&self.recording).take() else {
+            return;
+        };
+        match recording.finish() {
+            Some(saved) => self.recorded(saved.map_err(|error| error.to_string()), cx),
+            None => self.show_toast("Nothing was recorded".into(), cx),
+        }
+    }
+
+    fn recorded(&mut self, saved: Result<PathBuf, String>, cx: &mut Context<Self>) {
+        match saved {
+            Ok(path) => self.show_toast(format!("Saved recording: {}", file_name(&path)), cx),
+            Err(error) => self.notice = Some(format!("Could not record: {error}")),
         }
     }
 
@@ -1396,7 +1482,7 @@ impl SessionView {
     fn toolbar(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> AnyElement {
         if !self.collapsed() {
             self.full_bar(edge, cx).into_any_element()
-        } else if self.env.toolbar.read(cx).prefs().collapsed_items.any() {
+        } else if self.is_recording() || self.env.toolbar.read(cx).prefs().collapsed_items.any() {
             self.collapsed_bar(edge, cx).into_any_element()
         } else {
             self.handle_bar(edge, cx).into_any_element()
@@ -1504,6 +1590,7 @@ impl SessionView {
             .child(self.grip(vertical, cx))
             .children(monitors.into_iter().flatten())
             .children(status.into_iter().flatten())
+            .children(self.recording_pill(cx).map(small))
             .children(items.disconnect.then(|| small(disconnect_button())))
             .child(
                 small(icon_button(
@@ -1720,7 +1807,36 @@ impl SessionView {
             ),
             _ => group.extend(self.desktop_badge(vertical)),
         }
+        group.extend(self.recording_pill(cx).map(IntoElement::into_any_element));
         group
+    }
+
+    fn recording_pill(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        self.is_recording().then(|| {
+            let pill = div()
+                .id("recording")
+                .debug_selector(|| "recording".into())
+                .role(Role::Button)
+                .aria_label("Stop recording")
+                .tab_index(0)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(px(20.))
+                .px(px(6.))
+                .rounded_full()
+                .bg(rgba((theme::DANGER << 8) | 0x40))
+                .hover(|style| style.bg(rgba((theme::DANGER << 8) | 0x80)))
+                .focus_visible(|style| style.bg(rgba((theme::DANGER << 8) | 0x80)))
+                .cursor_pointer()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xFCA5A5))
+                .child("REC")
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_recording(window, cx)));
+            with_tooltip(pill, "Stop recording")
+        })
     }
 
     fn window_group(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1839,6 +1955,9 @@ impl SessionView {
         let hud = &self.hud;
         let has = |capability| hud.capabilities.contains(capability);
         let mut items = Vec::new();
+        if self.picture.is_some() {
+            items.push(self.capture_row(cx).into_any_element());
+        }
         if has(Capabilities::AUTO_FOLLOW) {
             items.push(self.follow_row(cx).into_any_element());
         }
@@ -1926,15 +2045,27 @@ impl SessionView {
             let divider = div().flex_none().h(px(1.)).my_1();
             items.push(divider.bg(rgba(theme::GLASS_BORDER)).into_any_element());
             items.push(
-                menu_row("menu-sas", "Send Ctrl+Alt+Del")
-                    .role(Role::Button)
-                    .child(icon(icons::SHIELD_ALERT, 16., theme::MUTED))
-                    .child("Send Ctrl+Alt+Del")
+                action_row("menu-sas", icons::SHIELD_ALERT, "Send Ctrl+Alt+Del")
                     .on_click(cx.listener(|this, _, window, cx| this.send_sas(window, cx)))
                     .into_any_element(),
             );
         }
         items
+    }
+
+    /// Side by side, because the menu is as high as the smallest window.
+    fn capture_row(&self, cx: &mut Context<Self>) -> Div {
+        let record = if self.is_recording() {
+            "Stop recording"
+        } else {
+            "Record"
+        };
+        let screenshot = action_row("screenshot", icons::CAMERA, "Screenshot")
+            .on_click(cx.listener(|this, _, window, cx| this.take_screenshot(window, cx)));
+        let record = action_row("record", icons::RECORD, record)
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_recording(window, cx)));
+        let row = div().flex().flex_none().gap_1();
+        row.child(screenshot.flex_1()).child(record.flex_1())
     }
 
     fn follow_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2079,6 +2210,11 @@ impl SessionView {
             .child(self.messages(edge, cx))
     }
 
+    fn toast_notice(&self) -> Option<Div> {
+        let (text, _) = self.toast.as_ref()?;
+        Some(notice(text.clone(), theme::BORDER).py_2())
+    }
+
     /// Takes the room that the toolbar leaves.
     fn messages(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> Div {
         div()
@@ -2092,11 +2228,7 @@ impl SessionView {
             })
             .items_center()
             .gap_2()
-            .children(
-                self.release_toast
-                    .as_ref()
-                    .map(|(text, _)| notice(text.clone(), theme::BORDER).py_2()),
-            )
+            .children(self.toast_notice())
             .children(self.capture_failure.clone().map(|failure| {
                 let dismiss = cx.listener(|this, _, _, cx| {
                     this.capture_failure = None;
@@ -2162,6 +2294,13 @@ impl Render for SessionView {
             .children(self.status(cx))
             .children(reconnecting)
             .when(live, |view| view.child(self.overlay(cx)))
+            // The end of the session also ends a recording.
+            .when(!live, |view| {
+                view.children(self.toast_notice().map(|toast| {
+                    let place = div().absolute().top(px(TOOLBAR_MARGIN)).w_full();
+                    place.flex().justify_center().child(toast)
+                }))
+            })
             .when(live && self.hud.files_open, |view| {
                 view.children(self.files.clone())
             })
@@ -2253,6 +2392,7 @@ fn connect(
     env: &SessionEnv,
     target: &SessionTarget,
     muted: &Arc<AtomicBool>,
+    recording: &SharedRecording,
     window: &mut Window,
     cx: &mut Context<SessionView>,
 ) -> Connection {
@@ -2277,10 +2417,15 @@ fn connect(
     let gamepads = SessionGamepads::new(commands.clone());
     let rumble = gamepads.rumbler();
     let muted = muted.clone();
+    let outputs = Outputs {
+        updates,
+        pictures,
+        recording: recording.clone(),
+    };
     std::thread::spawn(move || {
         let mut sound = Sound::new(muted);
         let play = |packet: &[u8]| sound.play(packet);
-        pump(received, decoder, play, rumble, commands, updates, pictures);
+        pump(received, decoder, play, rumble, commands, outputs);
     });
     Connection {
         client,
@@ -2312,7 +2457,14 @@ fn connect(
     }
 }
 
-/// Decodes video in order, plays sound and rumble, and passes everything else on. The UI gets only
+/// Where the decoding thread leaves what it does not play.
+struct Outputs {
+    updates: mpsc::UnboundedSender<Update>,
+    pictures: watch::Sender<Option<VideoPicture>>,
+    recording: SharedRecording,
+}
+
+/// Decodes and records video in order, plays sound and rumble, and passes everything else on. The UI gets only
 /// the newest picture.
 fn pump(
     mut events: mpsc::Receiver<ClientEvent>,
@@ -2320,9 +2472,13 @@ fn pump(
     mut play: impl FnMut(&[u8]) -> Result<(), String>,
     rumble: impl Fn(Rumble),
     commands: mpsc::WeakUnboundedSender<ClientCommand>,
-    updates: mpsc::UnboundedSender<Update>,
-    pictures: watch::Sender<Option<VideoPicture>>,
+    outputs: Outputs,
 ) {
+    let Outputs {
+        updates,
+        pictures,
+        recording,
+    } = outputs;
     let mut decoder = None;
     let mut last_error = None;
     let mut keyframe_wait = KEYFRAME_WAIT;
@@ -2347,6 +2503,9 @@ fn pump(
                 continue;
             }
         };
+        if let Some(saved) = record(&recording, &frame) {
+            let _ = updates.send(Update::Recorded(saved));
+        }
         let Some(factory) = &factory else { continue };
         let decoded = decode(&mut decoder, factory, frame);
         match decoded {
@@ -2374,6 +2533,25 @@ fn pump(
             }
         }
     }
+}
+
+/// Returns what there is to say about it. An error ends the recording, and keeps what it has.
+fn record(recording: &SharedRecording, frame: &BinaryFrame) -> Option<Result<PathBuf, String>> {
+    let mut recording = recorder::lock(recording);
+    match recording.as_mut()?.push(frame) {
+        Ok(ended) => ended.map(Ok),
+        Err(error) => {
+            let kept = recording.take().and_then(Recording::finish);
+            Some(Err(match kept {
+                Some(Ok(path)) => format!("{error}. What came before is in {}", file_name(&path)),
+                _ => error.to_string(),
+            }))
+        }
+    }
+}
+
+fn file_name(path: &Path) -> Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
 }
 
 fn decode(
@@ -2528,6 +2706,13 @@ fn menu_row(id: &'static str, name: &'static str) -> Stateful<Div> {
         .focus_visible(|style| style.bg(rgba(theme::GLASS_BORDER)))
 }
 
+fn action_row(id: &'static str, path: &'static str, name: &'static str) -> Stateful<Div> {
+    menu_row(id, name)
+        .role(Role::Button)
+        .child(icon(path, 16., theme::MUTED))
+        .child(name)
+}
+
 /// One of the choices in a [`pill_row`].
 fn pill(label: &'static str, on: bool, enabled: bool) -> Stateful<Div> {
     let kind = if on {
@@ -2625,7 +2810,6 @@ fn to_bounds(rect: Rect) -> Bounds<Pixels> {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::path::Path;
 
     use gpui::{point, FileDropEvent, Modifiers, TestAppContext, VisualTestContext};
     use iris_input_capture::{CaptureError, WindowHandle};
@@ -2704,8 +2888,11 @@ mod tests {
             },
             |_| {},
             client.sender().downgrade(),
-            updates,
-            pictures,
+            Outputs {
+                updates,
+                pictures,
+                recording: SharedRecording::default(),
+            },
         );
 
         assert_eq!(played, [1, 2]);
@@ -3205,7 +3392,7 @@ mod tests {
         let (view, mut receiver, cx) = capturing_view(true, true, &capture, cx);
         let toast = |cx: &VisualTestContext| {
             view.read_with(cx, |view, _| {
-                view.release_toast.as_ref().map(|(text, _)| text.clone())
+                view.toast.as_ref().map(|(text, _)| text.clone())
             })
         };
 
@@ -4256,6 +4443,69 @@ mod tests {
         click("transport-QUIC", cx);
         let chosen = view.read_with(cx, |view, _| view.hud.media_transport);
         assert_eq!(chosen, MediaTransportPref::Auto);
+    }
+
+    #[gpui::test]
+    fn a_recording_shows_in_the_toolbar_and_is_saved_at_the_end(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        view.update(cx, |view, _| view.hud.collapsed = false);
+        click("input-menu", cx);
+        // There is nothing to capture yet.
+        assert!(cx.debug_bounds("screenshot").is_none());
+        view.update_in(cx, |view, window, cx| {
+            view.show_picture(picture(1), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("screenshot").is_some());
+        assert!(cx.debug_bounds("recording").is_none());
+
+        commands(&mut receiver);
+        click("record", cx);
+        assert!(commands(&mut receiver).contains(&ClientCommand::RequestKeyframe));
+        let toast = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.toast.as_ref().map(|toast| toast.0.clone())
+            })
+        };
+        // The pill stops it.
+        click("recording", cx);
+        assert!(!view.read_with(cx, |view, _| view.is_recording()));
+        assert_eq!(toast(cx).as_deref(), Some("Nothing was recorded"));
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut recording = Recording::new(folder.path().into());
+        let keyframe = BinaryFrame::Video {
+            keyframe: true,
+            codec: VideoCodec::H264,
+            timestamp_us: 0,
+            display_gen: 1,
+            data: include_bytes!("../../../iris-decode/tests/fixtures/320x180.h264")[..].into(),
+        };
+        recording.push(&keyframe).unwrap();
+        view.update(cx, |view, cx| {
+            *recorder::lock(&view.recording) = Some(recording);
+            // Shows even without anything else in the collapsed toolbar.
+            view.hud.collapsed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("recording").is_some());
+        view.update(cx, |view, cx| view.ended("gone".into(), cx));
+        let file = std::fs::read_dir(folder.path()).unwrap().next();
+        let name = file.unwrap().unwrap().file_name().into_string().unwrap();
+        assert_eq!(toast(cx), Some(format!("Saved recording: {name}")));
+    }
+
+    #[test]
+    fn a_recording_that_fails_says_so_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let recording = SharedRecording::default();
+        *recorder::lock(&recording) = Some(Recording::new(folder.path().into()));
+        let ClientEvent::VideoFrame(broken) = video(true, 1, b"not H.264") else {
+            unreachable!()
+        };
+        assert!(matches!(record(&recording, &broken), Some(Err(_))));
+        assert!(record(&recording, &broken).is_none());
     }
 
     #[gpui::test]
