@@ -19,6 +19,7 @@ pub const WIDTH: f32 = 380.;
 /// How long good news stays. Errors stay until dismissed.
 const TOAST_TIME: Duration = Duration::from_secs(5);
 const MAX_SUGGESTIONS: usize = 8;
+const NO_FOLDER: &str = "Open a drive or folder on the host first";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
@@ -62,7 +63,7 @@ pub enum FileTransferRequest {
 /// The remote path of `name` in `folder`.
 pub fn join_remote(folder: &str, name: &str) -> Result<String, String> {
     if folder.is_empty() {
-        return Err("Open a drive or folder on the host first".into());
+        return Err(NO_FOLDER.into());
     }
     let windows = folder.starts_with(r"\\") || folder.get(1..3) == Some(r":\");
     // Would name something else there.
@@ -155,21 +156,117 @@ struct Toast {
     failed: bool,
 }
 
+/// What the user chose to upload.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Picked {
+    files: Vec<PathBuf>,
+    folders_skipped: bool,
+}
+
+impl Picked {
+    fn from_drop(paths: &[PathBuf]) -> Self {
+        let (folders, files): (Vec<_>, _) = paths.iter().cloned().partition(|path| path.is_dir());
+        Self {
+            files,
+            folders_skipped: !folders.is_empty(),
+        }
+    }
+}
+
+/// Uploads since there were none, which share their toasts.
+#[derive(Default)]
+struct Batch {
+    running: usize,
+    /// Where each finished file went.
+    folders: Vec<String>,
+    folders_skipped: bool,
+}
+
+impl Batch {
+    /// `last` is the only file, or the one that ended last.
+    fn text(&self, last: &str) -> String {
+        let skipped = if self.folders_skipped {
+            " (folders skipped)"
+        } else {
+            ""
+        };
+        match self.folders.as_slice() {
+            [] if self.running == 1 => format!("Uploading {last}…{skipped}"),
+            [] => format!("Uploading {} files…{skipped}", self.running),
+            [folder] => format!("Uploaded {last} to {folder}{skipped}"),
+            [folder, others @ ..] if others.iter().all(|other| other == folder) => {
+                let count = self.folders.len();
+                format!("Uploaded {count} files to {folder}{skipped}")
+            }
+            folders => format!("Uploaded {} files{skipped}", folders.len()),
+        }
+    }
+}
+
 #[derive(Default)]
 struct DrawerState {
     path: String,
     /// Where "up" leads. The folder it came from until the host has answered.
     parent: Option<String>,
     shortcuts: Vec<Shortcut>,
-    /// The first listing only tells where the home folder is.
+    /// The first listing only tells where the usual folders are.
     started: bool,
+    /// The shortcut to open first, if the host has it. Otherwise that is its home folder.
+    start: &'static str,
     /// `None` while loading.
     entries: Option<Result<Vec<FileEntry>, String>>,
     transfers: Vec<Transfer>,
+    uploads: Batch,
     toast: Option<Toast>,
 }
 
 impl DrawerState {
+    /// The first of these shortcuts that the host has.
+    fn place(&self, labels: [&str; 2]) -> Option<&str> {
+        let find = |label| self.shortcuts.iter().find(|place| place.label == label);
+        let place = labels.into_iter().find_map(find)?;
+        Some(&place.path)
+    }
+
+    /// Where dropped files go: to the open folder, or to the desktop while that is none.
+    fn drop_folder(&self) -> Option<&str> {
+        if self.path.is_empty() {
+            self.place(["Desktop", "Home"])
+        } else {
+            Some(&self.path)
+        }
+    }
+
+    fn start_uploads(&mut self, picked: &Picked) {
+        self.uploads.running += picked.files.len();
+        self.uploads.folders_skipped |= picked.folders_skipped;
+        let batch = Batch {
+            running: picked.files.len(),
+            folders: Vec::new(),
+            folders_skipped: picked.folders_skipped,
+        };
+        let name = picked.files.first().and_then(|file| file.file_name());
+        self.toast = Some(Toast {
+            text: batch.text(&name.unwrap_or_default().to_string_lossy()),
+            failed: false,
+        });
+    }
+
+    /// Tells of the files that made it once the last upload has ended.
+    fn end_upload(&mut self, name: &str, result: &Result<String, String>) {
+        self.uploads.running = self.uploads.running.saturating_sub(1);
+        self.uploads.folders.extend(result.clone().ok());
+        if self.uploads.running == 0 {
+            let batch = std::mem::take(&mut self.uploads);
+            if !batch.folders.is_empty() {
+                self.show_toast(Toast {
+                    text: batch.text(name),
+                    failed: false,
+                });
+            }
+        }
+    }
+
     fn go_to(&mut self, path: String) {
         if path != self.path {
             self.parent = Some(std::mem::replace(&mut self.path, path));
@@ -220,9 +317,8 @@ impl DrawerState {
                 self.shortcuts = listing.shortcuts;
                 self.entries = Some(Ok(listing.entries));
                 if !std::mem::replace(&mut self.started, true) {
-                    let home = self.shortcuts.iter().find(|place| place.label == "Home");
-                    if let Some(home) = home.map(|place| place.path.clone()) {
-                        self.go_to(home);
+                    if let Some(start) = self.place([self.start, "Home"]).map(String::from) {
+                        self.go_to(start);
                         return true;
                     }
                 }
@@ -247,10 +343,15 @@ impl DrawerState {
             }
             FileTransferEvent::Ended { id, result } => {
                 if let Some(transfer) = self.transfer(id) {
-                    let direction = transfer.direction;
-                    let toast = transfer.end(result);
+                    let (direction, name) = (transfer.direction, transfer.name.clone());
+                    let toast = transfer.end(result.clone());
                     let uploaded = !toast.failed && direction == Direction::Upload;
-                    self.show_toast(toast);
+                    if !uploaded {
+                        self.show_toast(toast);
+                    }
+                    if direction == Direction::Upload {
+                        self.end_upload(&name, &result);
+                    }
                     return uploaded;
                 }
             }
@@ -281,6 +382,8 @@ pub struct FilesDrawer {
     path_input: Entity<TextInput>,
     /// `None` when this build or the host has no file transfer.
     requests: Option<FileRequests>,
+    /// Dropped before the host has told where its folders are.
+    waiting: Vec<Picked>,
     /// Hides the toast unless it is about a failure.
     toast_timer: Task<()>,
     _events: Task<()>,
@@ -288,16 +391,22 @@ pub struct FilesDrawer {
 }
 
 impl FilesDrawer {
+    /// Opens the folder of the shortcut `start` first.
     pub fn new(
         bridge: Option<(&dyn FileTransferBridge, FileSession)>,
+        start: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let path_input = cx.new(|cx| TextInput::new("Folder", folder_label(""), "", cx));
         let (sender, mut events) = mpsc::unbounded_channel();
         let drawer = Self {
-            state: DrawerState::default(),
+            state: DrawerState {
+                start,
+                ..Default::default()
+            },
             requests: bridge.map(|(bridge, session)| bridge.open(session, sender)),
+            waiting: Vec::new(),
             toast_timer: Task::ready(()),
             _subscriptions: [
                 // The suggestions follow the text.
@@ -326,6 +435,7 @@ impl FilesDrawer {
                         if ended {
                             this.start_toast_timer(cx);
                         }
+                        this.upload_waiting(cx);
                         cx.notify();
                     });
                     if update.is_err() {
@@ -412,7 +522,7 @@ impl FilesDrawer {
     }
 
     /// Whether files can be uploaded.
-    pub fn available(&self) -> bool {
+    fn available(&self) -> bool {
         self.requests.is_some()
     }
 
@@ -420,14 +530,54 @@ impl FilesDrawer {
         self.available() && !self.state.path.is_empty()
     }
 
-    /// Uploads files dropped on the window to the open folder.
-    pub fn drop_files(&mut self, dropped: &ExternalPaths, cx: &mut Context<Self>) {
-        self.upload_all(dropped.paths().to_vec(), self.state.path.clone(), cx);
+    /// What dropping files would do.
+    pub fn drop_hint(&self) -> String {
+        match (self.state.drop_folder(), &self.state.entries) {
+            (Some(folder), _) => format!("Drop to upload to {}", folder_label(folder)),
+            (None, Some(Ok(_))) => NO_FOLDER.into(),
+            (None, _) => "Drop to upload".into(),
+        }
     }
 
-    fn upload_all(&mut self, files: Vec<PathBuf>, to: String, cx: &mut Context<Self>) {
-        self.dismiss_toast(cx);
-        for from in files {
+    /// Uploads files dropped on the window.
+    pub fn drop_files(&mut self, dropped: &ExternalPaths, cx: &mut Context<Self>) {
+        let picked = Picked::from_drop(dropped.paths());
+        if picked.files.is_empty() {
+            if picked.folders_skipped {
+                self.fail("Only files can be dropped (folders skipped)".into(), cx);
+            }
+            return;
+        }
+        self.waiting.push(picked);
+        if self.state.drop_folder().is_none() && matches!(self.state.entries, Some(Err(_))) {
+            self.state.entries = None;
+            self.request(FileTransferRequest::List(self.state.path.clone()));
+        }
+        self.upload_waiting(cx);
+    }
+
+    /// Once it is known where to.
+    fn upload_waiting(&mut self, cx: &mut Context<Self>) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        if let Some(folder) = self.state.drop_folder().map(String::from) {
+            for picked in std::mem::take(&mut self.waiting) {
+                self.upload_all(picked, folder.clone(), cx);
+            }
+        } else if let Some(entries) = &self.state.entries {
+            let reason = entries.as_ref().err().map_or(NO_FOLDER, String::as_str);
+            let error = format!("Could not upload: {reason}");
+            self.waiting.clear();
+            self.fail(error, cx);
+        }
+    }
+
+    fn upload_all(&mut self, picked: Picked, to: String, cx: &mut Context<Self>) {
+        self.state.start_uploads(&picked);
+        self.start_toast_timer(cx);
+        cx.notify();
+        for from in picked.files {
             let to_folder = to.clone();
             self.request(FileTransferRequest::Upload { from, to_folder });
         }
@@ -444,7 +594,13 @@ impl FilesDrawer {
         cx.spawn(async move |this, cx| {
             let Ok(picked) = picked.await else { return };
             let _ = this.update(cx, |this, cx| match picked {
-                Ok(Some(files)) => this.upload_all(files, to_folder, cx),
+                Ok(Some(files)) => {
+                    let picked = Picked {
+                        files,
+                        folders_skipped: false,
+                    };
+                    this.upload_all(picked, to_folder, cx);
+                }
                 Ok(None) => {}
                 Err(error) => this.fail(error.to_string(), cx),
             });
@@ -701,9 +857,9 @@ impl FilesDrawer {
 impl Render for FilesDrawer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let available = self.available();
-        let can_upload = self.can_upload();
-        let hint = if can_upload {
-            let folder = folder_label(&self.state.path);
+        let drop_folder = self.state.drop_folder();
+        let hint = if let Some(folder) = drop_folder {
+            let folder = folder_label(folder);
             format!("Drop files here to upload them to {folder}")
         } else {
             "Open a drive or folder to upload files to it.".into()
@@ -738,7 +894,7 @@ impl Render for FilesDrawer {
             .bg(rgb(theme::SURFACE))
             .border_l_1()
             .border_color(rgb(theme::BORDER))
-            .when(can_upload, |drawer| {
+            .when(available && drop_folder.is_some(), |drawer| {
                 drawer.drag_over::<ExternalPaths>(|style, _, _, _| {
                     style
                         .bg(rgb(theme::RAISED))
@@ -899,7 +1055,7 @@ mod tests {
             };
             let (drawer, cx) = cx.add_window_view(|window, cx| {
                 window.activate_window();
-                FilesDrawer::new(Some((self, session)), window, cx)
+                FilesDrawer::new(Some((self, session)), "Home", window, cx)
             });
             self.answer("", Ok(listing("", None)), cx);
             let mut home = listing(HOME, Some(r"C:\Users"));
@@ -1143,6 +1299,117 @@ mod tests {
         assert_eq!(end(4, Direction::Upload, Ok("Documents")), failure);
         let newer = toast("Could not download a.txt: gone", true);
         assert_eq!(end(5, Direction::Download, Err("gone")), newer);
+    }
+
+    #[test]
+    fn dropped_files_go_to_the_open_folder_or_the_desktop() {
+        for (desktop, dropped_to) in [
+            (r"C:\Users\me\Desktop", r"C:\Users\me\Desktop\a.txt"),
+            ("/Users/me/Desktop", "/Users/me/Desktop/a.txt"),
+        ] {
+            let mut answer = listing("", None);
+            // What the host's service, which has no user, answers.
+            answer.shortcuts.truncate(1);
+            let first = |answer: &Listing| {
+                let mut state = DrawerState {
+                    start: "Desktop",
+                    ..Default::default()
+                };
+                let listing = Ok(answer.clone());
+                let path = String::new();
+                let again = state.apply(FileTransferEvent::Listed { path, listing });
+                (state, again)
+            };
+            let (state, again) = first(&answer);
+            assert_eq!((state.drop_folder(), again), (None, false));
+
+            answer.shortcuts = listing("", None).shortcuts;
+            let (state, again) = first(&answer);
+            assert_eq!((state.drop_folder(), again), (Some(HOME), true));
+
+            answer.shortcuts.push(Shortcut {
+                label: "Desktop".into(),
+                path: desktop.into(),
+            });
+            let (mut state, again) = first(&answer);
+            assert!(again);
+            let folder = state.drop_folder().unwrap();
+            assert_eq!(join_remote(folder, "a.txt"), Ok(dropped_to.into()));
+
+            state.go_to("/srv".into());
+            assert_eq!(state.drop_folder(), Some("/srv"));
+            // The list of drives takes no files.
+            state.go_to(String::new());
+            assert_eq!(state.drop_folder(), Some(desktop));
+        }
+    }
+
+    #[test]
+    fn folders_are_left_out_of_a_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, folder) = (dir.path().join("a.txt"), dir.path().join("b"));
+        std::fs::write(&file, "a").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let picked = |files: &[&PathBuf], folders_skipped| Picked {
+            files: files.iter().copied().cloned().collect(),
+            folders_skipped,
+        };
+        for (dropped, expected) in [
+            (vec![file.clone()], picked(&[&file], false)),
+            (vec![folder.clone(), file.clone()], picked(&[&file], true)),
+            (vec![folder], picked(&[], true)),
+        ] {
+            assert_eq!(Picked::from_drop(&dropped), expected);
+        }
+    }
+
+    #[test]
+    fn uploads_of_a_batch_share_their_toasts() {
+        let mut state = DrawerState::default();
+        let mut id = 0;
+        // Returns the toasts from the start and after each file.
+        let mut batch = |results: &[Result<&str, &str>], folders_skipped| {
+            let name = |index| format!("{index}.txt");
+            let picked = Picked {
+                files: (0..results.len()).map(|i| name(i).into()).collect(),
+                folders_skipped,
+            };
+            state.start_uploads(&picked);
+            let mut toasts = vec![state.toast.clone().unwrap().text];
+            for (index, result) in results.iter().enumerate() {
+                id += 1;
+                state.apply(FileTransferEvent::Started {
+                    id,
+                    name: name(index),
+                    direction: Direction::Upload,
+                    total_bytes: 1,
+                });
+                let result = result.map(String::from).map_err(String::from);
+                state.apply(FileTransferEvent::Ended { id, result });
+                toasts.push(state.toast.clone().unwrap().text);
+            }
+            toasts
+        };
+        assert_eq!(
+            batch(&[Ok("/d")], false),
+            ["Uploading 0.txt…", "Uploaded 0.txt to /d"]
+        );
+        assert_eq!(
+            batch(&[Ok("/d"), Ok("/d")], true),
+            [
+                "Uploading 2 files… (folders skipped)",
+                "Uploading 2 files… (folders skipped)",
+                "Uploaded 2 files to /d (folders skipped)"
+            ]
+        );
+        assert_eq!(batch(&[Ok("/d"), Ok("/e")], false)[2], "Uploaded 2 files");
+        // A failure stays, but only until the next batch.
+        let failed = "Could not upload 0.txt: it exists";
+        assert_eq!(
+            batch(&[Err("it exists"), Ok("/d")], false),
+            ["Uploading 2 files…", failed, failed]
+        );
+        assert_eq!(batch(&[Ok("/d")], false)[1], "Uploaded 0.txt to /d");
     }
 
     #[test]
