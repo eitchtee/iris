@@ -1441,19 +1441,59 @@ impl SessionView {
                 .on_mouse_up(button, cx.listener(Self::mouse_up))
                 .on_mouse_up_out(button, cx.listener(Self::mouse_up));
         }
-        let drawer = self.files.clone().filter(|_| self.hud.files_open);
-        screen
-            .when_some(
-                drawer.filter(|drawer| drawer.read(cx).available()),
-                |screen, drawer| {
-                    screen
-                        .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(0.6))
-                        .on_drop(move |dropped, _, cx| {
-                            drawer.update(cx, |drawer, cx| drawer.drop_files(dropped, cx));
-                        })
-                },
+        screen.child(surface).when(self.takes_files(), |screen| {
+            screen
+                // Asks the host for its folders while the user still aims.
+                .on_drag_move(
+                    cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, window, cx| {
+                        this.drawer("Desktop", window, cx);
+                    }),
+                )
+                .on_drop(cx.listener(|this, dropped, window, cx| {
+                    let drawer = this.drawer("Desktop", window, cx);
+                    drawer.update(cx, |drawer, cx| drawer.drop_files(dropped, cx));
+                }))
+                .child(self.drop_overlay(cx))
+        })
+    }
+
+    /// Whether files can be uploaded to the host now.
+    fn takes_files(&self) -> bool {
+        self.is_live() && self.env.files.is_some() && self.file_session.is_some()
+    }
+
+    /// Shows only while files are dragged over the screen, all of which it covers.
+    fn drop_overlay(&self, cx: &gpui::App) -> Div {
+        let hint = self.files.as_ref().map(|files| files.read(cx).drop_hint());
+        // The open drawer covers the screen there.
+        let drawer = if self.hud.files_open {
+            files_drawer::WIDTH
+        } else {
+            0.
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .p_2()
+            .pr(px(8. + drawer))
+            .invisible()
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+            .child(
+                div()
+                    .debug_selector(|| "drop-overlay".into())
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .border_2()
+                    .border_color(rgb(theme::ACCENT))
+                    .bg(gpui::Hsla::from(rgb(theme::ACCENT)).opacity(0.15))
+                    .child(notice(
+                        hint.unwrap_or_else(|| "Drop to upload".into()),
+                        theme::ACCENT,
+                    )),
             )
-            .child(surface)
     }
 
     /// What is known about the stream so far.
@@ -1942,24 +1982,36 @@ impl SessionView {
             // The drawer may have had the focus.
             self.back_to_screen(window, cx);
         }
-        // Kept while hidden, so transfers go on.
-        if self.files.is_none() {
-            let env = self.env.clone();
-            let bridge = env.files.as_deref().zip(self.file_session.clone());
-            let files = cx.new(|cx| FilesDrawer::new(bridge, window, cx));
-            // Its toasts are part of this view.
-            cx.observe(&files, |_, _, cx| cx.notify()).detach();
-            cx.subscribe_in(
-                &files,
-                window,
-                |this, _, _: &files_drawer::Closed, window, cx| {
-                    this.toggle_files(window, cx);
-                },
-            )
-            .detach();
-            self.files = Some(files);
-        }
+        self.drawer("Home", window, cx);
         cx.notify();
+    }
+
+    /// The file drawer, which may be hidden. A new one opens the host's folder `start`.
+    fn drawer(
+        &mut self,
+        start: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<FilesDrawer> {
+        // Kept while hidden, so transfers go on.
+        if let Some(files) = &self.files {
+            return files.clone();
+        }
+        let env = self.env.clone();
+        let bridge = env.files.as_deref().zip(self.file_session.clone());
+        let files = cx.new(|cx| FilesDrawer::new(bridge, start, window, cx));
+        // Its toasts are part of this view.
+        cx.observe(&files, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(
+            &files,
+            window,
+            |this, _, _: &files_drawer::Closed, window, cx| {
+                this.toggle_files(window, cx);
+            },
+        )
+        .detach();
+        self.files = Some(files.clone());
+        files
     }
 
     fn menu(&self, menu: ToolbarMenu, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2908,7 +2960,7 @@ mod tests {
     use crate::state::{SavedDevice, StreamStats};
     use crate::toolbar_prefs::CollapsedItems;
     use crate::video_surface::VideoFrameSurface;
-    use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest};
+    use crate::views::files_drawer::{FileTransferEvent, FileTransferRequest, Listing, Shortcut};
 
     struct FakeDecoder;
 
@@ -3249,56 +3301,111 @@ mod tests {
         assert!(commands(&mut receiver).contains(&ClientCommand::SendSas));
     }
 
+    const DESKTOP: &str = r"C:\Users\me\Desktop";
+
+    /// Notes the requests, and answers those for listings.
     struct FakeFiles(mpsc::UnboundedSender<FileTransferRequest>);
 
     impl FileTransferBridge for FakeFiles {
         fn open(
             &self,
             _: FileSession,
-            _: mpsc::UnboundedSender<FileTransferEvent>,
+            events: mpsc::UnboundedSender<FileTransferEvent>,
         ) -> FileRequests {
             let requests = self.0.clone();
-            Box::new(move |request| requests.send(request).unwrap())
+            Box::new(move |request| {
+                if let FileTransferRequest::List(path) = &request {
+                    let desktop = Shortcut {
+                        label: "Desktop".into(),
+                        path: DESKTOP.into(),
+                    };
+                    let listing = Ok(Listing {
+                        current_path: path.clone(),
+                        parent_path: None,
+                        shortcuts: vec![desktop],
+                        entries: Vec::new(),
+                    });
+                    let path = path.clone();
+                    let _ = events.send(FileTransferEvent::Listed { path, listing });
+                }
+                requests.send(request).unwrap();
+            })
         }
     }
 
     #[gpui::test]
-    fn dropped_files_are_uploaded_while_the_drawer_is_open(cx: &mut TestAppContext) {
+    fn files_dropped_on_the_screen_are_uploaded(cx: &mut TestAppContext) {
         let (sender, mut requests) = mpsc::unbounded_channel();
         let (view, _commands, cx) = live_view(Some(Box::new(FakeFiles(sender))), cx);
-        view.update(cx, |view, _| {
+        let drag_to = |cx: &mut VisualTestContext, x| {
+            cx.run_until_parked();
+            let position = point(px(x), px(300.));
+            let paths = ExternalPaths(["a.txt".into(), "b.txt".into()].into_iter().collect());
+            cx.simulate_event(FileDropEvent::Entered { position, paths });
+            FileDropEvent::Submit { position }
+        };
+        let mut asked = || std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+        let uploads = ["a.txt", "b.txt"].map(|from| FileTransferRequest::Upload {
+            from: from.into(),
+            to_folder: DESKTOP.into(),
+        });
+
+        // The host takes no files.
+        let submit = drag_to(cx, 100.);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("drop-overlay").is_none());
+        cx.simulate_event(submit);
+        assert_eq!(asked(), []);
+
+        view.update(cx, |view, cx| {
             view.file_session = Some(FileSession {
                 address: "desk:7890".into(),
                 cert_sha256: [0; 32],
                 token: "t0k".into(),
             });
+            cx.notify();
         });
-        let drop_at = |cx: &mut VisualTestContext, x| {
-            cx.run_until_parked();
-            let position = point(px(x), px(300.));
-            let paths = ExternalPaths(["a.txt".into(), "b.txt".into()].into_iter().collect());
-            cx.simulate_event(FileDropEvent::Entered { position, paths });
-            cx.simulate_event(FileDropEvent::Submit { position });
-        };
-        drop_at(cx, 100.);
-        assert!(requests.try_recv().is_err());
+        // Dropped before the host has told where its desktop is.
+        let submit = drag_to(cx, 100.);
+        cx.simulate_event(submit);
+        cx.run_until_parked();
+        let list = |path: &str| FileTransferRequest::List(path.into());
+        let [a, b] = uploads.clone();
+        assert_eq!(asked(), [list(""), list(DESKTOP), a, b]);
+        assert!(cx.debug_bounds("drop-overlay").is_none());
+        view.read_with(cx, |view, _| assert!(!view.hud.files_open));
+
+        drag_to(cx, 100.);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("drop-overlay").is_some());
+        view.read_with(cx, |view, cx| {
+            let hint = view.files.as_ref().unwrap().read(cx).drop_hint();
+            assert_eq!(hint, format!("Drop to upload to {DESKTOP}"));
+        });
+        cx.simulate_event(FileDropEvent::Exited);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("drop-overlay").is_none());
+        assert_eq!(asked(), []);
 
         view.update_in(cx, |view, window, cx| view.toggle_files(window, cx));
         // The slide-in animation follows the real clock, so the drawer may not be at x = 700 yet.
         // Whichever is there takes the files.
         for x in [100., 700.] {
-            drop_at(cx, x);
+            let submit = drag_to(cx, x);
+            cx.simulate_event(submit);
+            assert_eq!(asked(), uploads);
         }
-        let list = FileTransferRequest::List(String::new());
-        assert_eq!(requests.try_recv(), Ok(list));
-        for from in ["a.txt", "b.txt", "a.txt", "b.txt"] {
-            let upload = FileTransferRequest::Upload {
-                from: from.into(),
-                to_folder: String::new(),
+
+        view.update(cx, |view, cx| {
+            view.phase = Phase::Reconnecting {
+                attempt: 1,
+                reason: "gone".into(),
             };
-            assert_eq!(requests.try_recv(), Ok(upload));
-        }
-        assert!(requests.try_recv().is_err());
+            cx.notify();
+        });
+        let submit = drag_to(cx, 100.);
+        cx.simulate_event(submit);
+        assert_eq!(asked(), []);
     }
 
     fn picture(display_gen: u32) -> VideoPicture {
