@@ -928,6 +928,7 @@ mod tests {
             os: None,
             address: format!("{name}:7890"),
             alternate_addresses: Vec::new(),
+            mac_addresses: Vec::new(),
             cert_sha256: [0; 32],
             prefs: HostSessionPrefs {
                 fullscreen,

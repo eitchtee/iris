@@ -175,6 +175,7 @@ pub enum Event {
         name: String,
         address: String,
         advertised_addresses: Vec<String>,
+        mac_addresses: Vec<String>,
         device_id: String,
         capabilities: u32,
         cert_sha256: String,
@@ -271,6 +272,7 @@ impl SessionState {
                     name: host.name,
                     address: host.address,
                     advertised_addresses: host.advertised_addresses,
+                    mac_addresses: host.mac_addresses,
                     device_id: host.device_id.to_string(),
                     capabilities: host.capabilities.0,
                     cert_sha256: to_hex(&host.cert_sha256),
@@ -344,6 +346,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::*;
+    use crate::client::ConnectedHost;
 
     #[test]
     fn controls_become_commands() {
@@ -471,6 +474,28 @@ mod tests {
 
     fn json(event: Option<Event>) -> Value {
         serde_json::from_str(&event.unwrap().to_json()).unwrap()
+    }
+
+    #[test]
+    fn a_connected_host_looks_as_kotlin_expects_it() {
+        let device_id = DeviceIdentity::generate().device_id();
+        let host = ClientEvent::Connected(ConnectedHost {
+            name: "desk".into(),
+            address: "10.0.0.2:7890".into(),
+            advertised_addresses: vec!["10.0.0.3:7890".into()],
+            mac_addresses: vec!["AA:BB:CC:DD:EE:FF".into()],
+            device_id,
+            capabilities: Default::default(),
+            cert_sha256: [10; 32],
+            session_token: None,
+        });
+        assert_eq!(
+            json(SessionState::default().event(host)),
+            json!({"type": "connected", "name": "desk", "address": "10.0.0.2:7890",
+                   "advertisedAddresses": ["10.0.0.3:7890"], "macAddresses": ["AA:BB:CC:DD:EE:FF"],
+                   "deviceId": device_id.to_string(), "capabilities": 0,
+                   "certSha256": "0a".repeat(32)})
+        );
     }
 
     #[test]

@@ -171,6 +171,7 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
             },
         // Looked up for every client, because laptops move between networks.
         addresses: discovery::reachable_addresses(host.bind_addr),
+        mac_addresses: crate::mac::addresses(host.bind_addr),
     });
     send(socket, &hello).await?;
     if client.protocol_version != PROTOCOL_VERSION {

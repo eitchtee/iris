@@ -42,6 +42,16 @@ class DataTest {
     }
 
     @Test
+    fun `a host keeps every MAC address it has told`() {
+        val (ethernet, wifi) = "AA:BB:CC:DD:EE:FF" to "02:00:00:00:00:01"
+        val saved = listOf(listOf(ethernet), emptyList(), listOf(wifi, ethernet))
+            .fold(emptyList<SavedDevice>()) { saved, macs ->
+                saved.withConnected(device("a", "lan:7890").copy(macAddresses = macs))
+            }
+        assertEquals(listOf(ethernet, wifi), saved.single().macAddresses)
+    }
+
+    @Test
     fun `an address belongs to the host that answered there last`() {
         val saved = listOf(device("a", "one:7890", "two:7890"), device("b", "three:7890"))
         assertEquals(
@@ -63,10 +73,12 @@ class DataTest {
         val (lan, tailnet) = "192.168.1.50:7890" to "100.64.0.2:7890"
         val (home, name) = "[2001:db8::2]:7890" to "desk.tail1.ts.net:7890"
         val connected = """{"type":"connected","name":"a","address":"$home","deviceId":"ID-a",""" +
-            """"advertisedAddresses":["$lan","$tailnet"],"capabilities":0,"certSha256":"a"}"""
+            """"advertisedAddresses":["$lan","$tailnet"],"macAddresses":["AA:BB:CC:DD:EE:FF"],"capabilities":0,"certSha256":"a"}"""
         val host = json.decodeFromString<SessionEvent>(connected) as SessionEvent.Connected
         val reached = device("a", host.address, *host.advertisedAddresses.toTypedArray())
         assertEquals(listOf(lan, tailnet, home), emptyList<SavedDevice>().withConnected(reached).single().addresses)
+
+        assertEquals(listOf("AA:BB:CC:DD:EE:FF"), host.macAddresses)
 
         // Hosts of older versions tell no addresses.
         val saved = listOf(device("a", tailnet, name)).withConnected(device("a", home))

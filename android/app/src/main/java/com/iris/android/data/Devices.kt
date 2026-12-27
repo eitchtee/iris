@@ -96,6 +96,8 @@ data class SavedDevice(
     val os: HostOs? = null,
     /** Normalized, by [rank], and the one that last worked first among its equals. */
     val addresses: List<String>,
+    /** What wakes the host over Wake-on-LAN, as `AA:BB:CC:DD:EE:FF`. */
+    val macAddresses: List<String> = emptyList(),
     val prefs: HostSessionPrefs = HostSessionPrefs(),
 ) {
     val address get() = addresses.first()
@@ -119,6 +121,7 @@ fun List<SavedDevice>.withConnected(device: SavedDevice): List<SavedDevice> {
         name = if (known.customName) known.name else device.name,
         os = device.os ?: known.os,
         addresses = (device.addresses + known.addresses).bestFirst(),
+        macAddresses = (known.macAddresses + device.macAddresses).distinct(),
     )
     return map { if (it === known) updated else it }
 }

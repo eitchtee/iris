@@ -57,6 +57,11 @@ it is accepted, and tries them when the host stops answering where it was. They 
 the client still checks the certificate wherever they lead. Hosts leave the field out when they have
 nothing to list, as do versions before 0.1.18.
 
+It may carry `mac_addresses` too, a list of strings such as `AA:BB:CC:DD:EE:FF`: the hardware addresses
+of the host's network adapters. The client saves them once it is accepted, and wakes the host with
+them over Wake-on-LAN: a UDP broadcast to port 9 of six `FF` bytes and 16 times the address. Hosts
+that have none to tell, and older versions, leave the field out.
+
 The client signs these bytes, concatenated:
 
 ```text

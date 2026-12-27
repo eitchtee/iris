@@ -17,6 +17,7 @@ import com.iris.android.data.TouchMode
 import com.iris.android.data.Updater
 import com.iris.android.data.candidates
 import com.iris.android.data.nearbyHosts
+import com.iris.android.data.parseMac
 import com.iris.android.data.resolveTyped
 import com.iris.android.data.withConnected
 import com.iris.android.session.SessionController
@@ -90,6 +91,7 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
             name = host.name,
             os = found?.os ?: windows,
             addresses = listOf(host.address) + host.advertisedAddresses,
+            macAddresses = host.macAddresses.filter { parseMac(it) != null },
         )
         store.devices.update { it.withConnected(device) }
         return devices.value.first { it.certSha256 == host.certSha256 }.prefs
