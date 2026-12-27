@@ -8,6 +8,7 @@ import android.view.Surface
 import com.iris.android.core.Capabilities
 import com.iris.android.core.DesktopState
 import com.iris.android.core.DisplayInfo
+import com.iris.android.core.HostAction
 import com.iris.android.core.InputMode
 import com.iris.android.core.IrisCore
 import com.iris.android.core.MediaTransport
@@ -16,6 +17,7 @@ import com.iris.android.core.SessionControl
 import com.iris.android.core.SessionEvent
 import com.iris.android.core.VideoCodec
 import com.iris.android.core.json
+import com.iris.android.data.DEFAULT_TARGET_FPS
 import com.iris.android.data.HostSessionPrefs
 import com.iris.android.data.MediaTransportPref
 import com.iris.android.data.StreamQuality
@@ -26,6 +28,7 @@ import com.iris.android.input.Gamepads
 import com.iris.android.input.KeyForwarder
 import com.iris.android.input.RemotePointer
 import com.iris.android.input.SoftKeyboard
+import com.iris.android.input.ViewOnlyInput
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -50,6 +53,8 @@ data class SessionState(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val gameMode: Boolean = false,
+    /** Sends no input to the host. Every session starts without it. */
+    val viewOnly: Boolean = false,
     val desktop: DesktopState = DesktopState.UNKNOWN,
     val pointerLook: PointerLook = DEFAULT_POINTER,
     val softModifiers: Set<SoftKeyboard.Modifier> = emptySet(),
@@ -77,10 +82,11 @@ class SessionController(
     private val mutableState = MutableStateFlow(SessionState(hostName = hostName, prefs = prefs))
     val state: StateFlow<SessionState> = mutableState
 
-    val pointer = RemotePointer(CoreInput)
-    val keys = KeyForwarder(CoreInput, KeyCharacterMap::getDeadChar)
-    val gamepads = Gamepads(context, CoreInput)
-    val softKeyboard = SoftKeyboard(CoreInput) { held -> mutableState.update { it.copy(softModifiers = held) } }
+    val input = ViewOnlyInput(CoreInput)
+    val pointer = RemotePointer(input)
+    val keys = KeyForwarder(input, KeyCharacterMap::getDeadChar)
+    val gamepads = Gamepads(context, input)
+    val softKeyboard = SoftKeyboard(input) { held -> mutableState.update { it.copy(softModifiers = held) } }
 
     private val decoder = VideoDecoder(
         onSize = { width, height ->
@@ -98,6 +104,7 @@ class SessionController(
 
     /** Whether the host's mouse grab started game mode, and not the user. */
     private var gameModeFollows = false
+    private var hostGrabbed = false
     private var wantedDisplay: String? = null
 
     private val live get() = state.value.phase == Phase.Live
@@ -189,6 +196,7 @@ class SessionController(
         if (!everConnected) restore(prefs)
         everConnected = true
         // The host tells only of a grab, not that there is none.
+        hostGrabbed = false
         if (gameModeFollows) changeGameMode(false)
     }
 
@@ -203,6 +211,7 @@ class SessionController(
         if (prefs.streamQuality != StreamQuality.BALANCED) {
             control(SessionControl.SetStreamQuality(prefs.streamQuality))
         }
+        if (prefs.targetFps != DEFAULT_TARGET_FPS) control(SessionControl.SetTargetFps(prefs.targetFps))
         // A host that was saved under another address can have another preference than at the start.
         control(SessionControl.SetMediaTransport(prefs.mediaTransport))
         if (prefs.keepHostAwake) control(SessionControl.SetKeepHostAwake(true))
@@ -235,8 +244,9 @@ class SessionController(
     }
 
     private fun followGrab(grabbed: Boolean) {
+        hostGrabbed = grabbed
         val state = state.value
-        if (!state.prefs.autoGameMode) return
+        if (!state.prefs.autoGameMode || state.viewOnly) return
         if (grabbed && !state.gameMode) {
             changeGameMode(true)
             gameModeFollows = true
@@ -252,6 +262,18 @@ class SessionController(
         keys.game = on
         control(SessionControl.SetInputMode(if (on) InputMode.GAME else InputMode.DESKTOP))
         mutableState.update { it.copy(gameMode = on) }
+    }
+
+    fun changeViewOnly(on: Boolean) {
+        if (state.value.gameMode) changeGameMode(false)
+        releaseInput()
+        gamepads.release()
+        input.viewOnly = on
+        mutableState.update { it.copy(viewOnly = on) }
+        if (on) return
+        // Has moved here without the host's, and the next tap would click somewhere else.
+        pointer.moveTo(pointer.x, pointer.y)
+        if (hostGrabbed) followGrab(true)
     }
 
     /** For when the app loses the focus, and before keys change their meaning. */
@@ -275,6 +297,7 @@ class SessionController(
         if (new.followMode != old.followMode) control(SessionControl.SetFollowMode(new.followMode))
         if (new.videoCodec != old.videoCodec) sendCodec(new.videoCodec)
         if (new.streamQuality != old.streamQuality) control(SessionControl.SetStreamQuality(new.streamQuality))
+        if (new.targetFps != old.targetFps) control(SessionControl.SetTargetFps(new.targetFps))
         if (new.mediaTransport != old.mediaTransport) {
             mutableState.update { it.copy(problem = null) }
             control(SessionControl.SetMediaTransport(new.mediaTransport))
@@ -292,6 +315,8 @@ class SessionController(
     }
 
     fun sendCtrlAltDel() = control(SessionControl.SendSas)
+
+    fun run(action: HostAction) = control(SessionControl.Run(action))
 
     fun setSurface(surface: Surface?) = decoder.setSurface(surface)
 

@@ -119,6 +119,8 @@ Unknown bits are ignored.
 | 15 | `STREAM_QUALITY` (see [Stream quality](#stream-quality)) |
 | 16 | `KEEP_AWAKE` (see [Keeping the host awake](#keeping-the-host-awake)) |
 | 17 | `GAMEPAD` (see [Gamepads](#gamepads)) |
+| 18 | `TARGET_FPS` (see [Frame rate](#frame-rate)) |
+| 19 | `HOST_ACTIONS` (see [Host actions](#host-actions)) |
 
 ## Binary frames
 
@@ -314,6 +316,24 @@ stream as with `native`.
 
 A new choice starts a new generation. `display_changed` still has the size of the display, so clients
 take the size of the video from the video itself.
+
+### Frame rate
+
+`set_target_fps` has an `fps`: the most pictures a second that the host sends from now on, `30`, `60`,
+`90` or `120`. Hosts take any other number as `60`, with which sessions start. Older hosts don't know
+the message and hang up, so clients send it only to hosts that set `TARGET_FPS`. It applies only to the
+session that sent it, and stays on across display switches.
+
+A new choice starts a new generation. No host sends more pictures than its display shows. Above 60, the
+highest bitrate grows with the square root of the frame rate.
+
+### Host actions
+
+`host_action` has an `action`: `lock` locks the host's screen, `task_manager` opens the Task Manager, or
+the Activity Monitor on macOS, and `restart` restarts the computer at once. Clients should ask the user
+before they send `restart`. The host doesn't answer. It ignores the message while its user has turned
+off input for the session. Older hosts don't know it and hang up, so clients send it only to hosts that
+set `HOST_ACTIONS`.
 
 ### Keeping the host awake
 

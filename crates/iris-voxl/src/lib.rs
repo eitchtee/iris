@@ -35,6 +35,7 @@ pub mod files;
 pub mod follow;
 pub mod gamepad;
 pub mod help;
+pub mod host_actions;
 pub mod hub;
 pub mod hw_encoder;
 #[cfg(target_os = "linux")]

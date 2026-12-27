@@ -21,7 +21,8 @@ use iris_input_capture::{CaptureMode, CapturedEvent};
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
 use iris_proto::protocol::{
-    Capabilities, FollowMode, InputEvent, MediaTransport, MouseButton, StreamQuality, VideoCodec,
+    Capabilities, FollowMode, HostAction, InputEvent, MediaTransport, MouseButton, StreamQuality,
+    VideoCodec, DEFAULT_TARGET_FPS, TARGET_FPS,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
@@ -38,7 +39,7 @@ use crate::integration::{
 use crate::keys::KeyForwarder;
 use crate::native_cursor::RemoteCursor;
 use crate::state::{
-    codec_label, display_label, follow_mode_label, quality_label, transport_label,
+    codec_label, display_label, follow_mode_label, quality_label, transport_label, HostOs,
     HostSessionPrefs, MediaTransportPref, Rect, SessionHudState, Store, ToolbarMenu,
     VideoCodecPref,
 };
@@ -149,6 +150,8 @@ pub struct SessionView {
     prefs: Option<HostSessionPrefs>,
     /// The saved display, until the host lists its displays.
     wanted_display: Option<String>,
+    /// As known when the last menu was opened.
+    host_os: Option<HostOs>,
     toolbar_drag: Option<ToolbarDrag>,
     /// As of the last frame.
     toolbar_bounds: Bounds<Pixels>,
@@ -258,6 +261,7 @@ impl SessionView {
             hud: SessionHudState::default(),
             prefs: None,
             wanted_display: None,
+            host_os: None,
             toolbar_drag: None,
             toolbar_bounds: Bounds::default(),
             capture: connection.capture,
@@ -456,6 +460,11 @@ impl SessionView {
             self.client
                 .send(ClientCommand::SetStreamQuality(prefs.stream_quality));
         }
+        // As with this.
+        if prefs.target_fps != DEFAULT_TARGET_FPS && has(Capabilities::TARGET_FPS) {
+            self.client
+                .send(ClientCommand::SetTargetFps(prefs.target_fps));
+        }
         self.hud.keep_client_awake = prefs.keep_client_awake;
         self.hud.keep_host_awake = prefs.keep_host_awake;
         // A session starts without it. The client remembers it for a host that lacks the feature,
@@ -593,6 +602,9 @@ impl SessionView {
     // Input
 
     fn send_input(&self, event: InputEvent) {
+        if self.hud.view_only && event != InputEvent::ReleaseAllKeys {
+            return;
+        }
         self.client.send(ClientCommand::SendInput(event));
     }
 
@@ -612,6 +624,7 @@ impl SessionView {
         self.gamepads.set_active(
             self.is_live()
                 && window.is_window_active()
+                && !self.hud.view_only
                 && self.hud.capabilities.contains(Capabilities::GAMEPAD),
         );
         let active =
@@ -726,6 +739,17 @@ impl SessionView {
         self.change_prefs(|prefs| prefs.swap_ctrl_cmd = on);
         self.back_to_screen(window, cx);
         cx.notify();
+    }
+
+    fn toggle_view_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hud.view_only = !self.hud.view_only;
+        self.hud.game_mode = false;
+        // Lets go of everything on the host, and ends or resumes the capture.
+        self.sync_capture(window, cx);
+        self.back_to_screen(window, cx);
+        // The focus may not have changed.
+        self.sync_focus(window, cx);
+        self.join_mouse_grab(window, cx);
     }
 
     fn start_game_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1052,6 +1076,24 @@ impl SessionView {
         cx.notify();
     }
 
+    fn target_fps(&self) -> u32 {
+        let prefs = self.prefs.as_ref();
+        prefs.map_or(DEFAULT_TARGET_FPS, |prefs| prefs.target_fps)
+    }
+
+    fn set_target_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
+        self.client.send(ClientCommand::SetTargetFps(fps));
+        self.change_prefs(|prefs| prefs.target_fps = fps);
+        cx.notify();
+    }
+
+    fn host_action(&mut self, action: HostAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.client.send(ClientCommand::HostAction(action));
+        self.hud.open_menu = None;
+        self.back_to_screen(window, cx);
+        cx.notify();
+    }
+
     fn send_sas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.client.send(ClientCommand::SendSas);
         self.hud.open_menu = None;
@@ -1061,6 +1103,7 @@ impl SessionView {
 
     fn toggle_menu(&mut self, menu: ToolbarMenu, cx: &mut Context<Self>) {
         self.hud.open_menu = (self.hud.open_menu != Some(menu)).then_some(menu);
+        self.host_os = self.env.store.host_os(&self.target.address);
         cx.notify();
     }
 
@@ -1388,6 +1431,28 @@ impl SessionView {
         )
     }
 
+    /// Says why clicks do nothing.
+    fn view_only_badge(&self, vertical: bool) -> Option<AnyElement> {
+        const TEXT: &str = "View only";
+        let badge = if vertical {
+            // The text is wider than the bar.
+            let eye = div()
+                .id("view-only-badge")
+                .flex()
+                .flex_none()
+                .justify_center()
+                .child(icon(icons::EYE, 16., theme::ACCENT_BRIGHT));
+            with_tooltip(eye, TEXT)
+        } else {
+            badge(TEXT).id("view-only-badge")
+        };
+        self.hud.view_only.then(|| {
+            badge
+                .debug_selector(|| "view-only-badge".into())
+                .into_any_element()
+        })
+    }
+
     /// In game mode the pointer is locked, so nothing in the full bar could be clicked.
     fn collapsed(&self) -> bool {
         self.hud.collapsed || self.hud.game_mode
@@ -1396,7 +1461,7 @@ impl SessionView {
     fn toolbar(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> AnyElement {
         if !self.collapsed() {
             self.full_bar(edge, cx).into_any_element()
-        } else if self.env.toolbar.read(cx).prefs().collapsed_items.any() {
+        } else if self.hud.view_only || self.env.toolbar.read(cx).prefs().collapsed_items.any() {
             self.collapsed_bar(edge, cx).into_any_element()
         } else {
             self.handle_bar(edge, cx).into_any_element()
@@ -1503,6 +1568,7 @@ impl SessionView {
             .text_color(rgb(theme::MUTED))
             .child(self.grip(vertical, cx))
             .children(monitors.into_iter().flatten())
+            .children(self.view_only_badge(vertical))
             .children(status.into_iter().flatten())
             .children(items.disconnect.then(|| small(disconnect_button())))
             .child(
@@ -1720,6 +1786,7 @@ impl SessionView {
             ),
             _ => group.extend(self.desktop_badge(vertical)),
         }
+        group.extend(self.view_only_badge(vertical));
         group
     }
 
@@ -1791,6 +1858,7 @@ impl SessionView {
             ToolbarMenu::Displays => self.display_items(cx),
             ToolbarMenu::Input => self.input_items(cx),
             ToolbarMenu::Audio => self.audio_items(cx),
+            ToolbarMenu::ConfirmRestart => self.restart_items(cx),
         };
         glass()
             .id("menu")
@@ -1847,6 +1915,14 @@ impl SessionView {
         if has(Capabilities::STREAM_QUALITY) {
             items.push(self.quality_row(cx).into_any_element());
         }
+        if has(Capabilities::TARGET_FPS) {
+            items.push(self.frame_rate_row(cx).into_any_element());
+        }
+        items.push(
+            check_row("view-only", "View-only mode", hud.view_only)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_view_only(window, cx)))
+                .into_any_element(),
+        );
         if has(Capabilities::FULL_HOTKEY_CAPTURE) {
             items.push(
                 check_row("hotkeys", "Capture all hotkeys", hud.capture_hotkeys)
@@ -1872,7 +1948,7 @@ impl SessionView {
                     .into_any_element(),
             );
         }
-        if has(Capabilities::GAME_MODE) {
+        if has(Capabilities::GAME_MODE) && !hud.view_only {
             let row = check_row("game-mode", "Game Mode (Pointer Lock)", hud.game_mode)
                 .on_click(cx.listener(|this, _, window, cx| this.start_game_mode(window, cx)));
             // The menu is gone by the time the user needs to know this.
@@ -1922,9 +1998,18 @@ impl SessionView {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_stats(cx)))
                 .into_any_element(),
         );
-        if has(Capabilities::REMOTE_UNLOCK_SAS) {
+        let (actions, unlocks) = (
+            has(Capabilities::HOST_ACTIONS),
+            has(Capabilities::REMOTE_UNLOCK_SAS),
+        );
+        if actions || unlocks {
             let divider = div().flex_none().h(px(1.)).my_1();
             items.push(divider.bg(rgba(theme::GLASS_BORDER)).into_any_element());
+        }
+        if actions {
+            items.push(self.actions_row(cx).into_any_element());
+        }
+        if unlocks {
             items.push(
                 menu_row("menu-sas", "Send Ctrl+Alt+Del")
                     .role(Role::Button)
@@ -2012,6 +2097,51 @@ impl SessionView {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_stream_quality(quality, cx)))
         });
         pill_row("Sharpness", pills)
+    }
+
+    fn frame_rate_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let pills = TARGET_FPS.map(|fps| {
+            pill(fps.to_string(), self.target_fps() == fps, true)
+                .debug_selector(|| format!("fps-{fps}"))
+                .aria_label(format!("Frame rate: {fps}"))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_target_fps(fps, cx)))
+        });
+        pill_row("Frame rate", pills)
+    }
+
+    fn actions_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let task_manager = if self.host_os == Some(HostOs::MacOs) {
+            "Activity Monitor"
+        } else {
+            "Task Manager"
+        };
+        let buttons = [
+            small_button("host-lock", "Lock", ButtonKind::Secondary).on_click(
+                cx.listener(|this, _, window, cx| this.host_action(HostAction::Lock, window, cx)),
+            ),
+            small_button("host-tasks", task_manager, ButtonKind::Secondary).on_click(cx.listener(
+                |this, _, window, cx| this.host_action(HostAction::TaskManager, window, cx),
+            )),
+            small_button("host-restart", "Restart…", ButtonKind::Secondary).on_click(
+                cx.listener(|this, _, _, cx| this.toggle_menu(ToolbarMenu::ConfirmRestart, cx)),
+            ),
+        ];
+        pill_row("Host", buttons)
+    }
+
+    fn restart_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let buttons = [
+            small_button("confirm-restart", "Restart", ButtonKind::Danger).on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.host_action(HostAction::Restart, window, cx)
+                }),
+            ),
+            small_button("cancel-restart", "Cancel", ButtonKind::Secondary).on_click(
+                cx.listener(|this, _, _, cx| this.toggle_menu(ToolbarMenu::ConfirmRestart, cx)),
+            ),
+        ];
+        let question = format!("Restart {}?", self.target.name);
+        vec![pill_row(question, buttons).into_any_element()]
     }
 
     fn audio_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2529,23 +2659,37 @@ fn menu_row(id: &'static str, name: &'static str) -> Stateful<Div> {
 }
 
 /// One of the choices in a [`pill_row`].
-fn pill(label: &'static str, on: bool, enabled: bool) -> Stateful<Div> {
+fn pill(label: impl Into<SharedString>, on: bool, enabled: bool) -> Stateful<Div> {
+    let label = label.into();
     let kind = if on {
         ButtonKind::Primary
     } else {
         ButtonKind::Secondary
     };
-    button(label, label, kind, enabled)
+    button(label.clone(), label, kind, enabled)
         .aria_selected(on)
         .h(px(22.))
         .px_2()
         .text_size(px(11.))
 }
 
-fn pill_row(name: &'static str, pills: impl IntoIterator<Item = Stateful<Div>>) -> Stateful<Div> {
+/// As large as a [`pill`].
+fn small_button(id: &'static str, label: &'static str, kind: ButtonKind) -> Stateful<Div> {
+    button(id, label, kind, true)
+        .debug_selector(|| id.into())
+        .h(px(22.))
+        .px_2()
+        .text_size(px(11.))
+}
+
+fn pill_row(
+    name: impl Into<SharedString>,
+    pills: impl IntoIterator<Item = Stateful<Div>>,
+) -> Stateful<Div> {
+    let name = name.into();
     div()
         // Rows can have pills with the same label, and so the same ID.
-        .id(name)
+        .id(name.clone())
         .flex()
         .flex_none()
         .items_center()
@@ -3363,6 +3507,7 @@ mod tests {
             view.set_video_codec(VideoCodecPref::Hevc, cx);
             view.set_media_transport(MediaTransportPref::Tcp, cx);
             view.set_stream_quality(StreamQuality::Sharp, cx);
+            view.set_target_fps(120, cx);
             view.toggle_keep_client_awake(cx);
             view.toggle_keep_host_awake(cx);
             view.toggle_stats(cx);
@@ -3392,6 +3537,7 @@ mod tests {
             keep_client_awake: false,
             keep_host_awake: false,
             show_stats: true,
+            target_fps: 120,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
         // The escape chord is not a choice for the next session.
@@ -3408,6 +3554,7 @@ mod tests {
             cursor,
             hevc,
             ClientCommand::SetStreamQuality(StreamQuality::Sharp),
+            ClientCommand::SetTargetFps(120),
             second,
         ] {
             assert!(sent.contains(&command), "{command:?} is not in {sent:?}");
@@ -3487,6 +3634,96 @@ mod tests {
 
         client_event(&view, ClientEvent::Disconnected("over".into()), cx);
         assert!(!awake(cx));
+    }
+
+    #[gpui::test]
+    fn view_only_mode_lets_go_and_sends_no_input(cx: &mut TestAppContext) {
+        let capture = FakeCapture::default();
+        let (view, mut receiver, cx) = capturing_view(true, true, &capture, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.hud.capabilities = Capabilities::GAMEPAD | Capabilities::GAME_MODE;
+            view.show_picture(picture(1), window, cx);
+            view.toggle_view_only(window, cx);
+            view.hud.collapsed = false;
+        });
+        cx.run_until_parked();
+        assert_eq!(commands(&mut receiver), released(InputMode::Desktop));
+        assert_eq!(capture.take(), [CaptureCall::Mode(CaptureMode::Disabled)]);
+        assert!(!view.read_with(cx, |view, _| view.gamepads.is_active()));
+        assert!(cx.debug_bounds("view-only-badge").is_some());
+
+        // Not even for a game that takes the mouse.
+        client_event(&view, ClientEvent::MouseGrabChanged(true), cx);
+        click_screen(cx);
+        cx.simulate_keystrokes("a tab");
+        cx.simulate_input("é");
+        let position = point(px(400.), px(300.));
+        let delta = ScrollDelta::Lines(point(0., 3.));
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta,
+            ..Default::default()
+        });
+        assert_eq!(commands(&mut receiver), []);
+        assert_eq!(mode(&view, cx), CaptureMode::Disabled);
+        // The toolbar still works, also collapsed, and says why nothing happens.
+        view.update_in(cx, |view, window, cx| {
+            view.select_display("id2".into(), window, cx);
+            view.hud.collapsed = true;
+        });
+        cx.run_until_parked();
+        let second = ClientCommand::SelectDisplay("id2".into());
+        assert_eq!(commands(&mut receiver), [second]);
+        assert!(cx.debug_bounds("view-only-badge").is_some());
+
+        view.update_in(cx, |view, window, cx| view.toggle_view_only(window, cx));
+        cx.run_until_parked();
+        assert_eq!(mode(&view, cx), CaptureMode::GameMode);
+        assert!(view.read_with(cx, |view, _| view.gamepads.is_active()));
+        assert!(cx.debug_bounds("view-only-badge").is_none());
+    }
+
+    #[gpui::test]
+    fn the_menu_locks_the_host_and_asks_before_it_restarts(cx: &mut TestAppContext) {
+        let (view, mut receiver, cx) = live_view(None, cx);
+        connect_with(&view, Capabilities::HOST_ACTIONS, cx);
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            cx.notify();
+        });
+        let mut actions = || {
+            let sent = commands(&mut receiver).into_iter();
+            sent.filter_map(|command| match command {
+                ClientCommand::HostAction(action) => Some(action),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        for (button, action) in [
+            ("host-lock", HostAction::Lock),
+            ("host-tasks", HostAction::TaskManager),
+        ] {
+            click("input-menu", cx);
+            click(button, cx);
+            assert_eq!(actions(), [action]);
+            assert!(cx.debug_bounds("menu").is_none());
+        }
+        for (button, expected) in [
+            ("cancel-restart", vec![]),
+            ("confirm-restart", vec![HostAction::Restart]),
+        ] {
+            click("input-menu", cx);
+            click("host-restart", cx);
+            assert_eq!(actions(), []);
+            click(button, cx);
+            assert_eq!(actions(), expected);
+            assert!(cx.debug_bounds("menu").is_none());
+        }
+
+        connect_with(&view, Capabilities::default(), cx);
+        click("input-menu", cx);
+        assert!(cx.debug_bounds("host-lock").is_none());
+        assert!(cx.debug_bounds("fps-60").is_none());
     }
 
     #[gpui::test]
@@ -3744,6 +3981,18 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// In small windows, not all of it fits.
+    fn scroll_menu_to_end(cx: &mut VisualTestContext) {
+        let position = bounds("menu", cx).center();
+        let delta = ScrollDelta::Lines(point(0., -100.));
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
     fn displays(count: usize) -> Vec<DisplayInfo> {
         (1..=count)
             .map(|number| DisplayInfo {
@@ -3892,6 +4141,7 @@ mod tests {
         // The longest menu does not leave the window.
         let menu = bounds("menu", cx);
         assert!(menu.bottom() <= px(520.), "{menu:?}");
+        scroll_menu_to_end(cx);
         click("show-stats", cx);
         click("input-menu", cx);
 
@@ -3929,6 +4179,7 @@ mod tests {
         connect_with(&view, NO_CLIPBOARD, cx);
         assert!(cx.debug_bounds("stats-hud").is_some());
         click("input-menu", cx);
+        scroll_menu_to_end(cx);
         click("show-stats", cx);
         assert!(cx.debug_bounds("stats-hud").is_none());
     }

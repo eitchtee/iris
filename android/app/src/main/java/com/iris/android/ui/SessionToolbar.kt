@@ -116,8 +116,10 @@ fun SessionToolbar(
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
     ) {
         if (collapsed) {
-            TextButton({ collapsed = false }, Modifier.semantics { contentDescription = "Show the toolbar" }) {
+            val label = if (state.viewOnly) "Show the toolbar. $VIEW_ONLY" else "Show the toolbar"
+            TextButton({ collapsed = false }, Modifier.semantics { contentDescription = label }) {
                 Text(state.hostName, color = Palette.Text)
+                if (state.viewOnly) Badge(VIEW_ONLY)
             }
             return@Surface
         }
@@ -146,6 +148,7 @@ fun SessionToolbar(
                         }
                     }
                     if (gamepad) Toggle(R.drawable.ic_gamepad, "Gamepad", state.prefs.virtualGamepad, fit, onGamepad)
+                    if (state.viewOnly) Badge(VIEW_ONLY)
                     Locked(state.desktop)
                 }
                 if (files) {
@@ -162,6 +165,7 @@ fun SessionToolbar(
 }
 
 private val PADDING = 6.dp
+private const val VIEW_ONLY = "View only"
 
 /** All displays in the room of one button. */
 @Composable
@@ -211,14 +215,17 @@ private fun Locked(desktop: DesktopState) {
         DesktopState.SECURE_UAC -> "UAC prompt"
         else -> return
     }
-    Text(
-        text,
-        Modifier.padding(horizontal = 10.dp),
-        color = Palette.Muted,
-        style = MaterialTheme.typography.labelMedium,
-        maxLines = 1,
-    )
+    Badge(text)
 }
+
+@Composable
+private fun Badge(text: String) = Text(
+    text,
+    Modifier.padding(horizontal = 10.dp),
+    color = Palette.Muted,
+    style = MaterialTheme.typography.labelMedium,
+    maxLines = 1,
+)
 
 /** Everything that is known of the stream. `null` before the host has told. */
 fun streamDetails(state: SessionState): String? {

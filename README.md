@@ -38,6 +38,7 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | **Hardware video** | H.264 and HEVC (H.265). Hosts keep pictures on the GPU from capture to encoder, using NVENC, AMF or Quick Sync through Media Foundation on Windows, and VideoToolbox on macOS |
 | **Codec** | `Auto`, `H.264` or `HEVC` for each host. HEVC needs hardware for it on both computers |
 | **Sharpness** | `Balanced`, `Sharp` or `Native` for each host, from fastest to full resolution |
+| **Frame rate** | At most 30, 60, 90 or 120 pictures a second for each host |
 | **Transport** | Video, sound and mouse movement use QUIC (UDP) where the network allows it, and fall back to TCP. Both use the same port number, 7890 by default. Choose `Auto`, `QUIC` or `TCP` for each host |
 | **Multiple monitors** | Switch between the host's displays during a session, or let the stream follow the cursor or the active window |
 
@@ -48,6 +49,8 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | **Game Mode** | Pointer lock, raw mouse movement and physical key codes (HID). It turns on and off by itself as games on the host take and release the mouse |
 | **Hotkey capture** | Alt+Tab, Cmd+Space and other system shortcuts go to the host. Ctrl+Alt+Shift+G gives them back |
 | **Swap Ctrl & Cmd/Win** | For each host, so that Ctrl+C on Windows copies on a Mac, and the other way round |
+| **View-only mode** | Watch without sending any input, until you turn it off or the session ends |
+| **Host actions** | Lock the host, open its Task Manager or Activity Monitor, or restart it |
 | **Local cursor** | Your own cursor takes the shape of the host's, so it moves without waiting for the network |
 
 ### Sound, clipboard and files

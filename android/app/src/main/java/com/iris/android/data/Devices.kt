@@ -73,7 +73,15 @@ data class HostSessionPrefs(
     val virtualGamepad: Boolean = false,
     val virtualGamepadOpacity: Float = 0.55f,
     val virtualGamepadScale: Float = 1f,
+    /** One of [TARGET_FPS]. */
+    val targetFps: Int = DEFAULT_TARGET_FPS,
 )
+
+/** The frame rates that hosts know. */
+val TARGET_FPS = listOf(30, 60, 90, 120)
+
+/** How every session starts. */
+const val DEFAULT_TARGET_FPS = 60
 
 /** A host that has accepted this device. Its certificate identifies it. */
 @Serializable

@@ -11,7 +11,7 @@ use iris_input_capture::CaptureMode;
 use iris_proto::auth::{DeviceId, DeviceIdentity};
 use iris_proto::protocol::{
     Capabilities, DesktopState, DisplayInfo, FollowMode, InputMode, MediaTransport, StreamQuality,
-    VideoCodec,
+    VideoCodec, DEFAULT_TARGET_FPS,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -189,6 +189,13 @@ pub struct HostSessionPrefs {
     /// Shows the statistics of the stream in a corner of the picture.
     #[serde(default)]
     pub show_stats: bool,
+    /// One of [`TARGET_FPS`](iris_proto::protocol::TARGET_FPS).
+    #[serde(default = "default_target_fps")]
+    pub target_fps: u32,
+}
+
+fn default_target_fps() -> u32 {
+    DEFAULT_TARGET_FPS
 }
 
 impl Default for HostSessionPrefs {
@@ -210,6 +217,7 @@ impl Default for HostSessionPrefs {
             keep_client_awake: true,
             keep_host_awake: true,
             show_stats: false,
+            target_fps: DEFAULT_TARGET_FPS,
         }
     }
 }
@@ -491,6 +499,12 @@ impl Store {
         device.map(|device| device.prefs).unwrap_or_default()
     }
 
+    /// As far as is known.
+    pub fn host_os(&self, address: &str) -> Option<HostOs> {
+        let devices = self.load_devices().ok()?;
+        devices.into_iter().find(|d| d.address == address)?.os
+    }
+
     /// Fails for a host that is not saved.
     pub fn save_host_prefs(&self, address: &str, prefs: &HostSessionPrefs) -> io::Result<()> {
         self.update_devices(|devices| {
@@ -573,6 +587,8 @@ pub enum ToolbarMenu {
     Displays,
     Input,
     Audio,
+    /// Asks whether to restart the host. Comes from `Input`.
+    ConfirmRestart,
 }
 
 /// What the session toolbar shows and which input mode it asks for.
@@ -587,6 +603,8 @@ pub struct SessionHudState {
     pub follow_mode: FollowMode,
     pub capture_hotkeys: bool,
     pub game_mode: bool,
+    /// Sends no input to the host. Every session starts without it.
+    pub view_only: bool,
     pub host_audio_muted: bool,
     pub show_host_cursor: bool,
     pub video_codec: VideoCodecPref,
@@ -633,6 +651,7 @@ impl Default for SessionHudState {
             follow_mode: FollowMode::Off,
             capture_hotkeys: false,
             game_mode: false,
+            view_only: false,
             host_audio_muted: false,
             show_host_cursor: false,
             video_codec: VideoCodecPref::Auto,
@@ -727,7 +746,7 @@ impl SessionHudState {
 
     /// What the host's last mouse grab or release asks of game mode, if it has to change.
     pub fn auto_game_change(&self) -> Option<bool> {
-        let wanted = self.host_mouse_grabbed && !self.auto_grab_suppressed;
+        let wanted = self.host_mouse_grabbed && !self.auto_grab_suppressed && !self.view_only;
         (self.auto_game_mode && wanted != self.game_mode).then_some(wanted)
     }
 
@@ -748,7 +767,9 @@ impl SessionHudState {
     }
 
     pub fn capture_mode(&self) -> CaptureMode {
-        if self.game_mode {
+        if self.view_only {
+            CaptureMode::Disabled
+        } else if self.game_mode {
             CaptureMode::GameMode
         } else if self.capture_hotkeys {
             CaptureMode::HotkeysOnly
@@ -1185,6 +1206,7 @@ mod tests {
         assert_eq!(expected.stream_quality, StreamQuality::Balanced);
         assert!(expected.keep_client_awake && expected.keep_host_awake);
         assert!(!expected.show_stats);
+        assert_eq!(expected.target_fps, 60);
     }
 
     #[test]
@@ -1239,6 +1261,7 @@ mod tests {
             keep_client_awake: false,
             keep_host_awake: false,
             show_stats: true,
+            target_fps: 120,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();
         assert_eq!(store.load_host_prefs("a:1"), prefs);

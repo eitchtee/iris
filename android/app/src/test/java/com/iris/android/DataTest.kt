@@ -1,6 +1,7 @@
 package com.iris.android
 
 import com.iris.android.core.CursorShape
+import com.iris.android.core.HostAction
 import com.iris.android.core.SessionControl
 import com.iris.android.core.SessionEvent
 import com.iris.android.core.VideoCodec
@@ -117,7 +118,8 @@ class DataTest {
         store.updateDevice("a") { it.copy(name = "Desk") }
         assertEquals("Desk", Store(folder.root).devices.value.value.single().name)
         assertEquals(1f, store.devices.value.value.single().prefs.pointerSensitivity)
-        val prefs = HostSessionPrefs(pointerSensitivity = 2.5f, showStats = true)
+        assertEquals(60, store.devices.value.value.single().prefs.targetFps)
+        val prefs = HostSessionPrefs(pointerSensitivity = 2.5f, showStats = true, targetFps = 120)
         store.updateDevice("a") { it.copy(prefs = prefs) }
         assertEquals(prefs, Store(folder.root).devices.value.value.single().prefs)
 
@@ -133,6 +135,9 @@ class DataTest {
         assertEquals("""{"type":"selectDisplay","displayId":"d1"}""", encode(SessionControl.SelectDisplay("d1")))
         assertEquals("""{"type":"setVideoCodec","codec":"hevc"}""", encode(SessionControl.SetVideoCodec(VideoCodec.HEVC)))
         assertEquals("""{"type":"sendSas"}""", encode(SessionControl.SendSas))
+        assertEquals("""{"type":"setTargetFps","fps":90}""", encode(SessionControl.SetTargetFps(90)))
+        val action = SessionControl.Run(HostAction.TASK_MANAGER)
+        assertEquals("""{"type":"hostAction","action":"task_manager"}""", encode(action))
 
         val stats = """{"type":"stats","fps":60.0,"bitrateKbps":8000,"encodeMs":2.5,"rttMs":null,""" +
             """"codec":"hevc","transport":"quic","width":3840,"height":1080}"""

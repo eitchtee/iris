@@ -22,6 +22,7 @@ icons! {
     CLOSE = "x.svg";
     COPY = "copy.svg";
     DOWNLOAD = "download.svg";
+    EYE = "eye.svg";
     FOLDER = "folder.svg";
     GAMEPAD = "gamepad.svg";
     GRIP = "grip.svg";

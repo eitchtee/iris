@@ -44,6 +44,25 @@ object CoreInput : RemoteInput {
     }
 }
 
+/** Lets the user look without touching anything. Release what is held before turning it on. */
+class ViewOnlyInput(private val out: RemoteInput) : RemoteInput {
+    var viewOnly = false
+
+    override fun mouseMove(x: Float, y: Float) = send { mouseMove(x, y) }
+    override fun mouseRelative(dx: Int, dy: Int) = send { mouseRelative(dx, dy) }
+    override fun mouseButton(button: Int, down: Boolean) = send { mouseButton(button, down) }
+    override fun mouseScroll(dx: Float, dy: Float) = send { mouseScroll(dx, dy) }
+    override fun key(keySym: Int, down: Boolean) = send { key(keySym, down) }
+    override fun rawKey(hidUsage: Int, down: Boolean) = send { rawKey(hidUsage, down) }
+    override fun text(text: String) = send { text(text) }
+    override fun releaseAll() = out.releaseAll()
+    override fun gamepad(index: Int, state: GamepadState) = send { gamepad(index, state) }
+
+    private inline fun send(input: RemoteInput.() -> Unit) {
+        if (!viewOnly) out.input()
+    }
+}
+
 /** Where the pointer is on the streamed display. In game mode only its movement counts. */
 class RemotePointer(private val out: RemoteInput) {
     /** From 0 to 1. */

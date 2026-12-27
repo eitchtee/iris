@@ -20,9 +20,9 @@ use iris_proto::{
     auth::{content_sha256, verify_challenge, DeviceId},
     frame::{BinaryFrame, GamepadState, MAX_GAMEPADS},
     protocol::{
-        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DesktopState,
-        DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, ServerHello, StreamQuality,
-        VideoCodec, PROTOCOL_VERSION,
+        valid_target_fps, AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage,
+        DesktopState, DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, ServerHello,
+        StreamQuality, VideoCodec, DEFAULT_TARGET_FPS, PROTOCOL_VERSION,
     },
 };
 use iris_voxl::{
@@ -66,12 +66,11 @@ const CURSOR_SHAPE_TICK: Duration = Duration::from_millis(50);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const STREAM_RETRY: Duration = Duration::from_secs(2);
 
-const FPS: u32 = 60;
-const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
-/// How early to ask for the next picture. Displays decide when it comes, so without this, one that
-/// is a little early would wait here.
-const EARLY: Duration = Duration::from_millis(4);
 const MIN_KBPS: u32 = 500;
+
+fn frame_time(fps: u32) -> Duration {
+    Duration::from_nanos(1_000_000_000 / u64::from(fps))
+}
 
 /// What a client is told when its request to pair reaches nobody.
 const NOBODY_TO_ASK: &str =
@@ -160,6 +159,7 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
             | Capabilities::MULTI_MONITOR
             | Capabilities::FILE_TRANSFER
             | Capabilities::KEEP_AWAKE
+            | Capabilities::TARGET_FPS
             | if host.quic {
                 Capabilities::QUIC_MEDIA
             } else {
@@ -482,6 +482,7 @@ struct Show {
     /// As the client asked.
     codec: VideoCodec,
     quality: StreamQuality,
+    fps: u32,
 }
 
 /// The threads that capture and encode. They end when this is dropped.
@@ -511,6 +512,7 @@ struct Session {
     /// What the client asked for.
     codec: VideoCodec,
     quality: StreamQuality,
+    target_fps: u32,
     follow: FollowController,
     mouse_grab: MouseGrabDetector,
     cursor_shape: CursorShapeTracker,
@@ -596,6 +598,7 @@ impl Session {
             show_cursor: false,
             codec: VideoCodec::H264,
             quality: StreamQuality::default(),
+            target_fps: DEFAULT_TARGET_FPS,
             follow: FollowController::default(),
             mouse_grab: MouseGrabDetector::default(),
             cursor_shape: CursorShapeTracker::default(),
@@ -759,6 +762,7 @@ impl Session {
             cursor: self.show_cursor,
             codec: self.codec,
             quality: self.quality,
+            fps: self.target_fps,
         };
         if let Some(stream) = &mut self.stream {
             match stream.show.send(show) {
@@ -892,6 +896,13 @@ impl Session {
                     self.restart_stream()?;
                 }
             }
+            ControlMessage::SetTargetFps { fps } => {
+                let fps = valid_target_fps(fps);
+                if fps != self.target_fps {
+                    self.target_fps = fps;
+                    self.restart_stream()?;
+                }
+            }
             ControlMessage::SetMediaTransport { transport } => {
                 if transport == MediaTransport::Tcp {
                     self.detach_quic()?;
@@ -927,6 +938,11 @@ impl Session {
                     self.host.backend.send_sas();
                 }
             }
+            ControlMessage::HostAction { action } => {
+                if self.allowed.borrow().input {
+                    self.host.backend.host_action(action);
+                }
+            }
             ControlMessage::WakeDisplay => self.host.backend.wake_display(),
             ControlMessage::SetKeepHostAwake { enabled } => {
                 self.keep_awake = enabled.then(KeepAwakeGuard::acquire);
@@ -942,6 +958,7 @@ impl Session {
                         cursor: show,
                         codec: self.codec,
                         quality: self.quality,
+                        fps: self.target_fps,
                     });
                 }
             }
@@ -1129,6 +1146,7 @@ struct Mailbox {
 struct Picture {
     generation: u32,
     codec: VideoCodec,
+    fps: u32,
     frame: CapturedFrame,
 }
 
@@ -1143,6 +1161,7 @@ impl Mailbox {
         let picture = Picture {
             generation: show.generation,
             codec: show.codec,
+            fps: show.fps,
             frame,
         };
         // The stale picture is dropped after the lock.
@@ -1196,7 +1215,7 @@ fn stream(
     })
 }
 
-/// Puts what `shows` says in the mailbox, up to [`FPS`] times a second.
+/// Puts what `shows` says in the mailbox, up to [`Show::fps`] times a second.
 fn capture(
     backend: &dyn HostBackend,
     mut show: Show,
@@ -1207,6 +1226,7 @@ fn capture(
     let mut source = backend.open_display(&show.display)?;
     source.set_show_cursor(show.cursor);
     source.set_quality(show.quality)?;
+    source.set_target_fps(show.fps);
     let mut last: Option<CapturedFrame> = None;
     let mut due = Instant::now();
     while !mailbox.slot.lock().closed {
@@ -1227,6 +1247,9 @@ fn capture(
                 last = None;
                 source.set_quality(next.quality)?;
             }
+            if next.fps != show.fps {
+                source.set_target_fps(next.fps);
+            }
             if next.cursor != show.cursor {
                 source.set_show_cursor(next.cursor);
             }
@@ -1245,8 +1268,12 @@ fn capture(
         // Counts from when this picture was due, so that waiting for one now and then doesn't
         // lower the rate.
         let now = Instant::now();
-        due = (due + FRAME_TIME).max(now);
-        thread::sleep((due - now).saturating_sub(EARLY));
+        let frame_time = frame_time(show.fps);
+        due = (due + frame_time).max(now);
+        // Displays decide when the next picture comes. Without asking a little early, one that comes
+        // early would wait here.
+        let early = frame_time / 4;
+        thread::sleep((due - now).saturating_sub(early));
     }
     Ok(())
 }
@@ -1267,6 +1294,9 @@ struct Bitrate {
 impl Bitrate {
     const FLOOR: u32 = 2_000;
     /// Longer than this, and there is no time left to encode the next picture.
+    //
+    // shortcut: this and `CLEAR` are for 60 fps, scale them with the frame time if 120 fps falls
+    // short on slow connections without lowering the bitrate.
     const SLOW: Duration = Duration::from_millis(12);
     const CLEAR: Duration = Duration::from_millis(4);
     /// One long wait may be a keyframe.
@@ -1274,8 +1304,8 @@ impl Bitrate {
     const SETTLE: Duration = Duration::from_millis(250);
     const RAISE_AFTER: Duration = Duration::from_millis(2_500);
 
-    fn new(width: u32, height: u32, now: Instant) -> Self {
-        let ceiling = Self::ceiling(width, height);
+    fn new(width: u32, height: u32, fps: u32, now: Instant) -> Self {
+        let ceiling = Self::ceiling(width, height, fps);
         Self {
             ceiling,
             kbps: ceiling,
@@ -1285,18 +1315,20 @@ impl Bitrate {
         }
     }
 
-    /// Between the sizes that these are for, the nearest one counts.
-    fn ceiling(width: u32, height: u32) -> u32 {
-        match width * height {
+    /// Between the sizes that these are for, the nearest one counts. More than 60 pictures a second
+    /// differ less from each other, so they need more, but not in proportion.
+    fn ceiling(width: u32, height: u32, fps: u32) -> u32 {
+        let kbps = match width * height {
             0..=2_800_000 => 18_000,         // 1080p
             2_800_001..=5_500_000 => 25_000, // 1440p
             _ => 35_000,                     // 4K
-        }
+        };
+        (kbps as f32 * (fps.max(60) as f32 / 60.0).sqrt()) as u32
     }
 
-    /// For pictures of another size from now on. The connection stays the same.
-    fn resize(&mut self, width: u32, height: u32) {
-        let ceiling = Self::ceiling(width, height);
+    /// For pictures of another size or rate from now on. The connection stays the same.
+    fn adapt(&mut self, width: u32, height: u32, fps: u32) {
+        let ceiling = Self::ceiling(width, height, fps);
         if self.kbps == self.ceiling {
             self.kbps = ceiling;
         }
@@ -1347,6 +1379,7 @@ fn encode(
     // Until its packet is there. Not longer, because captures have few pictures to draw on.
     let mut current: Option<Picture> = None;
     let mut last_generation = None;
+    let mut fps = DEFAULT_TARGET_FPS;
     // As asked for, and as encoded: H.264 also stands in for HEVC that failed.
     let mut wanted = VideoCodec::H264;
     let mut codec = wanted;
@@ -1362,7 +1395,7 @@ fn encode(
             return Ok(());
         };
         let waited = waiting.elapsed();
-        let slot = mailbox.take(FRAME_TIME);
+        let slot = mailbox.take(frame_time(fps));
         if slot.closed {
             return Ok(());
         }
@@ -1380,6 +1413,7 @@ fn encode(
                 wanted = newest.codec;
                 codec = wanted;
             }
+            fps = newest.fps;
             current = Some(newest);
         }
         // Without a new one, `current` goes again if the encoder dropped it or owes the keyframe.
@@ -1391,15 +1425,16 @@ fn encode(
         };
 
         let now = Instant::now();
-        let bitrate = bitrate.get_or_insert_with(|| Bitrate::new(frame.width, frame.height, now));
-        bitrate.resize(frame.width, frame.height);
+        let bitrate =
+            bitrate.get_or_insert_with(|| Bitrate::new(frame.width, frame.height, fps, now));
+        bitrate.adapt(frame.width, frame.height, fps);
         // Only with a picture to send: an idle connection says nothing about what it can carry.
         bitrate.waited(waited, now);
         let config = EncoderConfig {
             codec,
             width: frame.width,
             height: frame.height,
-            fps: FPS,
+            fps,
             max_kbps: bitrate.kbps,
             min_kbps: MIN_KBPS,
         };
@@ -1479,7 +1514,7 @@ mod tests {
     fn after(bitrate: &mut Bitrate, now: &mut Instant, waits: u32, ms: u64) -> Vec<u32> {
         let mut seen = vec![bitrate.kbps];
         for _ in 0..waits {
-            *now += FRAME_TIME.max(Duration::from_millis(ms));
+            *now += frame_time(60).max(Duration::from_millis(ms));
             bitrate.waited(Duration::from_millis(ms), *now);
             seen.push(bitrate.kbps);
         }
@@ -1490,7 +1525,7 @@ mod tests {
     #[test]
     fn bitrate_falls_with_a_slow_connection_and_recovers() {
         let mut now = Instant::now();
-        let mut bitrate = Bitrate::new(1920, 1080, now);
+        let mut bitrate = Bitrate::new(1920, 1080, 60, now);
         assert_eq!(after(&mut bitrate, &mut now, 2, 30), [18_000]);
         assert_eq!(after(&mut bitrate, &mut now, 1, 30), [18_000, 13_500]);
         // What was already on its way doesn't lower it again.
@@ -1513,7 +1548,7 @@ mod tests {
     #[test]
     fn bitrate_ignores_single_waits_and_stays_while_waits_are_middling() {
         let mut now = Instant::now();
-        let mut bitrate = Bitrate::new(1920, 1080, now);
+        let mut bitrate = Bitrate::new(1920, 1080, 60, now);
         for _ in 0..200 {
             after(&mut bitrate, &mut now, 2, 100);
             after(&mut bitrate, &mut now, 1, 0);
@@ -1526,16 +1561,82 @@ mod tests {
     #[test]
     fn bitrate_goes_by_the_size_of_the_picture() {
         let mut now = Instant::now();
-        let mut bitrate = Bitrate::new(1080, 1920, now);
+        let mut bitrate = Bitrate::new(1080, 1920, 60, now);
         assert_eq!(bitrate.kbps, 18_000);
-        bitrate.resize(2560, 1440);
+        bitrate.adapt(2560, 1440, 60);
         assert_eq!(bitrate.kbps, 25_000);
         // A slow connection doesn't get faster with another display.
         after(&mut bitrate, &mut now, 3, 100);
-        bitrate.resize(3840, 2160);
+        bitrate.adapt(3840, 2160, 60);
         assert_eq!((bitrate.kbps, bitrate.ceiling), (18_750, 35_000));
-        bitrate.resize(1920, 1080);
+        bitrate.adapt(1920, 1080, 60);
         assert_eq!(bitrate.kbps, 18_000);
+    }
+
+    #[test]
+    fn bitrate_grows_less_than_the_frame_rate() {
+        let mut bitrate = Bitrate::new(1920, 1080, 60, Instant::now());
+        for (fps, kbps) in [(30, 18_000), (90, 22_045), (120, 25_455), (60, 18_000)] {
+            bitrate.adapt(1920, 1080, fps);
+            assert_eq!((bitrate.kbps, bitrate.ceiling), (kbps, kbps), "{fps} fps");
+        }
+    }
+
+    /// Has a new picture whenever it is asked.
+    struct BusyBackend;
+
+    struct BusySource;
+
+    impl HostBackend for BusyBackend {
+        fn open_display(&self, _: &DisplayInfo) -> Result<Box<dyn crate::FrameSource>, String> {
+            Ok(Box::new(BusySource))
+        }
+    }
+
+    impl crate::FrameSource for BusySource {
+        fn next_frame(&mut self) -> Result<Option<CapturedFrame>, String> {
+            Ok(Some(CapturedFrame {
+                format: FrameFormat::Bgra,
+                width: 2,
+                height: 2,
+                planes: Vec::new(),
+                timestamp_us: 0,
+            }))
+        }
+
+        fn switch_display(&mut self, _: &DisplayInfo) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Only the upper limit, because a busy machine can be slower.
+    #[test]
+    fn captures_no_faster_than_asked_and_changes_on_the_way() {
+        const LENGTH: Duration = Duration::from_millis(500);
+        let mailbox = Mailbox::default();
+        let (sender, shows) = channel();
+        let at = |generation, fps| Show {
+            fps,
+            ..show(generation, VideoCodec::H264)
+        };
+        let pictures = thread::scope(|scope| {
+            scope.spawn(|| capture(&BusyBackend, at(1, 120), shows, &mailbox).unwrap());
+            let _close = Close(&mailbox);
+            let count = |generation| {
+                let (began, mut count) = (Instant::now(), 0);
+                while began.elapsed() < LENGTH {
+                    let newest = mailbox.take(LENGTH).newest;
+                    count += u32::from(newest.is_some_and(|p| p.generation == generation));
+                }
+                count
+            };
+            let fast = count(1);
+            sender.send(at(2, 30)).unwrap();
+            (fast, count(2))
+        });
+        // 60 and 15, and a few for the start and the picture that goes again.
+        assert!(pictures.0 <= 63 && pictures.1 <= 18, "{pictures:?}");
+        assert!(pictures.0 > pictures.1, "{pictures:?}");
     }
 
     fn show(generation: u32, codec: VideoCodec) -> Show {
@@ -1555,6 +1656,7 @@ mod tests {
             cursor: false,
             codec,
             quality: StreamQuality::default(),
+            fps: DEFAULT_TARGET_FPS,
         }
     }
 
@@ -1735,6 +1837,7 @@ mod live_tests {
                     cursor: false,
                     codec: VideoCodec::H264,
                     quality: StreamQuality::default(),
+                    fps: DEFAULT_TARGET_FPS,
                 };
                 let (backend, out) = (&backend, out.downgrade());
                 let runtime = runtime.handle();

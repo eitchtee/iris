@@ -93,6 +93,12 @@ enum Control {
     SetKeepHostAwake {
         enabled: bool,
     },
+    SetTargetFps {
+        fps: u32,
+    },
+    HostAction {
+        action: HostAction,
+    },
     SetHostAudioMute {
         muted: bool,
     },
@@ -126,6 +132,8 @@ pub fn parse_control(json: &str) -> Result<Request, String> {
         Control::SetMediaTransport { transport } => ClientCommand::SetMediaTransport(transport),
         Control::SetInputMode { mode } => ClientCommand::SetInputMode(mode),
         Control::SetKeepHostAwake { enabled } => ClientCommand::SetKeepHostAwake(enabled),
+        Control::SetTargetFps { fps } => ClientCommand::SetTargetFps(fps),
+        Control::HostAction { action } => ClientCommand::HostAction(action),
         Control::SetHostAudioMute { muted } => ClientCommand::SetHostAudioMute(muted),
         Control::SetShowHostCursor { show } => ClientCommand::SetShowHostCursor(show),
         Control::RequestKeyframe => ClientCommand::RequestKeyframe,
@@ -360,6 +368,14 @@ mod tests {
             (
                 json!({"type": "setKeepHostAwake", "enabled": true}),
                 ClientCommand::SetKeepHostAwake(true),
+            ),
+            (
+                json!({"type": "setTargetFps", "fps": 90}),
+                ClientCommand::SetTargetFps(90),
+            ),
+            (
+                json!({"type": "hostAction", "action": "task_manager"}),
+                ClientCommand::HostAction(HostAction::TaskManager),
             ),
             (
                 json!({"type": "setHostAudioMute", "muted": true}),

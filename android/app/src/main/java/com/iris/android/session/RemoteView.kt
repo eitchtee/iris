@@ -20,7 +20,6 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.ui.geometry.Offset
 import com.iris.android.data.TouchMode
-import com.iris.android.input.CoreInput
 import com.iris.android.input.DirectGestures
 import com.iris.android.input.Finger
 import com.iris.android.input.HOST_KEYS
@@ -64,13 +63,13 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     /** In dp. */
     private val viewport = Viewport()
 
-    private val trackpad = TrackpadGestures(session.pointer, CoreInput, viewport, ::schedule, onZoom = ::place)
-    private val capturedPad = TrackpadGestures(session.pointer, CoreInput, viewport, ::schedule, hardware = true, onZoom = ::place)
-    private val direct = DirectGestures(session.pointer, CoreInput, viewport, ::schedule, ::place)
-    private val touchpad = TouchpadGestures(session.pointer, CoreInput, viewport, ::schedule, ::place)
+    private val trackpad = TrackpadGestures(session.pointer, session.input, viewport, ::schedule, onZoom = ::place)
+    private val capturedPad = TrackpadGestures(session.pointer, session.input, viewport, ::schedule, hardware = true, onZoom = ::place)
+    private val direct = DirectGestures(session.pointer, session.input, viewport, ::schedule, ::place)
+    private val touchpad = TouchpadGestures(session.pointer, session.input, viewport, ::schedule, ::place)
     private val palm = PalmRejection()
-    private val stylus = StylusInput(session.pointer, CoreInput)
-    private val mouse = MouseButtons(CoreInput)
+    private val stylus = StylusInput(session.pointer, session.input)
+    private val mouse = MouseButtons(session.input)
 
     private var stylusUp = true
 
@@ -115,7 +114,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         pointerView.look = state.pointerLook
         gameMode = state.gameMode
         session.pointer.sensitivity = state.prefs.pointerSensitivity
-        val capture = live && (gameMode || state.prefs.pointerSensitivity != 1f)
+        val capture = live && !state.viewOnly && (gameMode || state.prefs.pointerSensitivity != 1f)
         if (capture != wantsCapture) {
             wantsCapture = capture
             letGo = false
@@ -317,7 +316,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         mouse.update(buttons)
     }
 
-    private fun wheel(event: MotionEvent) = CoreInput.mouseScroll(
+    private fun wheel(event: MotionEvent) = session.input.mouseScroll(
         event.getAxisValue(MotionEvent.AXIS_HSCROLL),
         event.getAxisValue(MotionEvent.AXIS_VSCROLL),
     )

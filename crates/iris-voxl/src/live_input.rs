@@ -132,6 +132,21 @@ impl<I: InputInjector> HeldInput<I> {
         self.injector.wake_display();
     }
 
+    /// Presses a shortcut of the system, with nothing else held. Protected windows don't stop it,
+    /// because it is none of their keys.
+    pub fn shortcut(&mut self, modifiers: &[HidUsage], keysym: u32) {
+        self.release_all();
+        for modifier in modifiers {
+            self.injector.raw_key(*modifier, KeyAction::Down);
+        }
+        for action in [KeyAction::Down, KeyAction::Up] {
+            self.injector.key_sym(keysym, action, true);
+        }
+        for modifier in modifiers.iter().rev() {
+            self.injector.raw_key(*modifier, KeyAction::Up);
+        }
+    }
+
     /// Lets go of everything held, last pressed first.
     pub fn release_all(&mut self) {
         while let Some(held) = self.held.pop() {
@@ -188,6 +203,7 @@ impl<I: InputInjector> Drop for HeldInput<I> {
 enum Command {
     Event(InputEvent, Option<DisplayInfo>),
     WakeDisplay,
+    Shortcut(&'static [HidUsage], u32),
 }
 
 /// A thread that injects input in the order it was sent, so that callers never wait for the OS.
@@ -208,6 +224,7 @@ impl LiveInput {
                     match command {
                         Command::Event(event, display) => input.apply(event, display.as_ref()),
                         Command::WakeDisplay => input.wake_display(),
+                        Command::Shortcut(modifiers, keysym) => input.shortcut(modifiers, keysym),
                     }
                 }
             })?;
@@ -225,6 +242,11 @@ impl LiveInput {
 
     pub fn wake_display(&self) {
         self.command(Command::WakeDisplay);
+    }
+
+    /// See [`HeldInput::shortcut`].
+    pub fn shortcut(&self, modifiers: &'static [HidUsage], keysym: u32) {
+        self.command(Command::Shortcut(modifiers, keysym));
     }
 
     fn command(&self, command: Command) {

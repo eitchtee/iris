@@ -10,8 +10,8 @@ use bytes::Bytes;
 use iris_proto::{
     frame::BinaryFrame,
     protocol::{
-        Capabilities, ClipboardContent, CursorShape, DesktopState, DisplayInfo, InputEvent,
-        StreamQuality,
+        Capabilities, ClipboardContent, CursorShape, DesktopState, DisplayInfo, HostAction,
+        InputEvent, StreamQuality,
     },
 };
 use iris_voxl::{
@@ -19,6 +19,7 @@ use iris_voxl::{
     encoder_trait::{hevc_encode_available, FrameFormat},
     follow::{sample_focus_displays, FocusSample},
     gamepad::{create_gamepad_injector, gamepad_available, GamepadInjector, RumbleEvent},
+    host_actions::run_host_action,
     hw_encoder,
     live_audio::{self, HostSpeakerMuteGuard},
     live_capture::{Image, ScreenCapturer},
@@ -88,6 +89,10 @@ pub trait HostBackend: Send + Sync {
         log::warn!("Ctrl+Alt+Del requested, which this host cannot send yet");
     }
 
+    fn host_action(&self, action: HostAction) {
+        log::warn!("{action:?} requested, which this host cannot do");
+    }
+
     fn wake_display(&self) {
         log::warn!("display wake requested, which this host cannot do yet");
     }
@@ -148,6 +153,11 @@ pub trait FrameSource {
     fn set_quality(&mut self, _quality: StreamQuality) -> Result<(), String> {
         Ok(())
     }
+
+    /// How many pictures a second are wanted at most, on this display and later ones. At first it is
+    /// [`DEFAULT_TARGET_FPS`](iris_proto::protocol::DEFAULT_TARGET_FPS). The session takes no more
+    /// than that anyway.
+    fn set_target_fps(&mut self, _fps: u32) {}
 }
 
 /// Shares the real screen, clipboard, keyboard and mouse.
@@ -214,6 +224,9 @@ impl HostBackend for LiveHostBackend {
         }
         if self.input.is_some() {
             all = all | Capabilities::GAME_MODE | Capabilities::FULL_HOTKEY_CAPTURE;
+            if cfg!(any(windows, target_os = "macos")) {
+                all = all | Capabilities::HOST_ACTIONS;
+            }
         }
         if *self.hardware.get_or_init(hw_encoder::hardware_available) {
             all = all | Capabilities::HW_ENCODE;
@@ -266,6 +279,13 @@ impl HostBackend for LiveHostBackend {
     fn send_sas(&self) {
         if let Err(e) = crate::win_service::send_sas() {
             log::warn!("cannot send Ctrl+Alt+Del: {e}");
+        }
+    }
+
+    fn host_action(&self, action: HostAction) {
+        let Some(input) = &self.input else { return };
+        if let Err(e) = run_host_action(action, input) {
+            log::warn!("{action:?} failed: {e}");
         }
     }
 
@@ -349,6 +369,10 @@ impl FrameSource for ScreenCapturer {
 
     fn set_quality(&mut self, quality: StreamQuality) -> Result<(), String> {
         ScreenCapturer::set_quality(self, quality)
+    }
+
+    fn set_target_fps(&mut self, fps: u32) {
+        ScreenCapturer::set_target_fps(self, fps);
     }
 }
 

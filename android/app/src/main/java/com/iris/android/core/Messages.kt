@@ -68,6 +68,12 @@ sealed interface SessionControl {
     @Serializable @SerialName("setKeepHostAwake")
     data class SetKeepHostAwake(val enabled: Boolean) : SessionControl
 
+    @Serializable @SerialName("setTargetFps")
+    data class SetTargetFps(val fps: Int) : SessionControl
+
+    @Serializable @SerialName("hostAction")
+    data class Run(val action: HostAction) : SessionControl
+
     @Serializable @SerialName("setHostAudioMute")
     data class SetHostAudioMute(val muted: Boolean) : SessionControl
 
@@ -85,6 +91,14 @@ sealed interface SessionControl {
 
     @Serializable @SerialName("wakeDisplay")
     data object WakeDisplay : SessionControl
+}
+
+/** The names are those of the protocol. */
+@Serializable
+enum class HostAction {
+    @SerialName("lock") LOCK,
+    @SerialName("task_manager") TASK_MANAGER,
+    @SerialName("restart") RESTART,
 }
 
 @Serializable
@@ -203,4 +217,6 @@ object Capabilities {
     const val STREAM_QUALITY = 1 shl 15
     const val KEEP_AWAKE = 1 shl 16
     const val GAMEPAD = 1 shl 17
+    const val TARGET_FPS = 1 shl 18
+    const val HOST_ACTIONS = 1 shl 19
 }

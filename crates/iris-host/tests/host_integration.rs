@@ -23,8 +23,8 @@ use iris_proto::{
     hid::HidUsage,
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, CursorShape,
-        DesktopState, DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, MouseButton,
-        StreamQuality, VideoCodec, PROTOCOL_VERSION, QUIC_ALPN, QUIC_ATTACHED,
+        DesktopState, DisplayInfo, FollowMode, HostAction, InputEvent, InputMode, MediaTransport,
+        MouseButton, StreamQuality, VideoCodec, PROTOCOL_VERSION, QUIC_ALPN, QUIC_ATTACHED,
     },
 };
 use iris_voxl::{
@@ -73,6 +73,8 @@ struct TestBackend {
     cursor: Arc<Mutex<Vec<(String, bool)>>>,
     /// The qualities that capturing was told, and the display it was on.
     qualities: Arc<Mutex<Vec<(String, StreamQuality)>>>,
+    /// The frame rates that capturing was told.
+    rates: Arc<Mutex<Vec<u32>>>,
     gamepads: Arc<Mutex<Vec<GamepadCall>>>,
 }
 
@@ -148,6 +150,7 @@ impl HostBackend for TestBackend {
             display: display.clone(),
             cursor: self.cursor.clone(),
             qualities: self.qualities.clone(),
+            rates: self.rates.clone(),
         }))
     }
 
@@ -189,6 +192,10 @@ impl HostBackend for TestBackend {
         self.done.lock().push("sas".into());
     }
 
+    fn host_action(&self, action: HostAction) {
+        self.done.lock().push(format!("{action:?}"));
+    }
+
     fn wake_display(&self) {
         self.done.lock().push("wake".into());
     }
@@ -221,6 +228,7 @@ struct StillSource {
     display: DisplayInfo,
     cursor: Arc<Mutex<Vec<(String, bool)>>>,
     qualities: Arc<Mutex<Vec<(String, StreamQuality)>>>,
+    rates: Arc<Mutex<Vec<u32>>>,
 }
 
 impl FrameSource for StillSource {
@@ -264,6 +272,10 @@ impl FrameSource for StillSource {
         let told = (self.display.id.clone(), quality);
         self.qualities.lock().push(told);
         Ok(())
+    }
+
+    fn set_target_fps(&mut self, fps: u32) {
+        self.rates.lock().push(fps);
     }
 }
 
@@ -610,7 +622,7 @@ async fn unknown_client_pairs_and_stays_paired_across_restarts() {
     let (mut client, verdict) = Client::authenticate(&f.host, &identity, CLIPBOARD).await;
     let promised = Capabilities::GAME_MODE | Capabilities::MULTI_MONITOR;
     let promised = promised | Capabilities::FILE_TRANSFER | Capabilities::QUIC_MEDIA;
-    let promised = promised | Capabilities::KEEP_AWAKE;
+    let promised = promised | Capabilities::KEEP_AWAKE | Capabilities::TARGET_FPS;
     assert_eq!(client.1, promised);
     assert_eq!(verdict["status"], "pairing_required");
     assert_eq!(f.host.status().connected_clients, 0);
@@ -808,6 +820,10 @@ impl HostBackend for LiveInputBackend {
         self.0.input(event, display);
     }
 
+    fn host_action(&self, action: HostAction) {
+        self.0.host_action(action);
+    }
+
     fn wake_display(&self) {
         self.0.wake_display();
     }
@@ -827,6 +843,8 @@ async fn live_backend_injects_input_and_lets_go_of_it() {
     assert!(client
         .1
         .contains(Capabilities::GAME_MODE | Capabilities::FULL_HOTKEY_CAPTURE));
+    let host_actions = cfg!(any(windows, target_os = "macos"));
+    assert_eq!(client.1.contains(Capabilities::HOST_ACTIONS), host_actions);
     let (_, display_gen) = client.video().await;
 
     // The injecting thread runs behind the session.
@@ -903,6 +921,30 @@ async fn live_backend_injects_input_and_lets_go_of_it() {
         Injected::WakeDisplay,
     ])
     .await;
+
+    // The others would lock or restart this machine, and macOS would open the program.
+    #[cfg(windows)]
+    {
+        client.send_frame(key(HidUsage::W, true)).await;
+        let action = HostAction::TaskManager;
+        client.send(ControlMessage::HostAction { action }).await;
+        let escape = |action| Injected::KeySym {
+            keysym: 0xff1b,
+            action,
+            shortcut: true,
+        };
+        injected(&[
+            Injected::RawKey(HidUsage::W, KeyAction::Down),
+            Injected::RawKey(HidUsage::W, KeyAction::Up),
+            Injected::RawKey(HidUsage::LEFT_CTRL, KeyAction::Down),
+            Injected::RawKey(HidUsage::LEFT_SHIFT, KeyAction::Down),
+            escape(KeyAction::Down),
+            escape(KeyAction::Up),
+            Injected::RawKey(HidUsage::LEFT_SHIFT, KeyAction::Up),
+            Injected::RawKey(HidUsage::LEFT_CTRL, KeyAction::Up),
+        ])
+        .await;
+    }
 
     // The connection breaks without a goodbye.
     client.send(button(true)).await;
@@ -1216,6 +1258,26 @@ async fn clients_choose_the_quality() {
     }
     // Once when capturing began, and once for each change.
     assert_eq!(f.backend.qualities.lock().len(), 4);
+}
+
+#[tokio::test]
+async fn clients_choose_the_frame_rate() {
+    let f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    assert_eq!(client.video().await, (true, 1));
+    // A repeated choice changes nothing, and neither does 45, which counts as 60.
+    for (fps, display_gen) in [(120, 2), (30, 3), (60, 4)] {
+        for _ in 0..2 {
+            client.send(ControlMessage::SetTargetFps { fps }).await;
+        }
+        assert_eq!(client.video().await, (true, display_gen));
+        assert_eq!(f.backend.rates.lock().last(), Some(&fps));
+    }
+    client.send(ControlMessage::SetTargetFps { fps: 45 }).await;
+    client.sync().await;
+    client.send(ControlMessage::RequestKeyframe).await;
+    assert_eq!(client.video().await, (true, 5));
+    assert_eq!(*f.backend.rates.lock(), [60, 120, 30, 60]);
 }
 
 #[tokio::test]
@@ -2212,6 +2274,8 @@ async fn input_can_be_turned_off_and_on() {
     let event = InputEvent::TextInput { text: "x".into() };
     client.send(ControlMessage::InputEvent { event }).await;
     client.send(ControlMessage::SendSas).await;
+    let action = HostAction::Restart;
+    client.send(ControlMessage::HostAction { action }).await;
     client.sync().await;
     // The key that was held.
     let released = async {
@@ -2224,13 +2288,15 @@ async fn input_can_be_turned_off_and_on() {
 
     f.host.set_session_permissions(id, ALL);
     client.send(ControlMessage::SendSas).await;
+    client.send(ControlMessage::HostAction { action }).await;
     client.send_frame(key(true)).await;
     client.sync().await;
     let raw_key = InputEvent::RawKey {
         hid_usage: HidUsage::LEFT_CTRL,
         down: true,
     };
-    assert_eq!(done(), ["sas".into(), format!("one: {raw_key:?}")]);
+    let expected = ["sas".into(), "Restart".into(), format!("one: {raw_key:?}")];
+    assert_eq!(done(), expected);
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use iris_proto::protocol::StreamQuality;
+use iris_proto::protocol::{StreamQuality, DEFAULT_TARGET_FPS};
 #[cfg(any(target_os = "windows", test))]
 use parking_lot::Mutex;
 
@@ -119,6 +119,7 @@ pub struct ScreenCapturer {
     display_id: String,
     quality: StreamQuality,
     show_cursor: bool,
+    target_fps: u32,
     started: Instant,
 }
 
@@ -131,6 +132,7 @@ impl ScreenCapturer {
             display_id: display_id.into(),
             quality,
             show_cursor: false,
+            target_fps: DEFAULT_TARGET_FPS,
             started: Instant::now(),
         })
     }
@@ -145,6 +147,9 @@ impl ScreenCapturer {
         let source = self.source.insert(source);
         if self.show_cursor {
             source.set_show_cursor(true);
+        }
+        if self.target_fps != DEFAULT_TARGET_FPS {
+            source.set_target_fps(self.target_fps);
         }
         Ok(())
     }
@@ -169,6 +174,17 @@ impl ScreenCapturer {
         }
         if let Some(source) = &mut self.source {
             source.set_show_cursor(show);
+        }
+    }
+
+    /// How many pictures a second to make at most, on this display and later ones. At first it is
+    /// [`DEFAULT_TARGET_FPS`]. Windows makes one whenever the display changes, whatever this is.
+    pub fn set_target_fps(&mut self, fps: u32) {
+        if std::mem::replace(&mut self.target_fps, fps) == fps {
+            return;
+        }
+        if let Some(source) = &mut self.source {
+            source.set_target_fps(fps);
         }
     }
 
@@ -616,6 +632,8 @@ mod platform {
         pub fn set_show_cursor(&mut self, show: bool) {
             self.show_cursor = show;
         }
+
+        pub fn set_target_fps(&mut self, _: u32) {}
 
         /// The next picture, which is the last one again if only the cursor changed.
         pub fn next(&mut self) -> Result<Option<Picture>, String> {
@@ -1556,7 +1574,7 @@ mod platform {
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
-    use iris_proto::protocol::StreamQuality;
+    use iris_proto::protocol::{StreamQuality, DEFAULT_TARGET_FPS};
     use objc2_core_foundation::CFString;
     use objc2_core_media::{CMTime, CMTimeFlags};
     use objc2_screen_capture_kit::{SCCaptureResolutionType, SCStreamFrameInfoStatus};
@@ -1601,12 +1619,7 @@ mod platform {
                     // Rounding changes the shape by up to a pixel or two, which would leave black
                     // edges.
                     cfg.setPreservesAspectRatio(false);
-                    cfg.setMinimumFrameInterval(CMTime {
-                        value: 1,
-                        timescale: 60,
-                        flags: CMTimeFlags::Valid,
-                        epoch: 0,
-                    });
+                    cfg.setMinimumFrameInterval(frame_interval(DEFAULT_TARGET_FPS));
                     // What the encoder takes, with the colours of `bgra_to_nv12`.
                     cfg.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
                     cfg.setColorMatrix(
@@ -1639,6 +1652,11 @@ mod platform {
                 .reconfigure(|cfg| unsafe { cfg.setShowsCursor(show) });
         }
 
+        pub fn set_target_fps(&mut self, fps: u32) {
+            self.stream
+                .reconfigure(|cfg| unsafe { cfg.setMinimumFrameInterval(frame_interval(fps)) });
+        }
+
         pub fn next(&mut self) -> Result<Option<Picture>, String> {
             let (slot, changed) = &*self.latest;
             let mut slot = slot.lock();
@@ -1651,6 +1669,15 @@ mod platform {
                 }
                 picture => Ok(picture),
             }
+        }
+    }
+
+    fn frame_interval(fps: u32) -> CMTime {
+        CMTime {
+            value: 1,
+            timescale: fps as i32,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
         }
     }
 
@@ -1692,6 +1719,8 @@ mod platform {
         }
 
         pub fn set_show_cursor(&mut self, _: bool) {}
+
+        pub fn set_target_fps(&mut self, _: u32) {}
 
         pub fn next(&mut self) -> Result<Option<super::Picture>, String> {
             std::thread::sleep(super::WAIT);

@@ -69,8 +69,8 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
     var options by remember { mutableStateOf(false) }
     var leaving by remember { mutableStateOf(false) }
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    // The keyboard leaves no room for it.
-    val gamepad = state.prefs.virtualGamepad && state.has(Capabilities.GAMEPAD) && !keyboard
+    // The keyboard leaves no room for it, and in view-only mode it would only be in the way.
+    val gamepad = state.prefs.virtualGamepad && state.has(Capabilities.GAMEPAD) && !state.viewOnly && !keyboard
 
     FullScreen(activity)
     BackHandler {

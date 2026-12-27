@@ -49,6 +49,11 @@ impl Capabilities {
     ///
     /// [`BinaryFrame::Gamepad`]: crate::frame::BinaryFrame::Gamepad
     pub const GAMEPAD: Self = Self(1 << 17);
+    /// The host can stream at other frame rates, for clients that ask with
+    /// [`ControlMessage::SetTargetFps`].
+    pub const TARGET_FPS: Self = Self(1 << 18);
+    /// The host takes [`ControlMessage::HostAction`].
+    pub const HOST_ACTIONS: Self = Self(1 << 19);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -150,6 +155,11 @@ pub enum ControlMessage {
     SetStreamQuality {
         quality: StreamQuality,
     },
+    /// The most pictures a second, one of [`TARGET_FPS`]. Only for hosts with
+    /// [`Capabilities::TARGET_FPS`].
+    SetTargetFps {
+        fps: u32,
+    },
 
     SetInputMode {
         mode: InputMode,
@@ -177,6 +187,10 @@ pub enum ControlMessage {
     /// Ask the host to raise the Secure Attention Sequence (Ctrl+Alt+Del).
     SendSas,
     WakeDisplay,
+    /// Only for hosts with [`Capabilities::HOST_ACTIONS`].
+    HostAction {
+        action: HostAction,
+    },
     /// Keep the host's displays on while this session lasts. Only for hosts with
     /// [`Capabilities::KEEP_AWAKE`].
     SetKeepHostAwake {
@@ -391,6 +405,32 @@ pub enum StreamQuality {
     Native,
 }
 
+/// The frame rates that clients can choose from.
+pub const TARGET_FPS: [u32; 4] = [30, 60, 90, 120];
+/// How every session starts.
+pub const DEFAULT_TARGET_FPS: u32 = 60;
+
+/// `fps` if clients can choose it, and otherwise the default.
+pub fn valid_target_fps(fps: u32) -> u32 {
+    if TARGET_FPS.contains(&fps) {
+        fps
+    } else {
+        DEFAULT_TARGET_FPS
+    }
+}
+
+/// What a client can have the host do with one click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAction {
+    /// Locks the screen.
+    Lock,
+    /// Opens the Task Manager, or the Activity Monitor on macOS.
+    TaskManager,
+    /// Restarts the computer.
+    Restart,
+}
+
 /// Bytes as standard padded base64, checking the length of fixed-size arrays.
 mod base64_bytes {
     use base64::{prelude::BASE64_STANDARD, Engine};
@@ -545,6 +585,28 @@ mod tests {
                     quality: StreamQuality::Native,
                 },
                 json!({"type": "set_stream_quality", "quality": "native"}),
+            ),
+            (
+                ControlMessage::SetTargetFps { fps: 120 },
+                json!({"type": "set_target_fps", "fps": 120}),
+            ),
+            (
+                ControlMessage::HostAction {
+                    action: HostAction::Lock,
+                },
+                json!({"type": "host_action", "action": "lock"}),
+            ),
+            (
+                ControlMessage::HostAction {
+                    action: HostAction::TaskManager,
+                },
+                json!({"type": "host_action", "action": "task_manager"}),
+            ),
+            (
+                ControlMessage::HostAction {
+                    action: HostAction::Restart,
+                },
+                json!({"type": "host_action", "action": "restart"}),
             ),
             (
                 ControlMessage::RequestKeyframe,
@@ -749,6 +811,20 @@ mod tests {
                 serde_json::from_str::<ControlMessage>(wire).is_err(),
                 "{wire}"
             );
+        }
+    }
+
+    #[test]
+    fn frame_rates_nobody_can_choose_become_the_default() {
+        for (asked, fps) in [
+            (30, 30),
+            (90, 90),
+            (120, 120),
+            (0, 60),
+            (45, 60),
+            (u32::MAX, 60),
+        ] {
+            assert_eq!(valid_target_fps(asked), fps);
         }
     }
 
