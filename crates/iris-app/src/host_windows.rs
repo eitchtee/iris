@@ -492,6 +492,7 @@ mod tests {
                 device_id: "AAAA".into(),
                 device_name: "laptop".into(),
                 permissions: SessionPermissions::default(),
+                camera_monitor: false,
             };
             self.tell(HostEvent::SessionStarted(session), cx);
         }

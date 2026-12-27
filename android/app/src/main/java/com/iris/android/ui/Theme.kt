@@ -17,6 +17,7 @@ object Palette {
     val Muted = Color(0xFF9AA4BA)
     val Accent = Color(0xFF7C5CFC)
     val Online = Color(0xFF22C55E)
+    val Warning = Color(0xFFF59E0B)
     val Danger = Color(0xFFFCA5A5)
     val Recording = Color(0xFFDC2626)
 

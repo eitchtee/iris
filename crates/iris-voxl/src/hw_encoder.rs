@@ -14,9 +14,9 @@ use crate::encoder_trait::{Frame, FrameFormat};
 #[cfg(target_os = "macos")]
 pub use mac::VideoToolboxEncoder;
 #[cfg(target_os = "windows")]
-pub(crate) use win::encodes_on;
-#[cfg(target_os = "windows")]
 pub use win::MediaFoundationEncoder;
+#[cfg(target_os = "windows")]
+pub(crate) use win::{encodes_on, MfSession};
 
 /// Whether this machine has a hardware H.264 encoder.
 pub fn hardware_available() -> bool {
@@ -213,10 +213,13 @@ mod win {
 
     /// Keeps COM and Media Foundation running. Both are counted per process, so unlike
     /// `CoInitializeEx` this may end on another thread.
-    struct MfSession(CO_MTA_USAGE_COOKIE);
+    pub(crate) struct MfSession(CO_MTA_USAGE_COOKIE);
+
+    // SAFETY: see above.
+    unsafe impl Send for MfSession {}
 
     impl MfSession {
-        fn start() -> Result<Self, String> {
+        pub(crate) fn start() -> Result<Self, String> {
             unsafe {
                 let cookie = CoIncrementMTAUsage().context("CoIncrementMTAUsage")?;
                 if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {

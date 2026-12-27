@@ -71,6 +71,9 @@ pub struct HostConfig {
     /// For the service: refuse everyone until an app that is connected through
     /// [`control_ipc`](crate::control_ipc) turns sharing on, and again once no app is.
     pub require_app_connected: bool,
+    /// Whether paired clients may watch the cameras and listen to the microphone. See
+    /// [`HostHandle::allow_camera_monitor`].
+    pub allow_camera_monitor: bool,
     pub backend: Arc<dyn HostBackend>,
 }
 
@@ -86,6 +89,7 @@ impl HostConfig {
             pairing,
             sessions: None,
             require_app_connected: false,
+            allow_camera_monitor: false,
             backend: Arc::new(LiveHostBackend::new()),
         }
     }
@@ -132,6 +136,9 @@ pub struct ActiveSessionInfo {
     /// The label it was given when it was paired or renamed.
     pub device_name: String,
     pub permissions: SessionPermissions,
+    /// It gets the cameras and the microphone instead of the screen.
+    #[serde(default)]
+    pub camera_monitor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +186,8 @@ pub(crate) struct Host {
     pub live: Mutex<Vec<Live>>,
     /// While `false`, everyone is refused.
     sharing: watch::Sender<bool>,
+    /// Whether clients may use the cameras and the microphone.
+    pub camera_monitor: watch::Sender<bool>,
     require_app_connected: bool,
     /// Whether clients can attach QUIC connections.
     pub quic: bool,
@@ -281,6 +290,7 @@ impl HostServer {
             sessions: config.sessions,
             live: Mutex::default(),
             sharing: watch::Sender::new(!config.require_app_connected),
+            camera_monitor: watch::Sender::new(config.allow_camera_monitor),
             require_app_connected: config.require_app_connected,
             quic: endpoint.is_some(),
             refused: Mutex::default(),
@@ -355,6 +365,15 @@ impl HostHandle {
 
     pub fn is_sharing_enabled(&self) -> bool {
         self.host.is_sharing()
+    }
+
+    /// Turning it off ends every session that uses the cameras or the microphone at once.
+    pub fn allow_camera_monitor(&self, allowed: bool) {
+        self.host.camera_monitor.send_replace(allowed);
+    }
+
+    pub fn is_camera_monitor_allowed(&self) -> bool {
+        *self.host.camera_monitor.borrow()
     }
 
     /// See [`HostConfig::require_app_connected`].

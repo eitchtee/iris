@@ -11,6 +11,8 @@ const MOUSE_REL: u8 = 0x04;
 const RAW_KEY: u8 = 0x05;
 const GAMEPAD: u8 = 0x06;
 const GAMEPAD_RUMBLE: u8 = 0x07;
+const CAMERA_FRAME: u8 = 0x09;
+const HOST_MIC: u8 = 0x0A;
 
 const FLAG_KEYFRAME: u8 = 0x01;
 const FLAG_HEVC: u8 = 0x02;
@@ -102,6 +104,18 @@ pub enum BinaryFrame {
         /// The light motor.
         high_freq: u16,
     },
+    /// Host to client: a whole picture of one camera.
+    CameraFrame {
+        /// The place of the camera in [`ControlMessage::Cameras`].
+        ///
+        /// [`ControlMessage::Cameras`]: crate::protocol::ControlMessage::Cameras
+        index: u8,
+        jpeg: Bytes,
+    },
+    /// Host to client: the host's microphone, in the format of [`Self::Mic`].
+    HostMic {
+        data: Bytes,
+    },
 }
 
 impl BinaryFrame {
@@ -114,6 +128,8 @@ impl BinaryFrame {
             Self::RawKey { .. } => 3,
             Self::Gamepad { .. } => 13,
             Self::GamepadRumble { .. } => 5,
+            Self::CameraFrame { jpeg, .. } => 1 + jpeg.len(),
+            Self::HostMic { data } => data.len(),
         }
     }
 
@@ -180,6 +196,15 @@ impl BinaryFrame {
                 dst.put_u16(*low_freq);
                 dst.put_u16(*high_freq);
             }
+            Self::CameraFrame { index, jpeg } => {
+                dst.put_u8(CAMERA_FRAME);
+                dst.put_u8(*index);
+                dst.put_slice(jpeg);
+            }
+            Self::HostMic { data } => {
+                dst.put_u8(HOST_MIC);
+                dst.put_slice(data);
+            }
         }
     }
 
@@ -213,6 +238,13 @@ impl BinaryFrame {
                 })
             }
             MIC => return Ok(Self::Mic { data: src }),
+            CAMERA_FRAME => {
+                return Ok(Self::CameraFrame {
+                    index: src.try_get_u8().map_err(truncated(2))?,
+                    jpeg: src,
+                })
+            }
+            HOST_MIC => return Ok(Self::HostMic { data: src }),
             MOUSE_REL => Self::MouseRelative {
                 dx: src.try_get_i32().map_err(truncated(9))?,
                 dy: src.try_get_i32().map_err(truncated(9))?,
@@ -344,6 +376,21 @@ mod tests {
                 },
                 vec![7, 1, 1, 2, 0xFF, 0xFF],
                 6,
+            ),
+            (
+                BinaryFrame::CameraFrame {
+                    index: 2,
+                    jpeg: Bytes::from_static(&[0xFF, 0xD8]),
+                },
+                vec![9, 2, 0xFF, 0xD8],
+                2,
+            ),
+            (
+                BinaryFrame::HostMic {
+                    data: Bytes::from_static(&[8]),
+                },
+                vec![10, 8],
+                1,
             ),
         ]
     }

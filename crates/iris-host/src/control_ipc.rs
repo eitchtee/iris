@@ -63,6 +63,10 @@ pub enum ServiceMessage {
         /// don't take [`AppMessage::SetSharing`].
         #[serde(default)]
         sharing_enabled: Option<bool>,
+        /// Whether clients may use the cameras and the microphone. `None` from older services, which
+        /// don't take [`AppMessage::AllowCameraMonitor`].
+        #[serde(default)]
+        camera_monitor: Option<bool>,
     },
     /// Answers [`AppMessage::SetSharing`], also if nothing changed.
     SharingChanged {
@@ -103,6 +107,10 @@ pub enum AppMessage {
     /// See [`HostConfig::require_app_connected`](crate::HostConfig::require_app_connected).
     SetSharing {
         enabled: bool,
+    },
+    /// See [`HostHandle::allow_camera_monitor`].
+    AllowCameraMonitor {
+        allowed: bool,
     },
     SetSessionPermissions {
         session_id: u64,
@@ -442,6 +450,7 @@ impl Desk<'_> {
                         .host
                         .requires_app()
                         .then(|| self.host.is_sharing_enabled()),
+                    camera_monitor: Some(self.host.is_camera_monitor_allowed()),
                 });
                 self.pause_at = None;
                 self.apps.insert(app, sender);
@@ -467,6 +476,7 @@ impl Desk<'_> {
                     self.set_sharing(enabled);
                 }
             }
+            AppMessage::AllowCameraMonitor { allowed } => self.host.allow_camera_monitor(allowed),
             AppMessage::SetSessionPermissions {
                 session_id,
                 permissions,

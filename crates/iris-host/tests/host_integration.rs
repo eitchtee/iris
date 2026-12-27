@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    collections::BTreeMap,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -9,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use iris_host::{
     control_ipc::{self, AppMessage, ControlIpcClient, PendingPairing, ServiceMessage},
@@ -23,10 +25,10 @@ use iris_proto::{
     frame::{gamepad_buttons, BinaryFrame, GamepadState},
     hid::HidUsage,
     protocol::{
-        AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, CursorShape,
-        DesktopState, DisplayInfo, FollowMode, HostAction, InputEvent, InputMode, MediaTransport,
-        MouseButton, StreamQuality, VideoCodec, AUTO_FPS, PROTOCOL_VERSION, QUIC_ALPN,
-        QUIC_ATTACHED,
+        AuthStatus, CameraInfo, Capabilities, ClientHello, ClipboardContent, ControlMessage,
+        CursorShape, DesktopState, DisplayInfo, FollowMode, HostAction, InputEvent, InputMode,
+        MediaTransport, MouseButton, StreamQuality, VideoCodec, AUTO_FPS, PROTOCOL_VERSION,
+        QUIC_ALPN, QUIC_ATTACHED,
     },
 };
 use iris_voxl::{
@@ -86,6 +88,42 @@ struct TestBackend {
     /// One more reference for each session that has the displays blacked out. `None` for a host
     /// that can't.
     privacy_screen: Mutex<Option<Arc<()>>>,
+    /// The cameras by name, and the microphone as "mic", that run now.
+    recording: Arc<Mutex<BTreeMap<String, Recording>>>,
+}
+
+/// Takes pictures or sound, of at most this size.
+type Recording = (Option<(u32, u32)>, Box<dyn FnMut(Bytes) + Send>);
+
+/// Turns a camera or the microphone off.
+struct MockRecording(Arc<Mutex<BTreeMap<String, Recording>>>, String);
+
+impl Drop for MockRecording {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
+    }
+}
+
+impl TestBackend {
+    fn record(&self, name: &str, recording: Recording) -> Result<Box<dyn Any + Send>, String> {
+        let before = self.recording.lock().insert(name.into(), recording);
+        assert!(before.is_none(), "{name} was on already");
+        Ok(Box::new(MockRecording(self.recording.clone(), name.into())))
+    }
+
+    /// What runs now, with the size of its pictures.
+    fn recording(&self) -> Vec<(String, Option<(u32, u32)>)> {
+        let recording = self.recording.lock();
+        let recording = recording
+            .iter()
+            .map(|(name, (max, _))| (name.clone(), *max));
+        recording.collect()
+    }
+
+    fn take(&self, name: &str, data: &'static [u8]) {
+        let mut recording = self.recording.lock();
+        recording.get_mut(name).unwrap().1(Bytes::from_static(data));
+    }
 }
 
 #[derive(Default)]
@@ -147,6 +185,15 @@ impl GamepadInjector for MockGamepads {
 impl Drop for MockGamepads {
     fn drop(&mut self) {
         self.calls.lock().push(GamepadCall::Dropped);
+    }
+}
+
+fn camera(id: &str) -> CameraInfo {
+    CameraInfo {
+        id: id.into(),
+        name: id.into(),
+        width: 1920,
+        height: 1080,
     }
 }
 
@@ -289,6 +336,26 @@ impl HostBackend for TestBackend {
         Some(Box::new(move |pcm| {
             device.0.lock().push(format!("{pcm:?}"));
         }))
+    }
+
+    fn cameras(&self) -> Result<Vec<CameraInfo>, String> {
+        Ok(["front", "back"].map(camera).into())
+    }
+
+    fn open_camera(
+        &self,
+        id: &str,
+        max: (u32, u32),
+        on_frame: Box<dyn FnMut(Bytes) + Send>,
+    ) -> Result<Box<dyn Any + Send>, String> {
+        self.record(id, (Some(max), on_frame))
+    }
+
+    fn open_host_mic(
+        &self,
+        on_pcm: Box<dyn FnMut(Bytes) + Send>,
+    ) -> Result<Box<dyn Any + Send>, String> {
+        self.record("mic", (None, on_pcm))
     }
 
     fn set_audio_muted(&self, muted: bool) {
@@ -2953,5 +3020,151 @@ fn link(target: &Path, link: &Path) {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
+    }
+}
+
+/// Connects a paired client that wants only the cameras and the microphone.
+async fn monitor(f: &Fixture) -> Client {
+    let identity = DeviceIdentity::generate();
+    let key = identity.public_key();
+    f.host.trust().add_trusted(&key, "test").unwrap();
+    let (mut client, verdict) =
+        Client::authenticate(&f.host, &identity, Capabilities::CAMERA_MONITOR).await;
+    assert_eq!(verdict["status"], "accepted");
+    assert!(verdict.get("session_token").is_none_or(Value::is_null));
+    client.send(ControlMessage::StartCameraMonitor).await;
+    client
+}
+
+fn watch_cameras(ids: &[&str], listen_mic: bool) -> ControlMessage {
+    ControlMessage::SetCameraMonitor {
+        camera_ids: ids.iter().map(|id| id.to_string()).collect(),
+        listen_mic,
+    }
+}
+
+async fn refused_monitor(client: &mut Client) {
+    let message = "Camera and microphone monitoring is disabled on this host.".into();
+    assert_eq!(client.control().await, ControlMessage::Error { message });
+    assert!(client.next().await.is_none());
+}
+
+#[tokio::test]
+async fn cameras_and_microphone_stay_off_unless_the_host_allows_them() {
+    let f = start().await;
+    let mut client = monitor(&f).await;
+    assert!(!client.1.contains(Capabilities::CAMERA_MONITOR));
+    refused_monitor(&mut client).await;
+
+    f.host.allow_camera_monitor(true);
+    let mut client = monitor(&f).await;
+    assert!(client.1.contains(Capabilities::CAMERA_MONITOR));
+    let cameras = ["front", "back"].map(camera).into();
+    assert_eq!(client.control().await, ControlMessage::Cameras { cameras });
+    assert!(f.backend.recording().is_empty(), "on before anyone asked");
+    client.send(watch_cameras(&["front"], true)).await;
+    eventually(|| f.backend.recording().len() == 2).await;
+
+    f.host.allow_camera_monitor(false);
+    refused_monitor(&mut client).await;
+    eventually(|| f.backend.recording().is_empty()).await;
+}
+
+#[tokio::test]
+async fn a_monitor_gets_all_cameras_at_once_and_the_microphone() {
+    let mut f = start().await;
+    f.host.allow_camera_monitor(true);
+    let mut client = monitor(&f).await;
+    let Some(HostSessionEvent::Connected(session)) = f.sessions.recv().await else {
+        panic!("the host's user was not told");
+    };
+    assert!(session.camera_monitor);
+    assert!(matches!(
+        client.control().await,
+        ControlMessage::Cameras { .. }
+    ));
+
+    client
+        .send(watch_cameras(&["back", "gone", "front"], true))
+        .await;
+    let small = Some((640, 480));
+    let all = [("back", small), ("front", small), ("mic", None)];
+    let all = all.map(|(name, max)| (name.to_string(), max));
+    eventually(|| f.backend.recording() == all).await;
+    for (name, data, expected) in [
+        ("front", b"a", (0, true)),
+        ("back", b"b", (1, true)),
+        ("mic", b"c", (0, false)),
+    ] {
+        f.backend.take(name, data);
+        let Some(Message::Binary(frame)) = client.next().await else {
+            panic!("no frame of {name}");
+        };
+        let data = Bytes::from_static(data);
+        let (index, is_camera) = expected;
+        let expected = if is_camera {
+            BinaryFrame::CameraFrame { index, jpeg: data }
+        } else {
+            BinaryFrame::HostMic { data }
+        };
+        assert_eq!(BinaryFrame::decode(frame).unwrap(), expected);
+    }
+
+    // One alone gets larger pictures.
+    client.send(watch_cameras(&["back"], false)).await;
+    let back = [("back".to_string(), Some((1280, 720)))];
+    eventually(|| f.backend.recording() == back).await;
+
+    // Nothing else works here.
+    f.backend.done.lock().clear();
+    let event = InputEvent::ReleaseAllKeys;
+    client.send(ControlMessage::InputEvent { event }).await;
+    client
+        .send_frame(BinaryFrame::MouseRelative { dx: 1, dy: 1 })
+        .await;
+    client.send(ControlMessage::WakeDisplay).await;
+    client.sync().await;
+    assert!(f.backend.done.lock().is_empty());
+
+    drop(client);
+    eventually(|| f.backend.recording().is_empty()).await;
+    let ended = HostSessionEvent::Disconnected(session.session_id);
+    assert_eq!(f.sessions.recv().await, Some(ended));
+}
+
+#[tokio::test]
+async fn the_hosts_user_can_mute_and_disconnect_a_monitor() {
+    let mut f = start().await;
+    f.host.allow_camera_monitor(true);
+    let mut client = monitor(&f).await;
+    let id = session_id(&mut f).await;
+    assert!(matches!(
+        client.control().await,
+        ControlMessage::Cameras { .. }
+    ));
+    client.send(watch_cameras(&["front"], true)).await;
+    eventually(|| f.backend.recording().len() == 2).await;
+
+    let audio = false;
+    f.host
+        .set_session_permissions(id, SessionPermissions { audio, ..ALL });
+    eventually(|| f.backend.recording().len() == 1).await;
+    f.host.disconnect_session(id);
+    assert!(client.next().await.is_none());
+    eventually(|| f.backend.recording().is_empty()).await;
+}
+
+#[tokio::test]
+async fn the_app_allows_the_cameras_of_a_service() {
+    let service = Service::start().await;
+    let mut app = ControlIpcClient::connect(service.dir.path()).await.unwrap();
+    let ServiceMessage::Snapshot { camera_monitor, .. } = heard(&mut app).await else {
+        panic!("no snapshot");
+    };
+    assert_eq!(camera_monitor, Some(false));
+    for allowed in [true, false] {
+        let message = AppMessage::AllowCameraMonitor { allowed };
+        app.send(&message).await.unwrap();
+        eventually(|| service.host.is_camera_monitor_allowed() == allowed).await;
     }
 }

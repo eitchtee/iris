@@ -108,6 +108,7 @@ fun DevicesScreen(model: IrisViewModel, onUpdate: () -> Unit) {
                                 "Connect" to { model.connect(device) },
                                 "Rename" to { renaming = device },
                                 "Copy address" to { copy(device.address) },
+                                "Camera & Mic" to { model.monitor(device) },
                                 if (device.macAddresses.isEmpty()) null else "Wake (WoL)" to { wake(device) },
                                 "Remove" to { model.remove(device) },
                             ),

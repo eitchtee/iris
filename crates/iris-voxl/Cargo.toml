@@ -42,6 +42,8 @@ futures-util = { version = "0.3", default-features = false, features = [
 	"sink",
 ] }
 png = "0.18"
+# JPEG for the pictures of webcams, in pure Rust.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 base64 = "0.22"
 getrandom = "0.3"
 # SIMD colour conversion in pure Rust, on a pool of threads that it keeps.
@@ -83,7 +85,12 @@ x11rb = { version = "0.13", features = [
 	"randr",
 ] }
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# The version that iris-decode uses.
+cpal = "0.18"
+
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"

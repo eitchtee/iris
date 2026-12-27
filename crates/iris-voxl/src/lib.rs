@@ -3,7 +3,7 @@
 //!
 //! Iris code should build on [`live_capture`], [`live_audio`], [`live_input`], [`encoder_trait`],
 //! [`displays`], [`follow`], [`mouse_grab`], [`cursor_shape`], [`clipboard`], [`gamepad`],
-//! [`privacy_screen`] and [`protected_windows`]; the other modules are voxl's own.
+//! [`privacy_screen`], [`camera`], [`host_mic`] and [`protected_windows`]; the other modules are voxl's own.
 
 // Upstream code that was private to voxl and never documented for callers.
 #![allow(
@@ -15,6 +15,7 @@
 pub mod access;
 #[cfg(all(target_os = "linux", feature = "opus-audio"))]
 pub mod audio;
+pub mod camera;
 #[cfg(target_os = "linux")]
 pub mod capture;
 pub mod clipboard;
@@ -37,6 +38,8 @@ pub mod follow;
 pub mod gamepad;
 pub mod help;
 pub mod host_actions;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod host_mic;
 pub mod hub;
 pub mod hw_encoder;
 #[cfg(target_os = "linux")]

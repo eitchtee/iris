@@ -1,9 +1,11 @@
 //! The app's client, host and file backends talking to each other on this machine.
 
+use std::any::Any;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use iris_app::backends::decoder::{self, hevc_decode_available};
 use iris_app::backends::files::HttpFiles;
 use iris_app::backends::host::{HostBridge, HostSettings};
@@ -19,7 +21,7 @@ use iris_host::{
 };
 use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
-use iris_proto::protocol::{Capabilities, DisplayInfo, MediaTransport, VideoCodec};
+use iris_proto::protocol::{CameraInfo, Capabilities, DisplayInfo, MediaTransport, VideoCodec};
 use iris_voxl::encoder_trait::hevc_encode_available;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::runtime::Handle;
@@ -54,6 +56,14 @@ macro_rules! until {
 }
 
 fn connect(port: u16, identity: &DeviceIdentity) -> (IrisClient, mpsc::Receiver<ClientEvent>) {
+    connect_for(port, identity, false)
+}
+
+fn connect_for(
+    port: u16,
+    identity: &DeviceIdentity,
+    camera_monitor: bool,
+) -> (IrisClient, mpsc::Receiver<ClientEvent>) {
     let (sender, events) = mpsc::channel(64);
     let options = ConnectOptions {
         addresses: vec![format!("127.0.0.1:{port}")],
@@ -61,6 +71,7 @@ fn connect(port: u16, identity: &DeviceIdentity) -> (IrisClient, mpsc::Receiver<
         device_name: "laptop".into(),
         pinned_cert: None,
         media_transport: MediaTransportPref::Auto,
+        camera_monitor,
     };
     (
         IrisClient::connect(&Handle::current(), options, sender),
@@ -341,6 +352,88 @@ async fn the_app_decides_for_the_service() {
     // The tablet's session goes with the service.
     service.abort();
     until!(host, HostEvent::SessionEnded(_) => ());
+}
+
+/// Has two cameras, which take one picture each time they are turned on, and a microphone.
+struct Cameras;
+
+impl HostBackend for Cameras {
+    fn displays(&self) -> Result<Vec<DisplayInfo>, String> {
+        Err("not for a camera monitor".into())
+    }
+
+    fn open_display(&self, _: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
+        Err("not for a camera monitor".into())
+    }
+
+    fn cameras(&self) -> Result<Vec<CameraInfo>, String> {
+        let camera = |id: &str| CameraInfo {
+            id: id.into(),
+            name: id.into(),
+            width: 0,
+            height: 0,
+        };
+        Ok(vec![camera("front"), camera("back")])
+    }
+
+    fn open_camera(
+        &self,
+        id: &str,
+        _: (u32, u32),
+        mut on_frame: Box<dyn FnMut(Bytes) + Send>,
+    ) -> Result<Box<dyn Any + Send>, String> {
+        on_frame(id.to_owned().into());
+        Ok(Box::new(on_frame))
+    }
+
+    fn open_host_mic(
+        &self,
+        mut on_pcm: Box<dyn FnMut(Bytes) + Send>,
+    ) -> Result<Box<dyn Any + Send>, String> {
+        on_pcm(Bytes::from_static(b"sound"));
+        Ok(Box::new(on_pcm))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_monitor_gets_cameras_and_microphone_only_while_the_host_allows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = DeviceIdentity::generate();
+    let host = share(dir.path(), &laptop, Arc::new(Cameras)).await;
+    let port = host.status().bind_addr.port();
+    let (_client, mut events) = connect_for(port, &laptop, true);
+    let why = until!(events, ClientEvent::Disconnected(why) => why);
+    assert_eq!(why, ClientError::NoCameraMonitor.to_string());
+
+    host.allow_camera_monitor(true);
+    let (client, mut events) = connect_for(port, &laptop, true);
+    let cameras = until!(events, ClientEvent::Cameras(cameras) => cameras);
+    client.send(ClientCommand::SetCameraMonitor {
+        camera_ids: cameras.into_iter().map(|camera| camera.id).collect(),
+        listen_mic: true,
+    });
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        got.push(
+            until(
+                async || events.recv().await,
+                |event| match event {
+                    ClientEvent::CameraFrame { index, jpeg } => Some((Some(index), jpeg)),
+                    ClientEvent::HostMic(pcm) => Some((None, pcm)),
+                    _ => None,
+                },
+            )
+            .await,
+        );
+    }
+    got.sort();
+    let expected = [(None, "sound"), (Some(0), "front"), (Some(1), "back")];
+    assert_eq!(got, expected.map(|(index, data)| (index, data.into())));
+
+    // It must not try to come back.
+    host.allow_camera_monitor(false);
+    let why = until!(events, ClientEvent::Disconnected(why) => why);
+    assert!(why.contains("disabled on this host"), "{why}");
 }
 
 /// One grey display, encoded for real.

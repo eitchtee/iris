@@ -216,6 +216,17 @@ fn hand_over(
             }
             return Ok(());
         }
+        ClientEvent::CameraFrame { index, jpeg } => {
+            let jpeg = env.byte_array_from_slice(&jpeg)?;
+            let arguments = [JValue::Int(index.into()), JValue::Object(&jpeg)];
+            env.call_method(callback, "onCameraFrame", "(I[B)V", &arguments)?;
+            return Ok(());
+        }
+        ClientEvent::HostMic(pcm) => {
+            let pcm = env.byte_array_from_slice(&pcm)?;
+            env.call_method(callback, "onHostMic", "([B)V", &[JValue::Object(&pcm)])?;
+            return Ok(());
+        }
         ClientEvent::ClipboardUpdate(update) => {
             let content = lock(&shared.clipboard).remote(update);
             content.map(Event::clipboard)

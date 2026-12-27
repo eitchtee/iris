@@ -30,6 +30,8 @@ Added:
 - `src/follow.rs`: which display has the cursor and the active window, and when to follow them.
 - `src/live_input.rs`: injects input for both modes, on any display, and releases what is held.
 - `src/live_mic.rs`: plays a client's microphone without voxl's `Hub`, until it is dropped.
+- `src/camera.rs`: webcams as JPEG pictures, with Media Foundation and AVFoundation.
+- `src/host_mic.rs`: records the default microphone.
 - `src/gamepad.rs`: virtual Xbox 360 gamepads, through the ViGEmBus driver on Windows.
 - `src/win_desktop.rs`: which Windows desktop has the input, following it, and Ctrl+Alt+Del.
 - `src/cursor_shape.rs`: what the cursor looks like, and what to tell a client about it.

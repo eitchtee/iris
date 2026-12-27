@@ -2792,6 +2792,7 @@ fn connect(
         device_name: env.device_name.clone(),
         pinned_cert: target.pinned_cert,
         media_transport: env.store.load_host_prefs(&target.address).media_transport,
+        camera_monitor: false,
     };
     let decoder = env.decoder.clone();
     let client = IrisClient::connect(&env.runtime, options, events);

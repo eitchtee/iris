@@ -22,6 +22,8 @@ pub struct SessionConfig {
     /// Whether this device can decode HEVC.
     #[serde(default)]
     hevc: bool,
+    #[serde(default)]
+    camera_monitor: bool,
 }
 
 impl SessionConfig {
@@ -46,6 +48,7 @@ impl SessionConfig {
             pinned_cert,
             media_transport: self.media_transport,
             hevc: self.hevc,
+            camera_monitor: self.camera_monitor,
         })
     }
 }
@@ -117,6 +120,10 @@ enum Control {
         text: Option<String>,
         png_base64: Option<String>,
     },
+    SetCameraMonitor {
+        camera_ids: Vec<String>,
+        listen_mic: bool,
+    },
     RequestKeyframe,
     SendSas,
     WakeDisplay,
@@ -147,6 +154,13 @@ pub fn parse_control(json: &str) -> Result<Request, String> {
         Control::SetPrivacyScreen { enabled } => ClientCommand::SetPrivacyScreen(enabled),
         Control::SetHostAudioMute { muted } => ClientCommand::SetHostAudioMute(muted),
         Control::SetShowHostCursor { show } => ClientCommand::SetShowHostCursor(show),
+        Control::SetCameraMonitor {
+            camera_ids,
+            listen_mic,
+        } => ClientCommand::SetCameraMonitor {
+            camera_ids,
+            listen_mic,
+        },
         Control::RequestKeyframe => ClientCommand::RequestKeyframe,
         Control::SendSas => ClientCommand::SendSas,
         Control::WakeDisplay => ClientCommand::WakeDisplay,
@@ -163,7 +177,7 @@ pub fn parse_control(json: &str) -> Result<Request, String> {
     }))
 }
 
-/// Display details and cursor shapes look as they do on the wire.
+/// Display and camera details and cursor shapes look as they do on the wire.
 #[derive(Debug, Serialize)]
 #[serde(
     tag = "type",
@@ -221,6 +235,9 @@ pub enum Event {
         low_freq: u16,
         high_freq: u16,
     },
+    Cameras {
+        cameras: Vec<CameraInfo>,
+    },
     /// The link was lost, and `connected` follows once a retry succeeds.
     Error {
         attempt: u32,
@@ -261,6 +278,8 @@ impl SessionState {
         Some(match event {
             ClientEvent::VideoFrame(_)
             | ClientEvent::AudioPacket { .. }
+            | ClientEvent::CameraFrame { .. }
+            | ClientEvent::HostMic(_)
             | ClientEvent::ClipboardUpdate(_) => return None,
             ClientEvent::Pong { rtt_ms } => {
                 self.rtt_ms = Some(rtt_ms);
@@ -322,6 +341,7 @@ impl SessionState {
             }
             ClientEvent::DesktopStateChanged(state) => Event::DesktopState { state },
             ClientEvent::MouseGrabChanged(grabbed) => Event::MouseGrabChanged { grabbed },
+            ClientEvent::Cameras(cameras) => Event::Cameras { cameras },
             ClientEvent::CursorShape(shape) => Event::CursorShape { shape },
             ClientEvent::GamepadRumble {
                 index,
@@ -411,6 +431,13 @@ mod tests {
                 ClientCommand::SetShowHostCursor(false),
             ),
             (
+                json!({"type": "setCameraMonitor", "cameraIds": ["a"], "listenMic": true}),
+                ClientCommand::SetCameraMonitor {
+                    camera_ids: vec!["a".into()],
+                    listen_mic: true,
+                },
+            ),
+            (
                 json!({"type": "requestKeyframe"}),
                 ClientCommand::RequestKeyframe,
             ),
@@ -457,14 +484,14 @@ mod tests {
         let hex = "0a".repeat(32);
         let saved = json!({
             "addresses": addresses, "deviceName": "phone", "pinnedCert": hex,
-            "mediaTransport": "tcp", "hevc": true
+            "mediaTransport": "tcp", "hevc": true, "cameraMonitor": true
         });
         let saved = options(saved).unwrap();
         assert_eq!(saved.addresses, ["10.0.0.2:7890", "desk.ts.net:9000"]);
         assert_eq!(saved.pinned_cert, Some([10; 32]));
         assert_eq!(to_hex(&[10; 32]), hex);
         assert_eq!(saved.media_transport, MediaTransportPref::Tcp);
-        assert!(saved.hevc);
+        assert!(saved.hevc && saved.camera_monitor && !new.camera_monitor);
     }
 
     #[test]
@@ -516,6 +543,22 @@ mod tests {
         assert_eq!(
             json(SessionState::default().event(rumble)),
             json!({"type": "gamepadRumble", "index": 1, "lowFreq": 65535, "highFreq": 3})
+        );
+    }
+
+    #[test]
+    fn cameras_look_as_kotlin_expects_them() {
+        let camera = CameraInfo {
+            id: "a".into(),
+            name: "Webcam".into(),
+            width: 1280,
+            height: 720,
+        };
+        let cameras = ClientEvent::Cameras(vec![camera]);
+        let camera = json!({"id": "a", "name": "Webcam", "width": 1280, "height": 720});
+        assert_eq!(
+            json(SessionState::default().event(cameras)),
+            json!({"type": "cameras", "cameras": [camera]})
         );
     }
 

@@ -194,6 +194,8 @@ class SessionController(
                 val look = cursors.look(event.shape)
                 mutableState.update { it.copy(pointerLook = look) }
             }
+            // Only a camera monitor gets them.
+            is SessionEvent.Cameras -> {}
             is SessionEvent.GamepadRumble -> gamepads.rumble(event.index, event.lowFreq, event.highFreq)
             is SessionEvent.Error -> {
                 mutableState.update { it.copy(phase = Phase.Reconnecting) }

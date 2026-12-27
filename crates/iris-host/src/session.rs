@@ -45,7 +45,7 @@ use tokio::{
 
 use crate::{
     backend::Microphone,
-    clean_name, discovery, quic,
+    clean_name, discovery, monitor, quic,
     server::{Host, Live},
     ActiveSessionInfo, CapturedFrame, HostBackend, HostSessionEvent, PairingPrompt,
     SessionPermissions,
@@ -59,7 +59,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// Clients answer pings, so one that is silent for this long is gone.
 pub(crate) const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often displays, the desktop and the pairing are checked.
-const TICK: Duration = Duration::from_millis(500);
+pub(crate) const TICK: Duration = Duration::from_millis(500);
 /// How often the cursor and the active window are looked up while following them.
 const FOLLOW_TICK: Duration = Duration::from_millis(50);
 /// How often to look whether a game has grabbed the mouse.
@@ -84,10 +84,10 @@ const NOBODY_TO_ASK: &str =
     "Host is not accepting pairing requests right now — open Iris on the host to approve";
 
 /// What a client is told while sharing is off.
-const PAUSED: &str = "Sharing is paused on this host";
+pub(crate) const PAUSED: &str = "Sharing is paused on this host";
 
 /// Why a session ended, for the log.
-type Ended = String;
+pub(crate) type Ended = String;
 
 pub(crate) async fn run(host: Arc<Host>, mut socket: WebSocket) {
     let cancel = host.cancel.clone();
@@ -107,11 +107,16 @@ pub(crate) async fn run(host: Arc<Host>, mut socket: WebSocket) {
     let id = DeviceId::from_public_key(&client.public_key);
     let name = clean_name(&client.device_name);
     log::info!("{name} ({id}) connected");
-    let why = serve(host, socket, client).await;
+    let monitor = client.capabilities.contains(Capabilities::CAMERA_MONITOR);
+    let why = if monitor {
+        monitor::serve(host, socket, client).await
+    } else {
+        serve(host, socket, client).await
+    };
     log::info!("{name} ({id}) disconnected: {why}");
 }
 
-fn json(message: &ControlMessage) -> Result<String, Ended> {
+pub(crate) fn json(message: &ControlMessage) -> Result<String, Ended> {
     serde_json::to_string(message).map_err(|e| e.to_string())
 }
 
@@ -169,6 +174,11 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
             | Capabilities::TARGET_FPS
             | if host.quic {
                 Capabilities::QUIC_MEDIA
+            } else {
+                Capabilities::default()
+            }
+            | if *host.camera_monitor.borrow() {
+                Capabilities::CAMERA_MONITOR
             } else {
                 Capabilities::default()
             },
@@ -402,7 +412,7 @@ async fn copied(clipboard: &mut watch::Receiver<Option<ClipboardContent>>) -> Cl
 /// before video too, because gaps in it are heard.
 ///
 /// While there is a QUIC connection, it takes the sound and video. The WebSocket never waits for it.
-async fn write(
+pub(crate) async fn write(
     mut sink: SplitSink<WebSocket, Message>,
     mut out: mpsc::Receiver<Message>,
     mut audio: Option<mpsc::Receiver<BinaryFrame>>,
@@ -473,7 +483,7 @@ async fn write(
 
 /// How media gets to the client.
 #[derive(Clone, Default)]
-struct Route {
+pub(crate) struct Route {
     /// Carries it instead of the WebSocket.
     quic: Option<quinn::Connection>,
     /// The generation that goes this way first. Its keyframe must not take another way than the
@@ -556,14 +566,53 @@ impl Drop for Session {
             connection.close(0u32.into(), b"");
         }
         self.release_all();
-        // Still locked while unmuting, so that this can't undo what a new session asks for.
-        let mut live = self.host.live.lock();
-        live.retain(|l| l.session_id != self.id);
-        if live.is_empty() {
-            self.host.backend.set_audio_muted(false);
-        }
-        self.host.tell(HostSessionEvent::Disconnected(self.id));
+        unregister(&self.host, self.id);
     }
+}
+
+/// Lists a session as live and tells the host's user. Returns its ID and its token.
+pub(crate) fn register(
+    host: &Host,
+    client: &ClientHello,
+    permissions: watch::Sender<SessionPermissions>,
+    media: mpsc::Sender<quinn::Connection>,
+    camera_monitor: bool,
+) -> (u64, String) {
+    // Not by host, so that a late request can't hit a session of the next one.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let trusted = host.trust.list_trusted();
+    let trusted = trusted
+        .into_iter()
+        .find(|c| c.public_key() == Some(client.public_key));
+    let info = ActiveSessionInfo {
+        session_id: id,
+        device_id: DeviceId::from_public_key(&client.public_key).to_string(),
+        device_name: trusted.map_or_else(|| clean_name(&client.device_name), |c| c.label),
+        permissions: *permissions.borrow(),
+        camera_monitor,
+    };
+    let token = BASE64_URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    host.live.lock().push(Live {
+        session_id: id,
+        public_key: client.public_key,
+        permissions,
+        token_hash: content_sha256(token.as_bytes()),
+        media,
+        display_id: None,
+    });
+    host.tell(HostSessionEvent::Connected(info));
+    (id, token)
+}
+
+pub(crate) fn unregister(host: &Host, id: u64) {
+    // Still locked while unmuting, so that this can't undo what a new session asks for.
+    let mut live = host.live.lock();
+    live.retain(|l| l.session_id != id);
+    if live.is_empty() {
+        host.backend.set_audio_muted(false);
+    }
+    host.tell(HostSessionEvent::Disconnected(id));
 }
 
 impl Session {
@@ -576,30 +625,8 @@ impl Session {
         permissions: watch::Sender<SessionPermissions>,
         media: mpsc::Sender<quinn::Connection>,
     ) -> Self {
-        // Not by host, so that a late request can't hit a session of the next one.
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let allowed = permissions.subscribe();
-        let trusted = host.trust.list_trusted();
-        let trusted = trusted
-            .into_iter()
-            .find(|c| c.public_key() == Some(client.public_key));
-        let info = ActiveSessionInfo {
-            session_id: id,
-            device_id: DeviceId::from_public_key(&client.public_key).to_string(),
-            device_name: trusted.map_or_else(|| clean_name(&client.device_name), |c| c.label),
-            permissions: *allowed.borrow(),
-        };
-        let token = BASE64_URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        host.live.lock().push(Live {
-            session_id: id,
-            public_key: client.public_key,
-            permissions,
-            token_hash: content_sha256(token.as_bytes()),
-            media,
-            display_id: None,
-        });
-        host.tell(HostSessionEvent::Connected(info));
+        let (id, token) = register(&host, &client, permissions, media, false);
         Self {
             id,
             host,
@@ -960,7 +987,9 @@ impl Session {
                     BinaryFrame::Mic { data } => self.play_mic(&data),
                     BinaryFrame::GamepadRumble { .. }
                     | BinaryFrame::Video { .. }
-                    | BinaryFrame::Audio { .. } => {}
+                    | BinaryFrame::Audio { .. }
+                    | BinaryFrame::CameraFrame { .. }
+                    | BinaryFrame::HostMic { .. } => {}
                 }
                 Ok(())
             }

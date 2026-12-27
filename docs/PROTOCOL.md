@@ -31,6 +31,7 @@ from the two peers cannot be compared directly.
 | Audio | `set_host_audio_mute` | | |
 | Secure desktop | `send_sas`, `wake_display` | `desktop_state_changed` | |
 | Telemetry | `ping` | `pong`, `stream_stats` | |
+| [Cameras](#camera-and-microphone-monitor) | `start_camera_monitor`, `set_camera_monitor` | `cameras`, `error` | |
 
 ## Handshake and pairing
 
@@ -130,6 +131,7 @@ Unknown bits are ignored.
 | 21 | `MATCH_RESOLUTION` (see [Matching the client's resolution](#matching-the-clients-resolution)) |
 | 22 | `MIC` (see [Microphone](#microphone)) |
 | 23 | `MIC_VIRTUAL_DEVICE` (see [Microphone](#microphone)) |
+| 24 | `CAMERA_MONITOR` (see [Camera and microphone monitor](#camera-and-microphone-monitor)) |
 
 ## Binary frames
 
@@ -145,6 +147,8 @@ WebSocket message, QUIC stream or datagram.
 | `0x05` | Raw key | `hid_usage: u16`, `down: u8` (0 or 1) |
 | `0x06` | [Gamepad](#gamepads), client → host | `index: u8`, `buttons: u16`, `left_trigger: u8`, `right_trigger: u8`, `lx: i16`, `ly: i16`, `rx: i16`, `ry: i16` |
 | `0x07` | [Gamepad rumble](#gamepads), host → client | `index: u8`, `low_freq: u16`, `high_freq: u16` |
+| `0x09` | [Camera picture](#camera-and-microphone-monitor), host → client | `index: u8`, JPEG: rest |
+| `0x0A` | [Host microphone](#camera-and-microphone-monitor), host → client | PCM: rest |
 
 Video flag bit 0 marks a keyframe. Bit 1 marks HEVC; without it, the frame is H.264. The other bits
 must be zero.
@@ -451,6 +455,41 @@ Voicemeeter and the like on Windows, and BlackHole, Loopback, VB-Cable or Soundf
 one the host plays nothing.
 
 Clients start every session with the microphone off, and turn it off when the connection is lost.
+
+## Camera and microphone monitor
+
+A client can watch all of the host's webcams and listen to its microphone, on a connection that is only
+for that. The host's user has to allow it first, and it is off by default. Hosts set `CAMERA_MONITOR`
+only while it is allowed.
+
+1. The client sets `CAMERA_MONITOR` in the `capabilities` of its `client_hello`, and no other bit. **It
+   must leave the bit out of all other connections**, because it makes this one a monitor from the start:
+   the host sends no displays, video, sound or clipboard, ignores input, and shows its user that this
+   session has the cameras and the microphone. `accepted` has no `session_token`, so there is no QUIC
+   and no file transfer.
+2. If `server_hello` lacks the bit, the client gives up. Older hosts would take it for a normal session
+   and hang up at the next step.
+3. The client sends `start_camera_monitor`. The host answers with `cameras`, a list of objects with an
+   `id`, a `name`, and the `width` and `height` of the largest picture that the camera takes, or 0 if
+   that is not known. Listing them turns none of them on. The list is empty if there are none.
+4. `set_camera_monitor` has `camera_ids`, a list of all cameras to send from now on, and a boolean
+   `listen_mic`. The host turns on what is new and turns off the rest. IDs it doesn't know are ignored.
+   Clients send it whenever the user changes something.
+
+Each camera frame `0x09` is a whole JPEG picture. `index` is the place of the camera in `cameras`, from 0.
+The host sends about 15 of them a second for each camera, of up to 1280x720 pixels if there is only one
+and up to 640x480 if there are more. It leaves pictures out when the connection is slow.
+
+Frame `0x0A` has 20 ms of the host's default microphone, in the format of the
+[client's microphone](#microphone): 48 kHz, mono, `i16`, **little-endian**, 1920 bytes. It comes over the
+WebSocket like the rest.
+
+If the host's user doesn't allow it, or no longer does, the host answers `error`, with a `message` for the
+client's user, and ends the session. Clients then don't reconnect by themselves. The host turns off its
+cameras and its microphone as soon as the session ends, for whatever reason. Turning off sound for the
+session turns off only the microphone.
+
+In any other session, the host ignores `start_camera_monitor` and `set_camera_monitor`.
 
 ## Clipboard
 

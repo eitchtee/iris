@@ -37,11 +37,13 @@ private enum class Screen(val label: String, @param:DrawableRes val icon: Int) {
 @Composable
 fun IrisApp(model: IrisViewModel, compact: Boolean) = IrisTheme {
     val session by model.session.collectAsStateWithLifecycle()
+    val monitor by model.monitor.collectAsStateWithLifecycle()
     val current = session
-    if (current != null) {
-        SessionScreen(model, current)
-    } else {
-        Home(model, compact)
+    val watched = monitor
+    when {
+        current != null -> SessionScreen(model, current)
+        watched != null -> CameraMonitorScreen(model, watched)
+        else -> Home(model, compact)
     }
 }
 

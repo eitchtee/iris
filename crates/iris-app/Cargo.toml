@@ -15,8 +15,6 @@ opus-audio = ["iris-decode/opus-audio"]
 [dependencies]
 arboard = "3"
 bytes.workspace = true
-# The version that iris-decode uses.
-cpal = "0.18"
 dirs = "6"
 form_urlencoded = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
@@ -27,11 +25,12 @@ gpui_platform = { version = "0.3", features = ["font-kit"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 iris-decode = { path = "../iris-decode" }
 iris-host = { path = "../iris-host" }
 iris-input-capture = { path = "../iris-input-capture" }
 iris-proto = { path = "../iris-proto" }
+iris-voxl = { path = "../iris-voxl" }
 jiff = "0.2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
 raw-window-handle = "0.6"
@@ -69,5 +68,4 @@ winresource = "0.1"
 
 [dev-dependencies]
 gpui = { version = "0.3", features = ["test-support"] }
-iris-voxl = { path = "../iris-voxl" }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
