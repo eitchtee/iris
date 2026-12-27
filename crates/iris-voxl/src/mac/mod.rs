@@ -203,6 +203,24 @@ pub fn wake_display() {
     }
 }
 
+/// Whether the lock screen covers this session.
+pub(crate) fn screen_locked() -> bool {
+    let key = objc2_core_foundation::CFString::from_static_str("CGSSessionScreenIsLocked");
+    unsafe {
+        let session = CGSessionCopyCurrentDictionary();
+        if session.is_null() {
+            return false;
+        }
+        // Only there while locked. CFBoolean and CFNumber are both NSNumbers.
+        let locked = CFDictionaryGetValue(session, &*key as *const _ as CFStringRef)
+            .cast::<objc2_foundation::NSNumber>()
+            .as_ref()
+            .is_some_and(|locked| locked.boolValue());
+        CFRelease(session);
+        locked
+    }
+}
+
 pub fn active_displays() -> Vec<u32> {
     let mut ids = [0u32; 16];
     let mut n = 0u32;

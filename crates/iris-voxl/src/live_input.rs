@@ -379,6 +379,39 @@ impl Steps {
     }
 }
 
+/// The macOS keycode that types a character on a US keyboard, and whether it needs Shift.
+#[cfg(any(target_os = "macos", test))]
+fn us_keycode_with_shift(c: char) -> Option<(u16, bool)> {
+    const PLAIN: &[u8] = b"1234567890-=[]\\;'`,./";
+    const SHIFTED: &str = "!@#$%^&*()_+{}|:\"~<>?";
+    let (key, shift) = match SHIFTED.find(c) {
+        Some(i) => (PLAIN[i], true),
+        None => (
+            u8::try_from(c).ok()?.to_ascii_lowercase(),
+            c.is_ascii_uppercase(),
+        ),
+    };
+    let usage = match key {
+        b'a'..=b'z' => HidUsage(HidUsage::A.0 + u16::from(key - b'a')),
+        b'1'..=b'9' => HidUsage(HidUsage::DIGIT_1.0 + u16::from(key - b'1')),
+        b'0' => HidUsage::DIGIT_0,
+        b' ' => HidUsage::SPACE,
+        b'-' => HidUsage::MINUS,
+        b'=' => HidUsage::EQUAL,
+        b'[' => HidUsage::LEFT_BRACKET,
+        b']' => HidUsage::RIGHT_BRACKET,
+        b'\\' => HidUsage::BACKSLASH,
+        b';' => HidUsage::SEMICOLON,
+        b'\'' => HidUsage::QUOTE,
+        b'`' => HidUsage::GRAVE,
+        b',' => HidUsage::COMMA,
+        b'.' => HidUsage::PERIOD,
+        b'/' => HidUsage::SLASH,
+        _ => return None,
+    };
+    Some((iris_proto::hid::hid_to_macos_keycode(usage)?, shift))
+}
+
 /// The flags that macOS expects on every event while modifier keys are held.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
@@ -641,8 +674,8 @@ mod platform {
         last_press: Option<(Instant, CGPoint, MouseButton)>,
         clicks: i64,
         scroll: (Steps, Steps),
-        /// Keycodes by character, and when they were looked up.
-        layout: HashMap<char, u16>,
+        /// Keycode, Shift and Option by character, and when they were looked up.
+        layout: HashMap<char, (u16, bool, bool)>,
         layout_read: Option<Instant>,
     }
 
@@ -720,8 +753,8 @@ mod platform {
             }
         }
 
-        /// The key that types a character, for shortcuts.
-        fn key_for(&mut self, c: char) -> Option<u16> {
+        /// The key that types a character, and whether it needs Shift and Option.
+        fn key_for(&mut self, c: char) -> Option<(u16, bool, bool)> {
             // Again from time to time, because the layout can be switched.
             if self
                 .layout_read
@@ -734,11 +767,18 @@ mod platform {
                     let _ = sender.send(unsafe { read_layout() });
                 });
                 if let Ok(Some(layout)) = layout.recv_timeout(Duration::from_millis(100)) {
-                    self.layout = layout.into_iter().map(|(c, key)| (c, key.0)).collect();
+                    self.layout = layout;
                 }
                 self.layout_read = Some(Instant::now());
             }
-            self.layout.get(&c).copied().or_else(|| us_keycode(c))
+            if let Some(&key) = self.layout.get(&c) {
+                return Some(key);
+            }
+            // On a Latin layout that lacks the character, the US key would type another one.
+            if self.layout.contains_key(&'a') {
+                return None;
+            }
+            us_keycode_with_shift(c).map(|(keycode, shift)| (keycode, shift, false))
         }
     }
 
@@ -842,7 +882,7 @@ mod platform {
                 None => modifier(keysym)
                     .map(|(keycode, _)| keycode)
                     .or_else(|| named(keysym))
-                    .or_else(|| self.key_for(c.filter(|_| shortcut)?)),
+                    .or_else(|| Some(self.key_for(c.filter(|_| shortcut)?)?.0)),
             };
             if let Some(keycode) = keycode {
                 self.keys.insert(keysym, keycode);
@@ -853,17 +893,28 @@ mod platform {
         }
 
         fn text(&mut self, text: &str) {
+            // The lock screen's password field ignores Unicode strings and takes only real keys.
+            let locked = crate::mac::screen_locked();
             for c in text.chars() {
+                let key = if locked { self.key_for(c) } else { None };
+                let (keycode, shift, option) = key.unwrap_or_default();
+                // The character decides these, not the modifiers that are held.
+                let flags = [(shift, 0x38), (option, 0x3A)]
+                    .into_iter()
+                    .filter_map(|(on, modifier)| MacModifiers::flag(modifier).filter(|_| on))
+                    .fold(0, |all, flag| all | flag);
                 let mut units = [0; 2];
                 let units = c.encode_utf16(&mut units);
                 for down in [true, false] {
                     unsafe {
-                        let e = CGEventCreateKeyboardEvent(null_mut(), 0, down);
+                        let e = CGEventCreateKeyboardEvent(null_mut(), keycode, down);
                         if e.is_null() {
                             return;
                         }
-                        CGEventKeyboardSetUnicodeString(e, units.len(), units.as_ptr());
-                        post(e, 0);
+                        if key.is_none() {
+                            CGEventKeyboardSetUnicodeString(e, units.len(), units.as_ptr());
+                        }
+                        post(e, flags);
                     }
                 }
             }
@@ -911,18 +962,6 @@ mod platform {
             x: to.x.min(origin.x + size.width - 1.0).max(origin.x),
             y: to.y.min(origin.y + size.height - 1.0).max(origin.y),
         }
-    }
-
-    /// Where the letters and digits are on a US keyboard, for when the layout is unknown or has
-    /// no Latin letters.
-    fn us_keycode(c: char) -> Option<u16> {
-        let usage = match c.to_ascii_lowercase() {
-            c @ 'a'..='z' => HidUsage::A.0 + (c as u16 - 'a' as u16),
-            '0' => HidUsage::DIGIT_0.0,
-            c @ '1'..='9' => HidUsage::DIGIT_1.0 + (c as u16 - '1' as u16),
-            _ => return None,
-        };
-        hid_to_macos_keycode(HidUsage(usage))
     }
 }
 
@@ -1202,6 +1241,71 @@ mod tests {
         assert_eq!(steps.add(0.0), 0);
         assert_eq!(steps.add(-0.6), -1);
         assert_eq!(steps.add(1.0), 1);
+    }
+
+    /// Against the `kVK_ANSI_*` codes of Carbon's Events.h.
+    #[test]
+    fn us_characters_have_their_macos_keys() {
+        for (keycode, plain, shifted) in [
+            (0x00, 'a', 'A'),
+            (0x0B, 'b', 'B'),
+            (0x08, 'c', 'C'),
+            (0x02, 'd', 'D'),
+            (0x0E, 'e', 'E'),
+            (0x03, 'f', 'F'),
+            (0x05, 'g', 'G'),
+            (0x04, 'h', 'H'),
+            (0x22, 'i', 'I'),
+            (0x26, 'j', 'J'),
+            (0x28, 'k', 'K'),
+            (0x25, 'l', 'L'),
+            (0x2E, 'm', 'M'),
+            (0x2D, 'n', 'N'),
+            (0x1F, 'o', 'O'),
+            (0x23, 'p', 'P'),
+            (0x0C, 'q', 'Q'),
+            (0x0F, 'r', 'R'),
+            (0x01, 's', 'S'),
+            (0x11, 't', 'T'),
+            (0x20, 'u', 'U'),
+            (0x09, 'v', 'V'),
+            (0x0D, 'w', 'W'),
+            (0x07, 'x', 'X'),
+            (0x10, 'y', 'Y'),
+            (0x06, 'z', 'Z'),
+            (0x12, '1', '!'),
+            (0x13, '2', '@'),
+            (0x14, '3', '#'),
+            (0x15, '4', '$'),
+            (0x17, '5', '%'),
+            (0x16, '6', '^'),
+            (0x1A, '7', '&'),
+            (0x1C, '8', '*'),
+            (0x19, '9', '('),
+            (0x1D, '0', ')'),
+            (0x1B, '-', '_'),
+            (0x18, '=', '+'),
+            (0x21, '[', '{'),
+            (0x1E, ']', '}'),
+            (0x2A, '\\', '|'),
+            (0x29, ';', ':'),
+            (0x27, '\'', '"'),
+            (0x32, '`', '~'),
+            (0x2B, ',', '<'),
+            (0x2F, '.', '>'),
+            (0x2C, '/', '?'),
+        ] {
+            let found = [plain, shifted].map(us_keycode_with_shift);
+            assert_eq!(found, [Some((keycode, false)), Some((keycode, true))]);
+        }
+        assert_eq!(us_keycode_with_shift(' '), Some((0x31, false)));
+    }
+
+    #[test]
+    fn other_characters_have_no_us_key() {
+        for c in ['ç', 'Á', '€', 'я', '\u{a0}', '🔑', '\n', '\t', '\0', '\x7f'] {
+            assert_eq!(us_keycode_with_shift(c), None, "{c:?}");
+        }
     }
 
     #[test]

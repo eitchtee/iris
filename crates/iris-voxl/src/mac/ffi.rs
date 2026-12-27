@@ -110,6 +110,7 @@ extern "C" {
 
     pub fn CGRectMakeWithDictionaryRepresentation(d: CFDictionaryRef, rect: *mut CGRect) -> bool;
 
+    pub fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
     pub fn CGPreflightScreenCaptureAccess() -> bool;
     pub fn CGRequestScreenCaptureAccess() -> bool;
 
