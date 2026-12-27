@@ -56,7 +56,7 @@ trait Displays {
     fn current(&self, id: &str) -> Option<Self::Mode>;
     /// Those that can replace `current`.
     fn modes(&self, id: &str, current: &Self::Mode) -> Vec<Self::Mode>;
-    /// Until the user signs out at the latest, and never in the user's settings.
+    /// Until this process ends at the latest, even if it crashes, and never in the user's settings.
     fn set(&self, id: &str, mode: &Self::Mode) -> Result<(), String>;
 }
 
@@ -182,7 +182,7 @@ mod platform {
     use windows::{
         core::PCWSTR,
         Win32::Graphics::Gdi::{
-            ChangeDisplaySettingsExW, EnumDisplaySettingsExW, CDS_TYPE, DEVMODEW,
+            ChangeDisplaySettingsExW, EnumDisplaySettingsExW, CDS_FULLSCREEN, DEVMODEW,
             DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_INTERLACED,
             DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
             ENUM_DISPLAY_SETTINGS_MODE,
@@ -248,8 +248,8 @@ mod platform {
             let change = || {
                 follow_input_desktop();
                 let _dpi = PhysicalPixels::enter();
-                // No flags: a change until the user signs out, which isn't saved.
-                let flags = CDS_TYPE(0);
+                // Not saved, and Windows undoes it when this process ends.
+                let flags = CDS_FULLSCREEN;
                 let device = PCWSTR(device.as_ptr());
                 unsafe { ChangeDisplaySettingsExW(device, Some(mode), None, flags, None) }
             };
@@ -372,8 +372,8 @@ mod platform {
                     CGCancelDisplayConfiguration(config);
                     return Err(format!("CGConfigureDisplayWithDisplayMode: {e}"));
                 }
-                // Not saved, and over when the user logs out.
-                let e = CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
+                // Not saved, and macOS undoes it when this process ends.
+                let e = CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly);
                 if e != 0 {
                     return Err(format!("CGCompleteDisplayConfiguration: {e}"));
                 }

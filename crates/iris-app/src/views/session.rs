@@ -1550,9 +1550,12 @@ impl SessionView {
         })
     }
 
-    /// Whether files can be uploaded to the host now.
+    /// Whether files dropped on the screen are uploaded to the host now.
     fn takes_files(&self) -> bool {
-        self.is_live() && self.env.files.is_some() && self.file_session.is_some()
+        self.is_live()
+            && !self.hud.view_only
+            && self.env.files.is_some()
+            && self.file_session.is_some()
     }
 
     /// Shows only while files are dragged over the screen, all of which it covers.
@@ -3587,6 +3590,14 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("drop-overlay").is_none());
         assert_eq!(asked(), []);
+
+        view.update_in(cx, |view, window, cx| view.toggle_view_only(window, cx));
+        let submit = drag_to(cx, 100.);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("drop-overlay").is_none());
+        cx.simulate_event(submit);
+        assert_eq!(asked(), []);
+        view.update_in(cx, |view, window, cx| view.toggle_view_only(window, cx));
 
         view.update_in(cx, |view, window, cx| view.toggle_files(window, cx));
         // The slide-in animation follows the real clock, so the drawer may not be at x = 700 yet.
