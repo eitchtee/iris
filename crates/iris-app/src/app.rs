@@ -44,11 +44,12 @@ struct Running(Entity<IrisApp>);
 
 impl Global for Running {}
 
-/// Opens the main window, unless `minimized` leaves that to the tray, and runs until the user
-/// quits, which closing every window does too unless the app stays in the tray.
+/// Opens the main window, unless `minimized` or the settings leave that to the tray, and runs until
+/// the user quits, which closing every window does too unless the app stays in the tray.
 ///
 /// A host backend must use the identity from the same `store`: the UI shows its device ID.
 pub fn run(store: Store, runtime: Handle, integrations: Integrations, minimized: bool) {
+    let minimized = minimized || starts_minimized(&store);
     let mut application = gpui_platform::application()
         .with_assets(IrisAssets)
         .with_quit_mode(QuitMode::Explicit);
@@ -107,6 +108,12 @@ pub fn run(store: Store, runtime: Handle, integrations: Integrations, minimized:
             }
         }
     });
+}
+
+fn starts_minimized(store: &Store) -> bool {
+    store
+        .load_config()
+        .is_ok_and(|config| config.start_minimized)
 }
 
 fn bind_actions(cx: &mut App) {
@@ -1223,6 +1230,32 @@ mod tests {
         // From here on, the setting decides.
         dispatch(CloseWindow, main, cx);
         assert!(app.read_with(cx, |app, _| app.quitting));
+    }
+
+    #[gpui::test]
+    fn the_setting_starts_the_app_in_the_tray(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        assert!(!starts_minimized(&store));
+        store
+            .update_config(|config| config.start_minimized = true)
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let app = load_app(store.clone(), Integrations::default(), handle, cx);
+        let (commands, received) = mpsc::unbounded_channel();
+        app.update(cx, |app, cx| {
+            app.show_tray(Box::new(|_| {}), received, cx);
+            app.start(starts_minimized(&store), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+
+        commands.send(Command::Open).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), [main_window(&app, cx).unwrap()]);
     }
 
     #[gpui::test]

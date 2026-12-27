@@ -165,7 +165,23 @@ impl Launch {
     }
 
     pub fn start(&self) -> io::Result<()> {
-        Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+
+            // Hides the console of the installer's helper. Windows ignores it for apps like Iris.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+
+            // If Iris started on login, launchd ends whatever is left in its process group.
+            command.process_group(0);
+        }
+        command
             .args(&self.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -394,6 +410,23 @@ fn message(error: impl ToString) -> String {
     error.to_string()
 }
 
+/// Opens `bundle` once the process `old` has ended, because macOS may otherwise bring that one to
+/// the front, or refuse.
+#[cfg(any(target_os = "macos", test))]
+fn open_after(old: u32, bundle: &Path) -> Launch {
+    const SCRIPT: &str = r#"i=0
+while kill -0 "$1" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+exec /usr/bin/open -n "$2""#;
+    let args = [
+        "-c".into(),
+        SCRIPT.into(),
+        "iris-update".into(),
+        old.to_string().into(),
+        bundle.into(),
+    ];
+    Launch::new("/bin/sh", args)
+}
+
 #[cfg(windows)]
 mod platform {
     use std::path::{Path, PathBuf};
@@ -431,13 +464,45 @@ mod platform {
 
     pub fn install(exe: &Path, folder: TempDir, file: &Path) -> Result<Launch, String> {
         if file.extension().is_some_and(|extension| extension == "msi") {
-            // shortcut: the installer stays in the temporary folder, delete it on the next start
-            // if that takes too much space.
+            let launch = install_and_open(std::process::id(), file, exe)?;
+            // The helper removes it.
             let _ = folder.keep();
-            return Ok(Launch::new("msiexec.exe", ["/i".into(), file.into()]));
+            return Ok(launch);
         }
         swap(exe, |to| std::fs::copy(file, to).map(drop).map_err(message))?;
         Ok(Launch::new(exe, []))
+    }
+
+    /// Runs the installer once the process `old` has ended and freed `exe`, removes the installer
+    /// with its folder, and opens `exe` if it was installed.
+    pub(super) fn install_and_open(old: u32, msi: &Path, exe: &Path) -> Result<Launch, String> {
+        let folder = quoted(msi.parent().ok_or("The installer has no folder")?)?;
+        let arguments = quoted(format!("/i \"{}\"", msi.display()).as_ref())?;
+        let exe = quoted(exe)?;
+        // 3010 is success too, but some file waits for a restart of Windows.
+        let script = format!(
+            "Wait-Process -Id {old} -Timeout 30 -ErrorAction SilentlyContinue; \
+             $installer = Start-Process msiexec.exe -ArgumentList {arguments} -Wait -PassThru; \
+             Remove-Item -LiteralPath {folder} -Recurse -Force -ErrorAction SilentlyContinue; \
+             if ($installer.ExitCode -in 0, 3010) {{ Start-Process -FilePath {exe} }}"
+        );
+        let options = ["-NoProfile", "-NonInteractive", "-Command"].map(Into::into);
+        let args = options.into_iter().chain([script.into()]);
+        Ok(Launch::new("powershell.exe", args))
+    }
+
+    /// As text that PowerShell takes literally. It ends such text at curly quotes too.
+    fn quoted(path: &Path) -> Result<String, String> {
+        let path = path.to_str().ok_or("The path is not valid Unicode")?;
+        let mut text = String::from("'");
+        for c in path.chars() {
+            if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                text.push(c);
+            }
+            text.push(c);
+        }
+        text.push('\'');
+        Ok(text)
     }
 }
 
@@ -448,7 +513,7 @@ mod platform {
 
     use tempfile::TempDir;
 
-    use super::{message, old_path, remove, swap, Launch};
+    use super::{message, old_path, open_after, remove, swap, Launch};
 
     pub fn asset_name(_: &Path) -> Option<&'static str> {
         cfg!(target_arch = "aarch64").then_some("Iris-macos-arm64.dmg")
@@ -493,7 +558,7 @@ mod platform {
                 .arg(&mount));
         }
         installed?;
-        Ok(Launch::new("/usr/bin/open", ["-n".into(), bundle.into()]))
+        Ok(open_after(std::process::id(), bundle))
     }
 
     fn replace(bundle: &Path, new: &Path) -> Result<(), String> {
@@ -763,6 +828,39 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn macs_open_the_new_app_after_the_old_one_ended() {
+        let bundle = Path::new("/Applications/My Apps/Iris.app");
+        let launch = open_after(42, bundle);
+        assert_eq!(launch.program, "/bin/sh");
+        let script = launch.args[1].to_str().unwrap();
+        let wait = script.find(r#"kill -0 "$1""#).unwrap();
+        let open = script.find(r#"/usr/bin/open -n "$2""#).unwrap();
+        assert!(wait < open);
+        // `$0` comes first.
+        assert_eq!(launch.args[3..], [OsString::from("42"), bundle.into()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_installer_is_removed_and_opens_the_app_if_it_succeeded() {
+        let msi = Path::new(r"C:\Users\Ana O'Neil\Temp\iris-update-x\Iris.msi");
+        let exe = Path::new(r"C:\Program Files\Iris\iris-app.exe");
+        let launch = platform::install_and_open(42, msi, exe).unwrap();
+        assert_eq!(launch.program, "powershell.exe");
+        let script = launch.args.last().unwrap().to_str().unwrap();
+        let steps: Vec<_> = script.split("; ").collect();
+        assert_eq!(
+            steps,
+            [
+                "Wait-Process -Id 42 -Timeout 30 -ErrorAction SilentlyContinue",
+                r#"$installer = Start-Process msiexec.exe -ArgumentList '/i "C:\Users\Ana O''Neil\Temp\iris-update-x\Iris.msi"' -Wait -PassThru"#,
+                r"Remove-Item -LiteralPath 'C:\Users\Ana O''Neil\Temp\iris-update-x' -Recurse -Force -ErrorAction SilentlyContinue",
+                r"if ($installer.ExitCode -in 0, 3010) { Start-Process -FilePath 'C:\Program Files\Iris\iris-app.exe' }",
+            ]
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_portable_app_is_replaced_and_an_installer_is_started() {
@@ -778,8 +876,8 @@ pub(crate) mod tests {
 
         let (folder, file) = download("Iris-windows-x86_64.msi");
         let launch = platform::install(&exe, folder, &file).unwrap();
-        let expected = Launch::new("msiexec.exe", ["/i".into(), file.clone().into()]);
-        assert_eq!(launch, expected);
+        let expected = platform::install_and_open(std::process::id(), &file, &exe);
+        assert_eq!(launch, expected.unwrap());
         assert!(file.exists());
         assert_eq!(fs::read(&exe).unwrap(), b"1");
 

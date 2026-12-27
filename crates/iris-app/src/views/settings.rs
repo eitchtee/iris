@@ -39,6 +39,7 @@ impl EventEmitter<UpdateReady> for SettingsView {}
 pub struct SettingsView {
     store: Store,
     close_to_tray: bool,
+    start_minimized: bool,
     start_on_login: bool,
     /// `autostart::set_enabled`, except in tests.
     set_autostart: fn(bool) -> Result<(), String>,
@@ -65,6 +66,7 @@ impl SettingsView {
         let config = store.load_config().unwrap_or_default();
         Self {
             close_to_tray: config.close_to_tray,
+            start_minimized: config.start_minimized,
             start_on_login: config.start_on_login,
             set_autostart: autostart::set_enabled,
             check_for_updates: config.check_for_updates,
@@ -182,6 +184,15 @@ impl SettingsView {
         // Stays in use even if it cannot be saved, as the toolbar's settings do.
         self.close_to_tray = on;
         let saved = self.store.update_config(|config| config.close_to_tray = on);
+        self.show_result(saved, cx);
+    }
+
+    fn toggle_start_minimized(&mut self, cx: &mut Context<Self>) {
+        let on = !self.start_minimized;
+        self.start_minimized = on;
+        let saved = self
+            .store
+            .update_config(|config| config.start_minimized = on);
         self.show_result(saved, cx);
     }
 
@@ -322,6 +333,14 @@ impl Render for SettingsView {
         )
         .debug_selector(|| "close-to-tray".into())
         .on_click(cx.listener(|this, _, _, cx| this.toggle_close_to_tray(cx)));
+        let minimized = switch_row(
+            "start-minimized",
+            false,
+            "Start minimized to tray",
+            self.start_minimized,
+        )
+        .debug_selector(|| "start-minimized".into())
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_start_minimized(cx)));
         let login = switch_row(
             "start-on-login",
             false,
@@ -332,7 +351,7 @@ impl Render for SettingsView {
         .on_click(cx.listener(|this, _, _, cx| this.toggle_start_on_login(cx)));
         ui::page("Settings")
             .children(self.error.clone().map(|error| notice(error, theme::DANGER)))
-            .child(ui::section("App").child(card().child(tray).child(login)))
+            .child(ui::section("App").child(card().child(tray).child(minimized).child(login)))
             .child(ui::section("Session toolbar").child(toolbar))
             .child(ui::section("Updates").child(updates))
     }
@@ -429,6 +448,11 @@ mod tests {
         for on in [false, true] {
             click("check-for-updates", cx);
             assert_eq!(store.load_config().unwrap().check_for_updates, on);
+        }
+
+        for on in [true, false] {
+            click("start-minimized", cx);
+            assert_eq!(store.load_config().unwrap().start_minimized, on);
         }
 
         for close_to_tray in [false, true] {

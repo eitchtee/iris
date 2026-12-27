@@ -75,6 +75,7 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | --- | --- |
 | **Discovery** | Finds hosts over mDNS and Tailscale, and tries a host's other addresses when one stops answering |
 | **Start on login** | Starts in the system tray or the menu bar |
+| **Start minimized to tray** | Does the same whenever you open Iris |
 | **Keep screen awake** | For each host, on your computer, the host or both |
 | **Updates** | Installs new versions from GitHub Releases, after checking their SHA-256 |
 
@@ -99,7 +100,7 @@ the file. Install newer versions the same way; the app does not update itself.
 
 ### Automatic updates
 
-Iris looks for a newer release when it starts, and **Settings** > **Updates** installs it. Turn off
+Iris looks for a newer release when it starts, and **Settings** > **Updates** installs it and opens Iris again. Turn off
 **Check for updates automatically** there to look only when you ask.
 
 ### Uninstalling on Windows
