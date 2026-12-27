@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -34,6 +33,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +57,7 @@ import com.iris.android.core.Capabilities
 import com.iris.android.core.DesktopState
 import com.iris.android.core.DisplayInfo
 import com.iris.android.data.TouchMode
+import com.iris.android.input.FN_KEYS
 import com.iris.android.input.SoftKeyboard
 import com.iris.android.session.SessionController
 import com.iris.android.session.SessionState
@@ -242,29 +243,45 @@ fun ModifierBar(session: SessionController, held: Set<SoftKeyboard.Modifier>, mo
 ) {
     val keyboard = session.softKeyboard
     val meta = if (session.isMac) "Cmd" else "Win"
-    Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(2.dp)) {
-        for ((label, key) in listOf(
-            "Ctrl" to SoftKeyboard.Modifier.CTRL,
-            "Alt" to SoftKeyboard.Modifier.ALT,
-            meta to SoftKeyboard.Modifier.META,
-        )) {
-            FilledTonalIconToggleButton(
-                checked = key in held,
-                onCheckedChange = { keyboard.toggle(key) },
-                shape = RoundedCornerShape(10.dp),
-                colors = toggleColors(),
-            ) { Text(label, style = MaterialTheme.typography.labelLarge) }
+    var fn by remember { mutableStateOf(false) }
+    Row {
+        // Each set of keys starts from its first one.
+        key(fn) {
+            Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()), Arrangement.spacedBy(2.dp)) {
+                if (!fn) Keys(listOf("Esc" to 0xFF1B, "Tab" to 0xFF09), keyboard)
+                for ((label, key) in listOf(
+                    "Ctrl" to SoftKeyboard.Modifier.CTRL,
+                    "Alt" to SoftKeyboard.Modifier.ALT,
+                    meta to SoftKeyboard.Modifier.META,
+                    "Shift" to SoftKeyboard.Modifier.SHIFT,
+                )) {
+                    BarToggle(label, key in held) { keyboard.toggle(key) }
+                }
+                Keys(if (fn) FN_KEYS else EDIT_KEYS, keyboard)
+            }
         }
-        for ((label, keySym) in KEYS) {
-            TextButton(
-                onClick = { keyboard.press(keySym) },
-                modifier = Modifier.width(42.dp),
-                contentPadding = PaddingValues(0.dp),
-            ) { Text(label, color = Palette.Text) }
-        }
+        // Outside of what scrolls, to stay in reach.
+        BarToggle("Fn", fn) { fn = !fn }
     }
 }
 
-private val KEYS = listOf(
-    "Esc" to 0xFF1B, "Tab" to 0xFF09, "←" to 0xFF51, "↓" to 0xFF54, "↑" to 0xFF52, "→" to 0xFF53,
-)
+private val EDIT_KEYS = listOf("Del" to 0xFFFF, "←" to 0xFF51, "↑" to 0xFF52, "↓" to 0xFF54, "→" to 0xFF53)
+
+@Composable
+private fun BarToggle(label: String, on: Boolean, onClick: () -> Unit) = FilledTonalIconToggleButton(
+    checked = on,
+    onCheckedChange = { onClick() },
+    shape = RoundedCornerShape(10.dp),
+    colors = toggleColors(),
+) { Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1) }
+
+@Composable
+private fun Keys(keys: List<Pair<String, Int>>, keyboard: SoftKeyboard) {
+    for ((label, keySym) in keys) {
+        TextButton(
+            onClick = { keyboard.press(keySym) },
+            modifier = Modifier.widthIn(min = 42.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp),
+        ) { Text(label, color = Palette.Text, maxLines = 1) }
+    }
+}

@@ -6,9 +6,14 @@ private const val BACKSPACE = 0xFF08
 private const val DELETE = 0xFFFF
 private const val RETURN = 0xFF0D
 
+/** What the bar shows instead of its usual keys while Fn is on, with keysyms. */
+val FN_KEYS = (1..12).map { "F$it" to 0xFFBD + it } + listOf(
+    "Home" to 0xFF50, "End" to 0xFF57, "PgUp" to 0xFF55, "PgDn" to 0xFF56, "Ins" to 0xFF63, "PrtSc" to 0xFF61,
+)
+
 /** Types what the on-screen keyboard makes, together with the keys of the bar above it. */
 class SoftKeyboard(private val out: RemoteInput, private val onModifiers: (Set<Modifier>) -> Unit) {
-    enum class Modifier(val keySym: Int) { CTRL(0xFFE3), ALT(0xFFE9), META(0xFFEB) }
+    enum class Modifier(val keySym: Int) { CTRL(0xFFE3), ALT(0xFFE9), META(0xFFEB), SHIFT(0xFFE1) }
 
     /** Held on the host until the next key, so that a click can come with them too. */
     private val modifiers = mutableSetOf<Modifier>()
@@ -63,16 +68,24 @@ class SoftKeyboard(private val out: RemoteInput, private val onModifiers: (Set<M
 
     private fun type(text: String) {
         if (text.isEmpty()) return
-        if (modifiers.isNotEmpty()) {
+        if (modifiers.any { it != Modifier.SHIFT }) {
             // Shortcuts are keys. Keyboards start sentences with capitals, which would add Shift.
             text.lowercase().codePoints().forEach { tap(charKeySym(it)) }
             releaseModifiers()
             return
         }
-        text.split('\n').forEachIndexed { index, line ->
+        // The host takes text as it is, also while Shift is held.
+        val typed = if (modifiers.isEmpty()) text else text.capitals()
+        typed.split('\n').forEachIndexed { index, line ->
             if (index > 0) tap(RETURN)
             if (line.isNotEmpty()) out.text(line)
         }
+        releaseModifiers()
+    }
+
+    /** Unlike `uppercase`, keeps the number of characters, which corrections count: ß stays ß. */
+    private fun String.capitals() = buildString {
+        this@capitals.codePoints().forEach { appendCodePoint(Character.toUpperCase(it)) }
     }
 
     private fun tap(keySym: Int) {

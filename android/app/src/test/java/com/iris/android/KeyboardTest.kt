@@ -1,6 +1,7 @@
 package com.iris.android
 
 import android.view.KeyEvent
+import com.iris.android.input.FN_KEYS
 import com.iris.android.input.HOST_KEYS
 import com.iris.android.input.KeyForwarder
 import com.iris.android.input.KeyStroke
@@ -108,6 +109,44 @@ class KeyboardTest {
         soft.toggle(Modifier.ALT)
         soft.toggle(Modifier.ALT)
         assertEquals(listOf("key ffe9 down", "key ffe9 up"), out.take())
+    }
+
+    @Test
+    fun `the Fn keys send the same as those of a real keyboard`() {
+        val codes = (1..12).associate { "F$it" to KeyEvent.KEYCODE_F1 + it - 1 } + mapOf(
+            "Home" to KeyEvent.KEYCODE_MOVE_HOME,
+            "End" to KeyEvent.KEYCODE_MOVE_END,
+            "PgUp" to KeyEvent.KEYCODE_PAGE_UP,
+            "PgDn" to KeyEvent.KEYCODE_PAGE_DOWN,
+            "Ins" to KeyEvent.KEYCODE_INSERT,
+            "PrtSc" to KeyEvent.KEYCODE_SYSRQ,
+        )
+        assertEquals(codes.mapValues { HOST_KEYS.getValue(it.value).keySym }, FN_KEYS.toMap())
+    }
+
+    @Test
+    fun `the Fn keys go with the held modifiers and let go of them`() {
+        val fn = FN_KEYS.toMap()
+        soft.toggle(Modifier.ALT)
+        soft.press(fn.getValue("F4"))
+        assertEquals(listOf("key ffe9 down", "key ffc1 down", "key ffc1 up", "key ffe9 up"), out.take())
+        assertTrue(held.isEmpty())
+        soft.toggle(Modifier.CTRL)
+        soft.toggle(Modifier.SHIFT)
+        soft.press(fn.getValue("Home"))
+        assertEquals(
+            listOf("key ffe3 down", "key ffe1 down", "key ff50 down", "key ff50 up", "key ffe3 up", "key ffe1 up"),
+            out.take(),
+        )
+    }
+
+    @Test
+    fun `Shift alone types one capital`() {
+        soft.toggle(Modifier.SHIFT)
+        soft.compose("a")
+        soft.compose("ab")
+        assertEquals(listOf("key ffe1 down", "text A", "key ffe1 up", "text b"), out.take())
+        assertTrue(held.isEmpty())
     }
 
     @Test

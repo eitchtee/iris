@@ -368,6 +368,10 @@ struct Steps(f64);
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 impl Steps {
     fn add(&mut self, amount: f64) -> i32 {
+        // What is left of the other direction would delay turning around.
+        if self.0 * amount < 0.0 {
+            self.0 = 0.0;
+        }
         self.0 += amount;
         let whole = self.0.trunc();
         self.0 -= whole;
@@ -520,9 +524,8 @@ mod platform {
         }
 
         fn scroll(&mut self, dx: f32, dy: f32) {
-            let notch = f64::from(WHEEL_DELTA);
-            let x = self.scroll.0.add(f64::from(dx) * notch);
-            let y = self.scroll.1.add(f64::from(dy) * notch);
+            let x = wheel_delta(&mut self.scroll.0, dx);
+            let y = wheel_delta(&mut self.scroll.1, dy);
             if y != 0 {
                 send(&[mouse_input(0, 0, y, MOUSEEVENTF_WHEEL)]);
             }
@@ -587,6 +590,11 @@ mod platform {
             flags |= KEYEVENTF_KEYUP;
         }
         Some(key_input(vk, scancode, flags))
+    }
+
+    /// Whole notches only: Windows Settings and many older apps drop anything smaller.
+    pub(super) fn wheel_delta(steps: &mut Steps, notches: f32) -> i32 {
+        steps.add(notches.into()) * WHEEL_DELTA as i32
     }
 
     /// The key to press for a keysym, and its extended flag. `None` for characters to type.
@@ -1184,7 +1192,16 @@ mod tests {
         let mut steps = Steps::default();
         let sent: Vec<i32> = (0..6).map(|_| steps.add(0.4)).collect();
         assert_eq!(sent, [0, 0, 1, 0, 1, 0]);
-        assert_eq!(steps.add(-3.0), -2);
+    }
+
+    #[test]
+    fn turning_around_drops_what_was_left() {
+        let mut steps = Steps::default();
+        assert_eq!(steps.add(0.9), 0);
+        assert_eq!(steps.add(-0.6), 0);
+        assert_eq!(steps.add(0.0), 0);
+        assert_eq!(steps.add(-0.6), -1);
+        assert_eq!(steps.add(1.0), 1);
     }
 
     #[test]
@@ -1255,7 +1272,7 @@ mod tests {
 
     #[cfg(windows)]
     mod windows {
-        use super::super::platform::{find_key, raw_key_input};
+        use super::super::platform::{find_key, raw_key_input, wheel_delta};
         use super::*;
         use crate::displays::{list_displays, PhysicalPixels};
         use ::windows::Win32::Foundation::POINT;
@@ -1300,6 +1317,15 @@ mod tests {
             assert_eq!(find_key('c' as u32, true), Some((VK_C, false)));
             assert_eq!(find_key('c' as u32, false), None);
             assert_eq!(find_key(0x0100_20ac, false), None);
+        }
+
+        #[test]
+        fn the_wheel_turns_by_whole_notches() {
+            let mut steps = Steps::default();
+            let sent = [0.4, 0.4, 0.4].map(|notches| wheel_delta(&mut steps, notches));
+            assert_eq!(sent, [0, 0, 120]);
+            assert!((steps.0 - 0.2).abs() < 1e-6);
+            assert_eq!(wheel_delta(&mut steps, -2.0), -240);
         }
 
         /// Moves the real pointer for a moment, and presses F24, which nothing uses.
