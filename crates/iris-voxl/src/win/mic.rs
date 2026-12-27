@@ -23,6 +23,16 @@ const LOOPBACK: &[&str] = &[
     "Virtual Audio",
 ];
 
+fn is_loopback(name: &str) -> bool {
+    LOOPBACK.iter().any(|l| name.contains(l))
+}
+
+/// Whether [`find_device`] finds one without a name.
+pub fn has_loopback() -> bool {
+    com_init();
+    render_devices().iter().any(|(d, _)| is_loopback(d))
+}
+
 /// The ID of the output device to play the microphone into: the one named (exactly
 /// or by prefix), else the first virtual cable found. None turns the mic off.
 pub fn find_device(name: Option<&str>) -> Option<String> {
@@ -33,9 +43,7 @@ pub fn find_device(name: Option<&str>) -> Option<String> {
             .iter()
             .find(|(d, _)| d == n)
             .or_else(|| devs.iter().find(|(d, _)| d.starts_with(n))),
-        None => devs
-            .iter()
-            .find(|(d, _)| LOOPBACK.iter().any(|l| d.contains(l))),
+        None => devs.iter().find(|(d, _)| is_loopback(d)),
     };
     match pick {
         Some((d, id)) => {

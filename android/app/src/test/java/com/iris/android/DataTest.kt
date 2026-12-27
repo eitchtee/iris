@@ -6,6 +6,7 @@ import com.iris.android.core.SessionControl
 import com.iris.android.core.SessionEvent
 import com.iris.android.core.VideoCodec
 import com.iris.android.core.json
+import com.iris.android.data.AUTO_FPS
 import com.iris.android.data.HostSessionPrefs
 import com.iris.android.data.NearbyHost
 import com.iris.android.data.SavedDevice
@@ -131,7 +132,7 @@ class DataTest {
         store.updateDevice("a") { it.copy(name = "Desk") }
         assertEquals("Desk", Store(folder.root).devices.value.value.single().name)
         assertEquals(1f, store.devices.value.value.single().prefs.pointerSensitivity)
-        assertEquals(60, store.devices.value.value.single().prefs.targetFps)
+        assertEquals(AUTO_FPS, store.devices.value.value.single().prefs.targetFps)
         assertFalse(store.devices.value.value.single().prefs.matchResolution)
         val prefs = HostSessionPrefs(pointerSensitivity = 2.5f, showStats = true, targetFps = 120, matchResolution = true)
         store.updateDevice("a") { it.copy(prefs = prefs) }

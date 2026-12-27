@@ -230,4 +230,5 @@ object Capabilities {
     const val PRIVACY_SCREEN = 1 shl 20
     const val MATCH_RESOLUTION = 1 shl 21
     const val MIC = 1 shl 22
+    const val MIC_VIRTUAL_DEVICE = 1 shl 23
 }

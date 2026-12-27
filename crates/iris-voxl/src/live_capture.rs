@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use iris_proto::protocol::{StreamQuality, DEFAULT_TARGET_FPS};
+use iris_proto::protocol::StreamQuality;
 #[cfg(any(target_os = "windows", test))]
 use parking_lot::Mutex;
 
 /// How long [`ScreenCapturer::next_frame`] waits for the picture to change.
 const WAIT: Duration = Duration::from_millis(8);
+/// How many pictures a second a [`ScreenCapturer`] makes until it is told otherwise.
+const FIRST_FPS: u32 = 60;
 
 /// The pixels of a picture. Their memory goes back to the capturer after the last clone, because
 /// allocating megabytes for every frame takes longer than copying them.
@@ -132,7 +134,7 @@ impl ScreenCapturer {
             display_id: display_id.into(),
             quality,
             show_cursor: false,
-            target_fps: DEFAULT_TARGET_FPS,
+            target_fps: FIRST_FPS,
             started: Instant::now(),
         })
     }
@@ -148,7 +150,7 @@ impl ScreenCapturer {
         if self.show_cursor {
             source.set_show_cursor(true);
         }
-        if self.target_fps != DEFAULT_TARGET_FPS {
+        if self.target_fps != FIRST_FPS {
             source.set_target_fps(self.target_fps);
         }
         Ok(())
@@ -178,7 +180,7 @@ impl ScreenCapturer {
     }
 
     /// How many pictures a second to make at most, on this display and later ones. At first it is
-    /// [`DEFAULT_TARGET_FPS`]. Windows makes one whenever the display changes, whatever this is.
+    /// 60. Windows makes one whenever the display changes, whatever this is.
     pub fn set_target_fps(&mut self, fps: u32) {
         if std::mem::replace(&mut self.target_fps, fps) == fps {
             return;
@@ -233,13 +235,14 @@ fn fit_windows(width: usize, height: usize, quality: StreamQuality) -> (usize, u
 }
 
 /// The size to capture a macOS display of `width`x`height` points at, which has `density` pixels
-/// for each point on a side. Apple's encoders need 20 to 50 ms for all the pixels of a Retina
-/// display, so only `Native` takes them. Both sides are even.
+/// for each point on a side. Apple's encoders need 20 to 50 ms for all the pixels of a big Retina
+/// display, so only `Native` takes them. `Sharp` takes those of a 14-inch MacBook Pro, and scales
+/// bigger displays down as little as it can, because that blurs text. Both sides are even.
 #[cfg(any(target_os = "macos", test))]
 fn fit_mac(width: f64, height: f64, density: f64, quality: StreamQuality) -> (usize, usize) {
     let (scale, pixels) = match quality {
         StreamQuality::Balanced => (1.0, 2560.0 * 1600.0),
-        StreamQuality::Sharp => (density.min(1.5), 2560.0 * 1600.0),
+        StreamQuality::Sharp => (density, 3200.0 * 2000.0),
         StreamQuality::Native => (density, MOST_PIXELS),
     };
     let even = |side: f64| (side * scale).round() as usize & !1;
@@ -1579,13 +1582,13 @@ mod platform {
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
-    use iris_proto::protocol::{StreamQuality, DEFAULT_TARGET_FPS};
+    use iris_proto::protocol::StreamQuality;
     use objc2_core_foundation::CFString;
     use objc2_core_media::{CMTime, CMTimeFlags};
     use objc2_screen_capture_kit::{SCCaptureResolutionType, SCStreamFrameInfoStatus};
     use parking_lot::{Condvar, Mutex};
 
-    use super::{fit_mac, Image, Picture, WAIT};
+    use super::{fit_mac, Image, Picture, FIRST_FPS, WAIT};
     use crate::mac::capture::dict_i64;
     use crate::mac::ffi::*;
     use crate::mac::native_scale;
@@ -1629,7 +1632,7 @@ mod platform {
                     // Rounding changes the shape by up to a pixel or two, which would leave black
                     // edges.
                     cfg.setPreservesAspectRatio(false);
-                    cfg.setMinimumFrameInterval(frame_interval(DEFAULT_TARGET_FPS));
+                    cfg.setMinimumFrameInterval(frame_interval(FIRST_FPS));
                     // What the encoder takes, with the colours of `bgra_to_nv12`.
                     cfg.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
                     cfg.setColorMatrix(
@@ -1795,13 +1798,13 @@ mod tests {
                 1710.0,
                 1112.0,
                 2.0,
-                [(1710, 1112), (2508, 1632), (3420, 2224)],
+                [(1710, 1112), (3136, 2040), (3420, 2224)],
             ),
             (
                 1512.0,
                 982.0,
                 2.0,
-                [(1512, 982), (2268, 1472), (3024, 1964)],
+                [(1512, 982), (3024, 1964), (3024, 1964)],
             ),
             (1920.0, 1080.0, 1.0, [(1920, 1080); 3]),
             (2560.0, 1440.0, 1.0, [(2560, 1440); 3]),
@@ -1809,14 +1812,14 @@ mod tests {
                 3840.0,
                 2160.0,
                 1.0,
-                [(2698, 1516), (2698, 1516), (3840, 2160)],
+                [(2698, 1516), (3372, 1896), (3840, 2160)],
             ),
             // More than H.264 can hold.
             (
                 2560.0,
                 1440.0,
                 2.0,
-                [(2560, 1440), (2698, 1516), (4096, 2304)],
+                [(2560, 1440), (3372, 1896), (4096, 2304)],
             ),
         ] {
             let got = QUALITIES.map(|quality| fit_mac(width, height, density, quality));

@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.iris.android.core.Capabilities
 import com.iris.android.core.HostAction
+import com.iris.android.data.AUTO_FPS
 import com.iris.android.data.FollowMode
 import com.iris.android.data.MediaTransportPref
 import com.iris.android.data.StreamQuality
@@ -84,7 +85,7 @@ fun SessionOptions(
             state.has(Capabilities.STREAM_QUALITY)
         }) { session.change { old -> old.copy(streamQuality = it) } }
         if (state.has(Capabilities.TARGET_FPS)) {
-            Choice("Frame rate", TARGET_FPS, prefs.targetFps, Int::toString) {
+            Choice("Frame rate", TARGET_FPS, prefs.targetFps, { if (it == AUTO_FPS) "Auto" else "$it" }) {
                 session.change { old -> old.copy(targetFps = it) }
             }
         }
@@ -145,7 +146,7 @@ fun SessionOptions(
         Option("Share the clipboard", prefs.shareClipboard, state.has(Capabilities.CLIPBOARD)) {
             session.change { old -> old.copy(shareClipboard = it) }
         }
-        if (state.has(Capabilities.MIC)) Microphone(session, state.microphone)
+        if (state.has(Capabilities.MIC)) Microphone(session, state)
         Option("Mute here", prefs.audioMuted) { session.change { old -> old.copy(audioMuted = it) } }
         Option("Mute the host's speakers", prefs.hostAudioMuted, state.has(Capabilities.HOST_AUDIO_MUTE)) {
             session.change { old -> old.copy(hostAudioMuted = it) }
@@ -175,12 +176,20 @@ fun SessionOptions(
 /** Asks for the permission when it is turned on, which does nothing if there is one. */
 @SuppressLint("MissingPermission")
 @Composable
-private fun Microphone(session: SessionController, on: Boolean) {
+private fun Microphone(session: SessionController, state: SessionState) {
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) session.startMicrophone() else session.microphoneDenied()
     }
-    Option("Microphone", on) {
+    val hasCable = state.has(Capabilities.MIC_VIRTUAL_DEVICE)
+    Option("Microphone", state.microphone, hasCable) {
         if (it) permission.launch(Manifest.permission.RECORD_AUDIO) else session.stopMicrophone()
+    }
+    if (!hasCable) {
+        Text(
+            "Microphone passthrough requires ${if (session.isMac) "BlackHole" else "VB-CABLE"} on the host",
+            color = Palette.Muted,
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }
 

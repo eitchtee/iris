@@ -159,6 +159,11 @@ impl Options {
             Mode::Service => crate::win_service::run(self).map_err(Into::into),
             #[cfg(not(windows))]
             Mode::Service | Mode::Worker => Err("--service and --worker need Windows".into()),
+            // AppKit, which the privacy screen needs, works only on the main thread.
+            #[cfg(target_os = "macos")]
+            _ => iris_voxl::mac::run_beside_appkit(|| serve(self).map_err(|e| e.to_string()))
+                .map_err(Into::into),
+            #[cfg(not(target_os = "macos"))]
             _ => serve(self),
         };
         if let Err(e) = &result {
@@ -205,6 +210,7 @@ async fn serve(options: Options) -> Result<(), Box<dyn Error>> {
         .data_dir
         .or_else(default_data_dir)
         .ok_or("no home directory: use --data-dir")?;
+    iris_voxl::display_mode::recover_stale_modes(&data_dir);
     let mut config = HostConfig::new(data_dir.clone(), pairing);
     config.sessions = Some(session_events);
     config.bind_addr.set_port(options.port);

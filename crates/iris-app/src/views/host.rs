@@ -22,6 +22,9 @@ use crate::ui::{
 use crate::views::devices::InlineEdit;
 
 const PERMISSION_CHECK: Duration = Duration::from_secs(5);
+/// How often to look for a virtual audio cable, which can be installed meanwhile.
+#[cfg(any(windows, target_os = "macos"))]
+const CABLE_CHECK: Duration = Duration::from_secs(15);
 /// Whether this system has a service that can share instead of the app.
 const HAS_SERVICE: bool = cfg!(any(windows, target_os = "macos"));
 /// How long the page says that the device ID was copied.
@@ -64,6 +67,9 @@ pub struct HostView {
     _events: Task<()>,
     _blocked: Task<()>,
     _permissions: Task<()>,
+    /// Without a virtual audio cable, no client can send its microphone.
+    lacks_cable: bool,
+    _cable: Task<()>,
 }
 
 impl HostView {
@@ -118,6 +124,24 @@ impl HostView {
                         return;
                     }
                 }
+            }),
+            lacks_cable: false,
+            #[cfg(not(any(windows, target_os = "macos")))]
+            _cable: Task::ready(()),
+            #[cfg(any(windows, target_os = "macos"))]
+            _cable: cx.spawn(async move |this, cx| loop {
+                let executor = cx.background_executor().clone();
+                let found = executor.spawn(async { iris_host::has_virtual_device() });
+                let lacks = !found.await;
+                let update = this.update(cx, |this, cx| {
+                    if std::mem::replace(&mut this.lacks_cable, lacks) != lacks {
+                        cx.notify();
+                    }
+                });
+                if update.is_err() {
+                    return;
+                }
+                executor.timer(CABLE_CHECK).await;
             }),
             // macOS does not announce permission changes, so look again now and then.
             _permissions: cx.spawn(async move |this, cx| {
@@ -747,6 +771,18 @@ impl Render for HostView {
             .children(pairing)
             .children(self.problems())
             .child(sharing.flex_none())
+            .children(self.lacks_cable.then(|| {
+                let cable = if cfg!(target_os = "macos") {
+                    "BlackHole"
+                } else {
+                    "VB-CABLE"
+                };
+                ui::muted(format!(
+                    "Microphone passthrough is disabled because {cable} is not installed"
+                ))
+                .debug_selector(|| "cable-tip".into())
+                .flex_none()
+            }))
             .child(access)
     }
 }
@@ -859,6 +895,24 @@ mod tests {
         click(cx, "edit-save");
         assert_eq!(calls.1.borrow()[1], ([1; 32], "laptop 1".to_owned()));
         assert!(view.read_with(cx, |view, _| view.rename.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_tip_says_that_the_virtual_cable_is_missing(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::at(folder.path().into());
+        let id = DeviceIdentity::generate().device_id();
+        let (view, cx) =
+            cx.add_window_view(|_, cx| HostView::new(store, None, id, "desk".into(), cx));
+        cx.run_until_parked();
+        for lacks in [true, false] {
+            view.update(cx, |view, cx| {
+                view.lacks_cable = lacks;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("cable-tip").is_some(), lacks);
+        }
     }
 
     #[gpui::test]

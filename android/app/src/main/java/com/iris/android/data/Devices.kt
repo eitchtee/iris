@@ -75,15 +75,18 @@ data class HostSessionPrefs(
     val virtualGamepadScale: Float = 1f,
     /** One of [TARGET_FPS]. */
     val targetFps: Int = DEFAULT_TARGET_FPS,
-    /** Has the host's display take the resolution closest to this screen while connected. */
+    /** Has the host's displays take the resolution closest to this screen while connected. */
     val matchResolution: Boolean = false,
 )
 
 /** The frame rates that hosts know. */
-val TARGET_FPS = listOf(30, 60, 90, 120)
+val TARGET_FPS = listOf(AUTO_FPS, 30, 60, 90, 120)
+
+/** As many as the host's display shows, within limits. */
+const val AUTO_FPS = 0
 
 /** How every session starts. */
-const val DEFAULT_TARGET_FPS = 60
+const val DEFAULT_TARGET_FPS = AUTO_FPS
 
 /** A host that has accepted this device. Its certificate identifies it. */
 @Serializable

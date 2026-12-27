@@ -236,6 +236,10 @@ mod os {
     }
 
     pub fn available() -> bool {
+        // It can't answer while it waits here.
+        if MainThreadMarker::new().is_some() {
+            return true;
+        }
         static SERVED: AtomicBool = AtomicBool::new(false);
         static ASKED: Once = Once::new();
         // Once is enough: if the main thread was only busy, it still answers later.

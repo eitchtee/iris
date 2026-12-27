@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -20,6 +21,37 @@ const TIMESCALE: u32 = 90_000;
 const FTYP_LEN: u64 = 28;
 /// Of the box around the samples, which has a 64-bit size.
 const MDAT_HEADER_LEN: u64 = 16;
+
+/// Shows a file in the system's file manager, selected where that can be asked for.
+pub fn reveal(path: &Path) {
+    let mut command = reveal_command(path);
+    // Waits for it, because on Unix it would stay a zombie otherwise. The path shows even if it fails.
+    std::thread::spawn(move || command.status());
+}
+
+#[cfg(windows)]
+fn reveal_command(path: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = Command::new("explorer");
+    // Explorer wants quotes only around the path, not the whole argument.
+    command.raw_arg(format!("/select,\"{}\"", path.display()));
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_command(path: &Path) -> Command {
+    let mut command = Command::new("open");
+    command.arg("-R").arg(path);
+    command
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn reveal_command(path: &Path) -> Command {
+    let mut command = Command::new("xdg-open");
+    command.arg(path.parent().unwrap_or(path));
+    command
+}
 
 pub fn screenshot_folder() -> Result<PathBuf, String> {
     capture_folder(dirs::picture_dir())
@@ -453,6 +485,24 @@ mod tests {
     const H264: &[u8] = include_bytes!("../../iris-decode/tests/fixtures/320x180.h264");
     const HEVC: &[u8] = include_bytes!("../../iris-decode/tests/fixtures/320x180.hevc");
     const LARGER: &[u8] = include_bytes!("../../iris-decode/tests/fixtures/640x360.h264");
+
+    #[test]
+    fn files_are_shown_in_the_file_manager() {
+        let folder = std::env::temp_dir().join("My Videos");
+        let path = folder.join("Iris 1.mp4");
+        let command = reveal_command(&path);
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        let (program, expected) = if cfg!(windows) {
+            let select = format!("/select,\"{}\"", path.display());
+            ("explorer", vec![select])
+        } else if cfg!(target_os = "macos") {
+            ("open", vec!["-R".into(), path.display().to_string()])
+        } else {
+            ("xdg-open", vec![folder.display().to_string()])
+        };
+        assert_eq!(command.get_program(), program);
+        assert_eq!(args, expected);
+    }
 
     /// The frames of a clip, which start with a delimiter each. The first one is a keyframe.
     fn frames(codec: VideoCodec, clip: &'static [u8], display_gen: u32) -> Vec<BinaryFrame> {

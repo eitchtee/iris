@@ -64,6 +64,9 @@ impl Capabilities {
     ///
     /// [`BinaryFrame::Mic`]: crate::frame::BinaryFrame::Mic
     pub const MIC: Self = Self(1 << 22);
+    /// The host has a virtual audio cable, from which programs there can record what [`Self::MIC`]
+    /// plays. Clients don't send a microphone to a host without one.
+    pub const MIC_VIRTUAL_DEVICE: Self = Self(1 << 23);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -169,7 +172,8 @@ pub enum ControlMessage {
     SetStreamQuality {
         quality: StreamQuality,
     },
-    /// The most pictures a second, one of [`TARGET_FPS`]. Only for hosts with
+    /// The most pictures a second, one of [`TARGET_FPS`], where [`AUTO_FPS`] leaves it to the
+    /// display. Only for hosts with
     /// [`Capabilities::TARGET_FPS`].
     SetTargetFps {
         fps: u32,
@@ -432,9 +436,11 @@ pub enum StreamQuality {
 }
 
 /// The frame rates that clients can choose from.
-pub const TARGET_FPS: [u32; 4] = [30, 60, 90, 120];
+pub const TARGET_FPS: [u32; 5] = [AUTO_FPS, 30, 60, 90, 120];
+/// As many as the streamed display shows, within limits.
+pub const AUTO_FPS: u32 = 0;
 /// How every session starts.
-pub const DEFAULT_TARGET_FPS: u32 = 60;
+pub const DEFAULT_TARGET_FPS: u32 = AUTO_FPS;
 
 /// `fps` if clients can choose it, and otherwise the default.
 pub fn valid_target_fps(fps: u32) -> u32 {
@@ -860,9 +866,9 @@ mod tests {
             (30, 30),
             (90, 90),
             (120, 120),
-            (0, 60),
-            (45, 60),
-            (u32::MAX, 60),
+            (AUTO_FPS, AUTO_FPS),
+            (45, AUTO_FPS),
+            (u32::MAX, AUTO_FPS),
         ] {
             assert_eq!(valid_target_fps(asked), fps);
         }

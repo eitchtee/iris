@@ -3,6 +3,7 @@
 
 use std::{
     any::Any,
+    collections::HashMap,
     future::pending,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -23,7 +24,7 @@ use iris_proto::{
     protocol::{
         valid_target_fps, AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage,
         DesktopState, DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, ServerHello,
-        StreamQuality, VideoCodec, DEFAULT_TARGET_FPS, PROTOCOL_VERSION,
+        StreamQuality, VideoCodec, AUTO_FPS, DEFAULT_TARGET_FPS, PROTOCOL_VERSION,
     },
 };
 use iris_voxl::{
@@ -71,6 +72,8 @@ const STREAM_RETRY: Duration = Duration::from_secs(2);
 const MIC_IDLE: Duration = Duration::from_secs(2);
 
 const MIN_KBPS: u32 = 500;
+/// The slowest that [`AUTO_FPS`] gets.
+const BASE_FPS: u32 = 60;
 
 fn frame_time(fps: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(fps))
@@ -497,6 +500,8 @@ struct Stream {
     since: Instant,
 }
 
+type ModeGuard = Box<dyn Any + Send>;
+
 struct Session {
     id: u64,
     host: Arc<Host>,
@@ -518,10 +523,11 @@ struct Session {
     codec: VideoCodec,
     quality: StreamQuality,
     target_fps: u32,
-    /// What the client has pixels for, if the display is to match it.
+    /// What the client has pixels for, if the displays are to match it.
     preferred_resolution: Option<(u32, u32)>,
-    /// Gives the active display its own resolution back when it is dropped.
-    display_mode: Option<Box<dyn Any + Send>>,
+    /// By ID, what each display was last matched to, and what gives it its own resolution back when
+    /// it is dropped. All of them stay matched, so that switching between them takes no time.
+    display_modes: HashMap<String, ((u32, u32), Option<ModeGuard>)>,
     follow: FollowController,
     mouse_grab: MouseGrabDetector,
     cursor_shape: CursorShapeTracker,
@@ -613,7 +619,7 @@ impl Session {
             quality: StreamQuality::default(),
             target_fps: DEFAULT_TARGET_FPS,
             preferred_resolution: None,
-            display_mode: None,
+            display_modes: HashMap::new(),
             follow: FollowController::default(),
             mouse_grab: MouseGrabDetector::default(),
             cursor_shape: CursorShapeTracker::default(),
@@ -713,6 +719,9 @@ impl Session {
     /// Streams the active display again if it has changed.
     fn follow_displays(&mut self) -> Result<(), Ended> {
         self.update_displays()?;
+        if self.match_resolution() {
+            self.update_displays()?;
+        }
         match &self.active {
             Some(active) if self.displays.contains(active) => Ok(()),
             None if self.displays.is_empty() => Ok(()),
@@ -720,19 +729,47 @@ impl Session {
         }
     }
 
-    /// Gives the active display the resolution that the client would like, or its own one back.
-    fn match_resolution(&mut self) {
+    /// Gives every display the resolution that the client would like, or its own one back. False if
+    /// there was nothing to do.
+    fn match_resolution(&mut self) -> bool {
         let wanted = self.preferred_resolution;
-        let wanted = wanted.filter(|_| self.allowed.borrow().input);
-        let (Some((width, height)), Some(display)) = (wanted, &self.active) else {
-            self.display_mode = None;
-            return;
+        let Some(wanted) = wanted.filter(|_| self.allowed.borrow().input) else {
+            let any = !self.display_modes.is_empty();
+            self.display_modes.clear();
+            return any;
         };
-        let backend = &self.host.backend;
-        match backend.match_resolution(display, width, height) {
-            // The one before is dropped after the new one exists, so nothing is undone in between.
-            Ok(mode) => self.display_mode = mode,
-            Err(e) => log::warn!("cannot match {width}x{height}: {e}"),
+        let (width, height) = wanted;
+        self.display_modes
+            .retain(|id, _| self.displays.iter().any(|d| d.id == *id));
+        let mut any = false;
+        for display in &self.displays {
+            let (matched, before) = self.display_modes.remove(&display.id).unzip();
+            let mut mode = before.flatten();
+            if matched != Some(wanted) {
+                any = true;
+                let backend = &self.host.backend;
+                match backend.match_resolution(display, width, height) {
+                    // The one before is dropped after the new one exists, so nothing is undone in
+                    // between.
+                    Ok(new) => mode = new,
+                    // Not tried again before the client wants another size.
+                    Err(e) => log::warn!("cannot match {} to {width}x{height}: {e}", display.id),
+                }
+            }
+            self.display_modes
+                .insert(display.id.clone(), (wanted, mode));
+        }
+        any
+    }
+
+    /// How many pictures of `display` to send a second at most.
+    fn fps(&self, display: &DisplayInfo) -> u32 {
+        match self.target_fps {
+            AUTO_FPS => {
+                let shown = self.host.backend.refresh_rate(display);
+                shown.unwrap_or(BASE_FPS).clamp(BASE_FPS, 120)
+            }
+            fps => fps,
         }
     }
 
@@ -794,19 +831,7 @@ impl Session {
         }
     }
 
-    fn stream(&mut self, mut display: Option<DisplayInfo>) -> Result<(), Ended> {
-        let id = display.as_ref().map(|d| d.id.clone());
-        if self.active.as_ref().map(|a| &a.id) != id.as_ref() {
-            // First, so that the display before is never left with the client's resolution.
-            self.display_mode = None;
-            if self.preferred_resolution.is_some() {
-                self.active = display.clone();
-                self.match_resolution();
-                self.update_displays()?;
-                let now = self.displays.iter().find(|d| Some(&d.id) == id.as_ref());
-                display = now.cloned().or(display);
-            }
-        }
+    fn stream(&mut self, display: Option<DisplayInfo>) -> Result<(), Ended> {
         let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
         self.active = display.clone();
         self.follow
@@ -824,12 +849,12 @@ impl Session {
             display: display.clone(),
         })?;
         let mut show = Show {
+            fps: self.fps(&display),
             display,
             generation,
             cursor: self.show_cursor,
             codec: self.codec,
             quality: self.quality,
-            fps: self.target_fps,
         };
         if let Some(stream) = &mut self.stream {
             match stream.show.send(show) {
@@ -894,7 +919,6 @@ impl Session {
             self.clipboard_hash = None;
         }
         if self.preferred_resolution.is_some() {
-            self.match_resolution();
             self.follow_displays()?;
         }
         Ok(())
@@ -982,7 +1006,6 @@ impl Session {
             }
             ControlMessage::SetPreferredResolution { width, height } => {
                 self.preferred_resolution = (width > 0 && height > 0).then_some((width, height));
-                self.match_resolution();
                 self.follow_displays()?;
             }
             ControlMessage::SetMediaTransport { transport } => {
@@ -1046,7 +1069,7 @@ impl Session {
                         cursor: show,
                         codec: self.codec,
                         quality: self.quality,
-                        fps: self.target_fps,
+                        fps: self.fps(display),
                     });
                 }
             }
@@ -1481,7 +1504,7 @@ fn encode(
     // Until its packet is there. Not longer, because captures have few pictures to draw on.
     let mut current: Option<Picture> = None;
     let mut last_generation = None;
-    let mut fps = DEFAULT_TARGET_FPS;
+    let mut fps = BASE_FPS;
     // As asked for, and as encoded: H.264 also stands in for HEVC that failed.
     let mut wanted = VideoCodec::H264;
     let mut codec = wanted;
@@ -1758,7 +1781,7 @@ mod tests {
             cursor: false,
             codec,
             quality: StreamQuality::default(),
-            fps: DEFAULT_TARGET_FPS,
+            fps: BASE_FPS,
         }
     }
 
@@ -1939,7 +1962,7 @@ mod live_tests {
                     cursor: false,
                     codec: VideoCodec::H264,
                     quality: StreamQuality::default(),
-                    fps: DEFAULT_TARGET_FPS,
+                    fps: BASE_FPS,
                 };
                 let (backend, out) = (&backend, out.downgrade());
                 let runtime = runtime.handle();

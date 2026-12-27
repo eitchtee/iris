@@ -24,6 +24,60 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// Runs `work` on another thread, and AppKit on this one, which must be the main thread, until `work`
+/// is done. The privacy screen needs that.
+pub fn run_beside_appkit<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    let main = MainThreadMarker::new().expect("runs on the main thread");
+    let app = NSApplication::sharedApplication(main);
+    // Otherwise there is a Dock icon that bounces forever.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    let worker = std::thread::spawn(move || {
+        let _stop = StopAppKit;
+        work()
+    });
+    app.run();
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Ends `NSApplication::run` when it is dropped, also by a panic.
+struct StopAppKit;
+
+impl Drop for StopAppKit {
+    fn drop(&mut self) {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+        use objc2_foundation::NSPoint;
+
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            let Some(main) = MainThreadMarker::new() else {
+                return;
+            };
+            let app = NSApplication::sharedApplication(main);
+            app.stop(None);
+            // It only looks after the next event.
+            let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::ApplicationDefined,
+                NSPoint::new(0.0, 0.0),
+                NSEventModifierFlags::empty(),
+                0.0,
+                0,
+                None,
+                0,
+                0,
+                0,
+            );
+            if let Some(event) = event {
+                app.postEvent_atStart(&event, true);
+            }
+        });
+    }
+}
+
 /// The captured display and how its points map to the desktop pixels voxl streams.
 #[derive(Clone, Copy, Debug)]
 pub struct Geometry {

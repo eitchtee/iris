@@ -38,8 +38,8 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | **Hardware video** | H.264 and HEVC (H.265). Hosts keep pictures on the GPU from capture to encoder, using NVENC, AMF or Quick Sync through Media Foundation on Windows, and VideoToolbox on macOS |
 | **Codec** | `Auto`, `H.264` or `HEVC` for each host. HEVC needs hardware for it on both computers |
 | **Sharpness** | `Balanced`, `Sharp` or `Native` for each host, from fastest to full resolution |
-| **Frame rate** | At most 30, 60, 90 or 120 pictures a second for each host |
-| **Match client resolution** | For each host, gives its display the resolution closest to your window or screen, without black bars. The display gets its own back when you turn this off, switch displays or disconnect |
+| **Frame rate** | `Auto`, which follows the refresh rate of the host's display from 60 up to 120, or at most 30, 60, 90 or 120 pictures a second for each host |
+| **Match client resolution** | For each host, gives all its displays the resolution closest to your window or screen, without black bars. They get their own back when you turn this off or disconnect |
 | **Transport** | Video, sound and mouse movement use QUIC (UDP) where the network allows it, and fall back to TCP. Both use the same port number, 7890 by default. Choose `Auto`, `QUIC` or `TCP` for each host |
 | **Multiple monitors** | Switch between the host's displays during a session, or let the stream follow the cursor or the active window |
 | **Screenshots and recordings** | Save the picture as PNG, or record the video as MP4 without encoding it again. Both are in the options of a session, and go to an `Iris` folder in your pictures and videos. Recordings have no sound |
@@ -60,7 +60,7 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | | |
 | --- | --- |
 | **Sound** | Hear the host, mute its speakers meanwhile, or mute it on your side |
-| **Microphone** | Send yours to the host, off until you turn it on in each session. For programs there to record it, the host needs a virtual audio cable: [VB-CABLE](https://vb-audio.com/Cable/) on Windows, or [BlackHole](https://github.com/ExistentialAudio/BlackHole) on macOS. Choose the cable as the microphone in those programs. Without one, the host plays it on its speakers, and you may hear yourself |
+| **Microphone** | Send yours to the host, off until you turn it on in each session. For programs there to record it, the host needs a virtual audio cable: [VB-CABLE](https://vb-audio.com/Cable/) on Windows, or [BlackHole](https://github.com/ExistentialAudio/BlackHole) on macOS. Choose the cable as the microphone in those programs. Without one, the switch is disabled. After installing it, reconnect |
 | **Clipboard** | Text and images, in both directions |
 | **Gamepads** | Up to four, as Xbox 360 gamepads on Windows hosts that have the [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver, from controllers on Windows, macOS and Android. Windows and Android clients also pass on rumble |
 | **Virtual gamepad** | On Android, an Xbox gamepad on the screen for hosts with gamepads. Its button in the toolbar shows it, and size and opacity are kept for each host |

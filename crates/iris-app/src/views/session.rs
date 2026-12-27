@@ -24,7 +24,7 @@ use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
 use iris_proto::protocol::{
     Capabilities, FollowMode, HostAction, InputEvent, MediaTransport, MouseButton, StreamQuality,
-    VideoCodec, DEFAULT_TARGET_FPS, TARGET_FPS,
+    VideoCodec, AUTO_FPS, DEFAULT_TARGET_FPS, TARGET_FPS,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
@@ -66,8 +66,7 @@ const EVENT_BUFFER: usize = 64;
 const KEYFRAME_WAIT: Duration = Duration::from_secs(1);
 const MAX_KEYFRAME_WAIT: Duration = Duration::from_secs(30);
 const TOAST_TIME: Duration = Duration::from_secs(4);
-/// How long the size has to stay before the host's display follows it. Also lets the display that was
-/// chosen last come first, so that no other one changes.
+/// How long the size has to stay before the host's displays follow it.
 const RESIZE_WAIT: Duration = Duration::from_millis(400);
 /// Between the ends of a border and the toolbar.
 const TOOLBAR_MARGIN: f32 = 12.0;
@@ -88,6 +87,9 @@ const BUTTONS: [(gpui::MouseButton, MouseButton); 5] = [
         MouseButton::Forward,
     ),
 ];
+
+/// Of the bar with the statistics.
+const STATS_HEIGHT: f32 = 26.0;
 
 /// What every session needs from the app.
 pub struct SessionEnv {
@@ -124,6 +126,13 @@ enum Phase {
         reason: String,
     },
     Ended(String),
+}
+
+struct Toast {
+    text: String,
+    /// What was saved, which a click shows.
+    file: Option<PathBuf>,
+    _hide: Task<()>,
 }
 
 /// From the decoding and capture threads to the UI.
@@ -168,7 +177,9 @@ pub struct SessionView {
     capture_failure: Option<CaptureFailure>,
     gamepads: SessionGamepads,
     /// Says what the escape chord released or what was saved, until its timer ends.
-    toast: Option<(String, Task<()>)>,
+    toast: Option<Toast>,
+    /// Shows a saved file in the file manager.
+    reveal: fn(&Path),
     /// How many pixels there are for the remote screen.
     pixels: (u32, u32),
     /// Will tell the host about them.
@@ -289,6 +300,7 @@ impl SessionView {
             capture_failure: None,
             gamepads: connection.gamepads,
             toast: None,
+            reveal: recorder::reveal,
             pixels: (0, 0),
             resize: None,
             keys: KeyForwarder::default(),
@@ -750,6 +762,15 @@ impl SessionView {
     }
 
     fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        self.set_toast(text, None, cx);
+    }
+
+    fn saved(&mut self, what: &str, path: PathBuf, cx: &mut Context<Self>) {
+        let text = format!("Saved {what}: {}", path.display());
+        self.set_toast(text, Some(path), cx);
+    }
+
+    fn set_toast(&mut self, text: String, file: Option<PathBuf>, cx: &mut Context<Self>) {
         let hide = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TOAST_TIME).await;
             let _ = this.update(cx, |this, cx| {
@@ -757,7 +778,11 @@ impl SessionView {
                 cx.notify();
             });
         });
-        self.toast = Some((text, hide));
+        self.toast = Some(Toast {
+            text,
+            file,
+            _hide: hide,
+        });
         cx.notify();
     }
 
@@ -774,7 +799,7 @@ impl SessionView {
         cx.spawn(async move |this, cx| {
             let saved = saving.await;
             let _ = this.update(cx, |this, cx| match saved {
-                Ok(path) => this.show_toast(format!("Saved screenshot: {}", file_name(&path)), cx),
+                Ok(path) => this.saved("screenshot", path, cx),
                 Err(error) => {
                     this.notice = Some(format!("Could not save the screenshot: {error}"));
                     cx.notify();
@@ -817,7 +842,7 @@ impl SessionView {
 
     fn recorded(&mut self, saved: Result<PathBuf, String>, cx: &mut Context<Self>) {
         match saved {
-            Ok(path) => self.show_toast(format!("Saved recording: {}", file_name(&path)), cx),
+            Ok(path) => self.saved("recording", path, cx),
             Err(error) => self.notice = Some(format!("Could not record: {error}")),
         }
     }
@@ -1622,11 +1647,11 @@ impl SessionView {
         glass_look()
             .debug_selector(|| "stats-hud".into())
             .flex_none()
-            .self_start()
+            .self_end()
             .max_w_full()
-            .h(px(26.))
+            .h(px(STATS_HEIGHT))
             .px_3()
-            .rounded(px(13.))
+            .rounded(px(STATS_HEIGHT / 2.))
             .text_size(px(12.))
             // Digits of one width, so that changing numbers do not shake the bar.
             .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
@@ -2421,9 +2446,13 @@ impl SessionView {
 
     fn frame_rate_row(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let pills = TARGET_FPS.map(|fps| {
-            pill(fps.to_string(), self.target_fps() == fps, true)
-                .debug_selector(|| format!("fps-{fps}"))
-                .aria_label(format!("Frame rate: {fps}"))
+            let label = match fps {
+                AUTO_FPS => "Auto".into(),
+                fps => fps.to_string(),
+            };
+            pill(label.clone(), self.target_fps() == fps, true)
+                .debug_selector(|| format!("fps-{label}"))
+                .aria_label(format!("Frame rate: {label}"))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_target_fps(fps, cx)))
         });
         pill_row("Frame rate", pills)
@@ -2469,11 +2498,19 @@ impl SessionView {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
         let mut items = vec![mute.into_any_element()];
         if self.hud.capabilities.contains(Capabilities::MIC) {
-            items.push(
-                check_row("mic", "Microphone", self.mic.is_some())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_mic(cx)))
-                    .into_any_element(),
-            );
+            let row = check_row("mic", "Microphone", self.mic.is_some());
+            let row = if self
+                .hud
+                .capabilities
+                .contains(Capabilities::MIC_VIRTUAL_DEVICE)
+            {
+                row.on_click(cx.listener(|this, _, _, cx| this.toggle_mic(cx)))
+            } else {
+                let why = mic_needs(self.host_os);
+                let row = row.opacity(0.5).cursor_default();
+                with_tooltip(row.aria_label(format!("Microphone. {why}")), why)
+            };
+            items.push(row.into_any_element());
         }
         if self
             .hud
@@ -2510,51 +2547,80 @@ impl SessionView {
                 view.update(cx, |this, _| this.toolbar_bounds = children[1]);
             },
         );
+        // Side by side, starting at the border of the toolbar.
+        let from_edge = |place: Div| match edge {
+            ToolbarEdge::Top => place.flex().flex_col(),
+            ToolbarEdge::Bottom => place.flex().flex_col_reverse(),
+            ToolbarEdge::Left => place.flex().flex_row(),
+            ToolbarEdge::Right => place.flex().flex_row_reverse(),
+        };
         let menu = self.hud.open_menu;
         // Scrolls where the window is too low for it.
         let menu = menu.map(|menu| {
-            lane(edge, position, self.menu(menu, cx).into_any_element())
-                .flex_shrink(1.)
-                .min_h_0()
+            let menu = lane(edge, position, self.menu(menu, cx).into_any_element());
+            from_edge(div().absolute().inset_0()).child(menu.flex_shrink(1.).min_h_0())
         });
-        div()
+        from_edge(div())
             .absolute()
             .top(inset(ToolbarEdge::Top))
             .bottom(inset(ToolbarEdge::Bottom))
             .left(inset(ToolbarEdge::Left))
             .right(inset(ToolbarEdge::Right) + drawer)
-            .flex()
-            .map(|overlay| match edge {
-                ToolbarEdge::Top => overlay.flex_col(),
-                ToolbarEdge::Bottom => overlay.flex_col_reverse(),
-                ToolbarEdge::Left => overlay.flex_row(),
-                ToolbarEdge::Right => overlay.flex_row_reverse(),
-            })
             .gap_2()
             .child(toolbar)
-            .children(menu)
-            .child(self.messages(edge, cx))
+            // The room that the toolbar leaves. In layers, so that a menu moves nothing and hides no
+            // message.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .relative()
+                    .children(self.shows_stats().then(|| {
+                        let corner = div().absolute().inset_0().flex().flex_col().justify_end();
+                        corner.child(self.stats_hud())
+                    }))
+                    .children(menu)
+                    .child(self.messages(edge, cx)),
+            )
     }
 
-    fn toast_notice(&self) -> Option<Div> {
-        let (text, _) = self.toast.as_ref()?;
-        Some(notice(text.clone(), theme::BORDER).py_2())
+    fn toast_notice(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let toast = self.toast.as_ref()?;
+        let notice = notice(toast.text.clone(), theme::BORDER)
+            .id("toast")
+            .debug_selector(|| "toast".into())
+            .max_w_full()
+            .py_2();
+        // Clicks on others reach the host.
+        Some(match toast.file.clone() {
+            Some(file) => notice
+                .occlude()
+                .cursor_pointer()
+                .hover(|toast| toast.border_color(rgb(theme::ACCENT)))
+                .role(Role::Button)
+                .aria_label(format!("{}. Show in folder", toast.text))
+                .on_click(cx.listener(move |this, _, _, _| (this.reveal)(&file))),
+            None => notice,
+        })
     }
 
-    /// Takes the room that the toolbar leaves.
     fn messages(&self, edge: ToolbarEdge, cx: &mut Context<Self>) -> Div {
         div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
+            .absolute()
+            .inset_0()
             .flex()
             .flex_col()
             .when(edge == ToolbarEdge::Bottom, |messages| {
-                messages.justify_end()
+                // Above the statistics.
+                let stats = px(STATS_HEIGHT + 8.);
+                messages
+                    .justify_end()
+                    .when(self.shows_stats(), |messages| messages.pb(stats))
             })
             .items_center()
             .gap_2()
-            .children(self.toast_notice())
+            .children(self.toast_notice(cx))
             .children(self.capture_failure.clone().map(|failure| {
                 let dismiss = cx.listener(|this, _, _, cx| {
                     this.capture_failure = None;
@@ -2584,11 +2650,6 @@ impl SessionView {
                     .as_ref()
                     .and_then(|files| files.update(cx, |files, cx| files.toast(cx))),
             )
-            // In the bottom left corner, below the messages of a toolbar at the bottom.
-            .children(self.shows_stats().then(|| {
-                self.stats_hud()
-                    .when(edge != ToolbarEdge::Bottom, |hud| hud.mt_auto())
-            }))
     }
 }
 
@@ -2622,7 +2683,7 @@ impl Render for SessionView {
             .when(live, |view| view.child(self.overlay(cx)))
             // The end of the session also ends a recording.
             .when(!live, |view| {
-                view.children(self.toast_notice().map(|toast| {
+                view.children(self.toast_notice(cx).map(|toast| {
                     let place = div().absolute().top(px(TOOLBAR_MARGIN)).w_full();
                     place.flex().justify_center().child(toast)
                 }))
@@ -3106,6 +3167,16 @@ fn check_row(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
         .child(name)
 }
 
+/// Why the microphone is disabled for a host without a virtual audio cable.
+fn mic_needs(host: Option<HostOs>) -> String {
+    let cable = match host {
+        Some(HostOs::Windows) => "VB-CABLE",
+        Some(HostOs::MacOs) => "BlackHole",
+        None => "VB-CABLE (Windows) or BlackHole (macOS)",
+    };
+    format!("Microphone passthrough requires {cable} on the host")
+}
+
 fn toggled(on: bool) -> Toggled {
     if on {
         Toggled::True
@@ -3423,6 +3494,7 @@ mod tests {
     #[gpui::test]
     fn the_microphone_is_off_until_asked_for_and_after_a_lost_link(cx: &mut TestAppContext) {
         let (view, _commands, cx) = live_view(None, cx);
+        let cable = Capabilities::MIC | Capabilities::MIC_VIRTUAL_DEVICE;
         connect_with(&view, Capabilities::default(), cx);
         view.update(cx, |view, cx| {
             view.hud.collapsed = false;
@@ -3430,7 +3502,7 @@ mod tests {
         });
         click("audio-menu", cx);
         assert!(cx.debug_bounds("mic").is_none(), "the host lacks it");
-        connect_with(&view, Capabilities::MIC, cx);
+        connect_with(&view, cable, cx);
         assert!(cx.debug_bounds("mic").is_some());
         assert!(cx.debug_bounds("mic-badge").is_none());
 
@@ -3457,13 +3529,34 @@ mod tests {
         let reason = "gone".into();
         let lost = ClientEvent::Reconnecting { attempt: 1, reason };
         client_event(&view, lost, cx);
-        connect_with(&view, Capabilities::MIC, cx);
+        connect_with(&view, cable, cx);
         assert!(view.read_with(cx, |view, _| view.mic.is_none()));
         assert!(cx.debug_bounds("mic-badge").is_none());
 
         turn_on(cx);
         client_event(&view, ClientEvent::Disconnected("bye".into()), cx);
         assert!(view.read_with(cx, |view, _| view.mic.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_microphone_needs_a_virtual_cable_on_the_host(cx: &mut TestAppContext) {
+        let (view, _commands, cx) = live_view(None, cx);
+        connect_with(&view, Capabilities::MIC, cx);
+        view.update(cx, |view, cx| {
+            view.hud.collapsed = false;
+            cx.notify();
+        });
+        click("audio-menu", cx);
+        click("mic", cx);
+        assert!(view.read_with(cx, |view, _| view.mic.is_none()));
+
+        for (os, cable) in [
+            (Some(HostOs::Windows), "VB-CABLE on"),
+            (Some(HostOs::MacOs), "BlackHole on"),
+            (None, "VB-CABLE (Windows) or BlackHole (macOS) on"),
+        ] {
+            assert!(mic_needs(os).contains(cable), "{os:?}");
+        }
     }
 
     #[gpui::test]
@@ -3841,7 +3934,7 @@ mod tests {
         let (view, mut receiver, cx) = capturing_view(true, true, &capture, cx);
         let toast = |cx: &VisualTestContext| {
             view.read_with(cx, |view, _| {
-                view.toast.as_ref().map(|(text, _)| text.clone())
+                view.toast.as_ref().map(|toast| toast.text.clone())
             })
         };
 
@@ -4738,8 +4831,20 @@ mod tests {
                 set_prefs(&view, dir.path(), prefs, cx);
                 let (hud, bar) = (bounds("stats-hud", cx), bounds("toolbar", cx));
                 assert!(!hud.intersects(&bar), "{edge:?}: {hud:?} {bar:?}");
-                assert!(hud.left() >= px(10.) && hud.left() < px(80.), "{hud:?}");
+                assert!(hud.right() <= px(850.) && hud.right() > px(780.), "{hud:?}");
                 assert!(hud.bottom() <= px(510.) && hud.top() > px(420.), "{hud:?}");
+
+                // A menu moves neither it nor a toast.
+                view.update(cx, |view, cx| {
+                    view.show_toast("Hotkeys released".into(), cx)
+                });
+                cx.run_until_parked();
+                let toast = bounds("toast", cx);
+                assert!(!toast.intersects(&bar) && !toast.intersects(&hud));
+                click("input-menu", cx);
+                assert!(cx.debug_bounds("menu").is_some());
+                assert_eq!((bounds("stats-hud", cx), bounds("toast", cx)), (hud, toast));
+                click("input-menu", cx);
             }
         }
 
@@ -5106,7 +5211,7 @@ mod tests {
         assert!(commands(&mut receiver).contains(&ClientCommand::RequestKeyframe));
         let toast = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, _| {
-                view.toast.as_ref().map(|toast| toast.0.clone())
+                view.toast.as_ref().map(|toast| toast.text.clone())
             })
         };
         // The pill stops it.
@@ -5134,8 +5239,43 @@ mod tests {
         assert!(cx.debug_bounds("recording").is_some());
         view.update(cx, |view, cx| view.ended("gone".into(), cx));
         let file = std::fs::read_dir(folder.path()).unwrap().next();
-        let name = file.unwrap().unwrap().file_name().into_string().unwrap();
-        assert_eq!(toast(cx), Some(format!("Saved recording: {name}")));
+        let path = file.unwrap().unwrap().path();
+        let saved = format!("Saved recording: {}", path.display());
+        assert_eq!(toast(cx), Some(saved));
+    }
+
+    #[gpui::test]
+    fn a_click_on_the_toast_shows_the_saved_file(cx: &mut TestAppContext) {
+        thread_local! {
+            static SHOWN: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        }
+        let (view, mut receiver, cx) = live_view(None, cx);
+        // The picture fills it.
+        cx.simulate_resize(gpui::size(px(800.), px(450.)));
+        let path = Path::new("a folder").join("Iris 1.png");
+        view.update_in(cx, |view, window, cx| {
+            view.reveal = |path| SHOWN.with_borrow_mut(|shown| shown.push(path.into()));
+            view.show_picture(picture(1), window, cx);
+            view.saved("screenshot", path.clone(), cx);
+        });
+        let clicks = |receiver: &mut _| {
+            let sent = sent(receiver).into_iter();
+            sent.filter(|event| matches!(event, InputEvent::MouseButton { .. }))
+                .count()
+        };
+        click("toast", cx);
+        assert_eq!(SHOWN.take(), [path]);
+        assert_eq!(clicks(&mut receiver), 0);
+        // The rest of the overlay still lets clicks through, and so do other toasts.
+        let beside = bounds("toast", cx).bottom_left() + point(px(0.), px(40.));
+        cx.simulate_click(beside, Modifiers::none());
+        assert_eq!(clicks(&mut receiver), 2);
+        view.update(cx, |view, cx| {
+            view.show_toast("Hotkeys released".into(), cx)
+        });
+        click("toast", cx);
+        assert_eq!(clicks(&mut receiver), 2);
+        assert!(SHOWN.take().is_empty());
     }
 
     #[test]

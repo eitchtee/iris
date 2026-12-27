@@ -129,6 +129,7 @@ Unknown bits are ignored.
 | 20 | `PRIVACY_SCREEN` (see [Privacy screen](#privacy-screen)) |
 | 21 | `MATCH_RESOLUTION` (see [Matching the client's resolution](#matching-the-clients-resolution)) |
 | 22 | `MIC` (see [Microphone](#microphone)) |
+| 23 | `MIC_VIRTUAL_DEVICE` (see [Microphone](#microphone)) |
 
 ## Binary frames
 
@@ -316,7 +317,7 @@ across display switches.
 | `quality` | macOS | Windows |
 | --- | --- | --- |
 | `balanced` | One pixel for each point, up to 2560x1600 | Up to 2560x1440 |
-| `sharp` | 1.5 pixels for each point, up to 2560x1600 | Up to 3200x1800 |
+| `sharp` | Every pixel, up to 3200x2000 | Up to 3200x1800 |
 | `native` | Every pixel, up to 4096x2304 | Every pixel, up to 4096x2304 |
 
 The limits are for the number of pixels, so the shape of the display stays, and no side is longer than
@@ -329,7 +330,9 @@ take the size of the video from the video itself.
 ### Frame rate
 
 `set_target_fps` has an `fps`: the most pictures a second that the host sends from now on, `30`, `60`,
-`90` or `120`. Hosts take any other number as `60`, with which sessions start. Older hosts don't know
+`90` or `120`, or `0` for `Auto`, with which sessions start. `Auto` is the refresh rate of the streamed
+display, but no less than 60 and no more than 120, and 60 if the host doesn't know it. Hosts take any
+other number as `0`. Hosts before 0.2.1 start with `60`, and take `0` for it. Even older hosts don't know
 the message and hang up, so clients send it only to hosts that set `TARGET_FPS`. It applies only to the
 session that sent it, and stays on across display switches.
 
@@ -339,18 +342,19 @@ highest bitrate grows with the square root of the frame rate.
 ### Matching the client's resolution
 
 `set_preferred_resolution` has a `width` and a `height`: how many pixels the client has for the video.
-The host changes the streamed display to the mode that is closest, going by its shape first, then its
+The host changes all its displays, each to the mode that is closest, going by its shape first, then its
 size and then its refresh rate. It never picks one below 800x600, and changes nothing if the size of the
 display is the closest already. With `0` and `0`, with which sessions start, the display has its own
 resolution. Older hosts don't know the message and hang up, so clients send it only to hosts that set
 `MATCH_RESOLUTION`. Clients send it again when their size changes, but not while it is still changing.
 
-It applies to whichever display the session streams. When that changes, the display before gets its own
-resolution back first. It also gets it back when the session ends, and while the host's user has turned
-off input for the session. If several sessions ask for the same display, the last one to ask decides, and
+Sizes on macOS are in points, so a Retina display has more pixels than the client. Switching between
+displays changes none of them, and one that is plugged in later is matched too. They get their own
+resolutions back when the session ends, and while the host's user has turned off input for the session.
+Hosts before 0.2.1 match only the streamed display. If several sessions ask for the same display, the last one to ask decides, and
 the display gets its own resolution back after the last of them.
 
-The change is never saved in the host's settings. A new resolution is a new geometry, so the host sends
+The change is never saved in the host's settings, and a host that crashed undoes it at its next start. A new resolution is a new geometry, so the host sends
 `display_list` and `display_changed` as it does for any other.
 
 ### Host actions
@@ -431,7 +435,9 @@ its speakers back as they were.
 
 ### Microphone
 
-Hosts that can play a client's microphone set `MIC`, and clients send frame `0x03` only to those. After
+Hosts that can play a client's microphone set `MIC`, and clients send frame `0x03` only to those. If the
+host also had a virtual audio cable when the client connected, it sets `MIC_VIRTUAL_DEVICE`. Clients keep
+the microphone off without that bit, which hosts before 0.2.1 never set. After
 the type byte, it has nothing but samples: PCM, 48 kHz, mono, `i16`, **little-endian**. Clients send
 20 ms at a time, 960 samples or 1920 bytes. That is too large for a datagram, so over QUIC they send
 two frames of 10 ms. Hosts take any length up to 120 ms.
@@ -442,7 +448,7 @@ It waits for 40 ms of sound before it plays, and drops the oldest when more than
 
 The device is the first virtual audio cable found, whose other end programs record from: VB-CABLE,
 Voicemeeter and the like on Windows, and BlackHole, Loopback, VB-Cable or Soundflower on macOS. Without
-one it is the default output device. Clients with `AUDIO` can then hear themselves.
+one the host plays nothing.
 
 Clients start every session with the microphone off, and turn it off when the connection is lost.
 

@@ -192,7 +192,7 @@ pub struct HostSessionPrefs {
     /// One of [`TARGET_FPS`](iris_proto::protocol::TARGET_FPS).
     #[serde(default = "default_target_fps")]
     pub target_fps: u32,
-    /// Has the host's display take the resolution closest to this window while connected.
+    /// Has the host's displays take the resolution closest to this window while connected.
     #[serde(default)]
     pub match_resolution: bool,
 }
@@ -1007,6 +1007,8 @@ impl Rect {
 
 #[cfg(test)]
 mod tests {
+    use iris_proto::protocol::AUTO_FPS;
+
     use super::*;
 
     fn device(address: &str, os: Option<HostOs>) -> SavedDevice {
@@ -1243,7 +1245,7 @@ mod tests {
         assert_eq!(expected.stream_quality, StreamQuality::Balanced);
         assert!(expected.keep_client_awake && expected.keep_host_awake);
         assert!(!expected.show_stats);
-        assert_eq!(expected.target_fps, 60);
+        assert_eq!(expected.target_fps, AUTO_FPS);
         assert!(!expected.match_resolution);
     }
 

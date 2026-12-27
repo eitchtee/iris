@@ -17,7 +17,7 @@ use iris_proto::{
 };
 use iris_voxl::{
     clipboard, cursor_shape,
-    display_mode::DisplayModeGuard,
+    display_mode::{self, DisplayModeGuard},
     encoder_trait::{hevc_encode_available, FrameFormat},
     follow::{sample_focus_displays, FocusSample},
     gamepad::{create_gamepad_injector, gamepad_available, GamepadInjector, RumbleEvent},
@@ -39,7 +39,7 @@ pub type Microphone = Box<dyn FnMut(&[u8]) + Send>;
 ///
 /// Every method except [`open_display`](Self::open_display) and [`gamepads`](Self::gamepads) is
 /// called from async code, so it must return quickly. [`match_resolution`](Self::match_resolution)
-/// may take a second, which is rare enough.
+/// may take a second for each display, which is rare enough.
 pub trait HostBackend: Send + Sync {
     /// The features this backend makes work, on top of those the server provides itself.
     fn capabilities(&self) -> Capabilities {
@@ -54,7 +54,12 @@ pub trait HostBackend: Send + Sync {
     /// Starts capturing a display. Runs on the thread that will use the source.
     fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String>;
 
-    /// Changes `display` to the resolution that is closest to `width`x`height` pixels. It gets its
+    /// How many pictures a second `display` shows. `None` if this backend can't tell.
+    fn refresh_rate(&self, _display: &DisplayInfo) -> Option<u32> {
+        None
+    }
+
+    /// Changes `display` to the resolution that is closest to `width`x`height`. It gets its
     /// own one back once all that this returned for it is dropped. `None` if nothing had to change.
     fn match_resolution(
         &self,
@@ -184,8 +189,7 @@ pub trait FrameSource {
     }
 
     /// How many pictures a second are wanted at most, on this display and later ones. At first it is
-    /// [`DEFAULT_TARGET_FPS`](iris_proto::protocol::DEFAULT_TARGET_FPS). The session takes no more
-    /// than that anyway.
+    /// 60. The session takes no more than that anyway.
     fn set_target_fps(&mut self, _fps: u32) {}
 }
 
@@ -270,6 +274,11 @@ impl HostBackend for LiveHostBackend {
                 | Capabilities::MATCH_RESOLUTION
                 | Capabilities::MIC;
         }
+        // Not kept, so that a cable can be installed while the host runs.
+        #[cfg(any(windows, target_os = "macos"))]
+        if iris_voxl::live_mic::has_virtual_device() {
+            all = all | Capabilities::MIC_VIRTUAL_DEVICE;
+        }
         // Not kept, so that the driver can be installed while the host runs.
         if gamepad_available() {
             all = all | Capabilities::GAMEPAD;
@@ -286,6 +295,10 @@ impl HostBackend for LiveHostBackend {
 
     fn open_display(&self, display: &DisplayInfo) -> Result<Box<dyn FrameSource>, String> {
         Ok(Box::new(ScreenCapturer::new(&display.id)?))
+    }
+
+    fn refresh_rate(&self, display: &DisplayInfo) -> Option<u32> {
+        display_mode::refresh_rate(&display.id)
     }
 
     fn match_resolution(

@@ -6,13 +6,18 @@ use std::{io, thread};
 use parking_lot::Mutex;
 
 #[cfg(target_os = "macos")]
-use crate::mac::mic::{find_device, play};
+use crate::mac::mic::{find_device, has_loopback, play};
 use crate::mic::Queue;
 #[cfg(windows)]
-use crate::win::mic::{find_device, play};
+use crate::win::mic::{find_device, has_loopback, play};
 
-/// Plays into the first virtual audio cable, or the default output device if there is none. Closes the
-/// device when dropped.
+/// Whether there is a virtual audio cable, from which programs can record what a [`MicSink`] plays.
+pub fn has_virtual_device() -> bool {
+    has_loopback()
+}
+
+/// Plays into the first virtual audio cable, or nowhere if there is none: on the speakers, it would only
+/// be an echo. Closes the device when dropped.
 pub struct MicSink(Arc<Mutex<Queue>>);
 
 impl MicSink {
@@ -23,14 +28,9 @@ impl MicSink {
         thread::Builder::new()
             .name("iris-mic".into())
             .spawn(move || {
-                let device = find_device(None);
-                if device.is_none() {
-                    log::warn!(
-                        "microphone: playing into the default output device instead, so clients \
-                         may hear themselves"
-                    );
+                if let Some(device) = find_device(None) {
+                    play(Some(&device), playing);
                 }
-                play(device.as_deref(), playing);
             })?;
         Ok(Self(queue))
     }

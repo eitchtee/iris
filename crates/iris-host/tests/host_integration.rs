@@ -25,7 +25,8 @@ use iris_proto::{
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, CursorShape,
         DesktopState, DisplayInfo, FollowMode, HostAction, InputEvent, InputMode, MediaTransport,
-        MouseButton, StreamQuality, VideoCodec, PROTOCOL_VERSION, QUIC_ALPN, QUIC_ATTACHED,
+        MouseButton, StreamQuality, VideoCodec, AUTO_FPS, PROTOCOL_VERSION, QUIC_ALPN,
+        QUIC_ATTACHED,
     },
 };
 use iris_voxl::{
@@ -76,6 +77,7 @@ struct TestBackend {
     qualities: Arc<Mutex<Vec<(String, StreamQuality)>>>,
     /// The frame rates that capturing was told.
     rates: Arc<Mutex<Vec<u32>>>,
+    refresh_rate: Mutex<Option<u32>>,
     gamepads: Arc<Mutex<Vec<GamepadCall>>>,
     /// What the device for microphones did.
     mic: Arc<Mutex<Vec<String>>>,
@@ -196,6 +198,10 @@ impl HostBackend for TestBackend {
             qualities: self.qualities.clone(),
             rates: self.rates.clone(),
         }))
+    }
+
+    fn refresh_rate(&self, _: &DisplayInfo) -> Option<u32> {
+        *self.refresh_rate.lock()
     }
 
     fn match_resolution(
@@ -1337,19 +1343,32 @@ async fn clients_choose_the_frame_rate() {
     let f = start().await;
     let (mut client, _) = Client::paired(&f).await;
     assert_eq!(client.video().await, (true, 1));
-    // A repeated choice changes nothing, and neither does 45, which counts as 60.
-    for (fps, display_gen) in [(120, 2), (30, 3), (60, 4)] {
+    // A repeated choice changes nothing, and neither does 45, which counts as automatic.
+    for (fps, shown, rate, display_gen) in [
+        (120, None, 120, 2),
+        (30, None, 30, 3),
+        (60, None, 60, 4),
+        // What the display shows, but no less than 60 and no more than 120.
+        (AUTO_FPS, Some(90), 90, 5),
+        (30, Some(144), 30, 6),
+        (AUTO_FPS, Some(144), 120, 7),
+        (30, Some(24), 30, 8),
+        (AUTO_FPS, Some(24), 60, 9),
+    ] {
+        *f.backend.refresh_rate.lock() = shown;
         for _ in 0..2 {
             client.send(ControlMessage::SetTargetFps { fps }).await;
         }
         assert_eq!(client.video().await, (true, display_gen));
-        assert_eq!(f.backend.rates.lock().last(), Some(&fps));
+        assert_eq!(f.backend.rates.lock().last(), Some(&rate));
     }
     client.send(ControlMessage::SetTargetFps { fps: 45 }).await;
     client.sync().await;
     client.send(ControlMessage::RequestKeyframe).await;
-    assert_eq!(client.video().await, (true, 5));
-    assert_eq!(*f.backend.rates.lock(), [60, 120, 30, 60]);
+    assert_eq!(client.video().await, (true, 10));
+    // It starts as automatic, for a display that doesn't say.
+    let rates = [60, 120, 30, 60, 90, 30, 120, 30, 60];
+    assert_eq!(*f.backend.rates.lock(), rates);
 }
 
 #[tokio::test]
@@ -1375,19 +1394,28 @@ async fn displays_match_the_client_and_always_get_their_own_resolution_back() {
     // A new size doesn't go through the display's own one.
     client.send(prefer(512, 48)).await;
     changed(&mut client, "one", 512).await;
-    assert_eq!(log(), ["one 256", "one 512", "one back"]);
+    let both = [
+        "one 256", "two 256", "one 512", "one back", "two 512", "two back",
+    ];
+    assert_eq!(log(), both);
 
-    // The other display matches too, after this one has its own size back.
-    let display_id = "two".into();
-    client
-        .send(ControlMessage::SelectDisplay { display_id })
-        .await;
-    changed(&mut client, "two", 512).await;
-    assert_eq!(log(), ["one back", "two 512"]);
+    // The other display matches already, and switching changes neither.
+    for (id, width) in [("two", 512), ("one", 512), ("two", 512)] {
+        let display_id = id.into();
+        client
+            .send(ControlMessage::SelectDisplay { display_id })
+            .await;
+        changed(&mut client, id, width).await;
+    }
+    assert_eq!(log(), [""; 0]);
+    // One that comes back is matched again.
     *f.backend.unplugged.lock() = true;
     changed(&mut client, "one", 512).await;
-    assert_eq!(log(), ["two back", "one 512"]);
+    assert_eq!(log(), ["two back"]);
     *f.backend.unplugged.lock() = false;
+    while log() != ["two 512"] {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     // Only while the host's user allows input.
     let input = false;
@@ -1396,13 +1424,18 @@ async fn displays_match_the_client_and_always_get_their_own_resolution_back() {
     changed(&mut client, "one", 64).await;
     client.send(prefer(256, 48)).await;
     client.sync().await;
-    assert_eq!(log(), ["one back"]);
+    let sorted = || {
+        let mut log = log();
+        log.sort();
+        log
+    };
+    assert_eq!(sorted(), ["one back", "two back"]);
     f.host.set_session_permissions(id, ALL);
     changed(&mut client, "one", 256).await;
 
     client.send(prefer(0, 0)).await;
     changed(&mut client, "one", 64).await;
-    assert_eq!(log(), ["one 256", "one back"]);
+    assert_eq!(sorted(), ["one 256", "one back", "two 256", "two back"]);
 
     // The connection breaks without a goodbye.
     client.send(prefer(256, 48)).await;

@@ -74,7 +74,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::HOST_ACTIONS.0
         | Capabilities::PRIVACY_SCREEN.0
         | Capabilities::MATCH_RESOLUTION.0
-        | Capabilities::MIC.0,
+        | Capabilities::MIC.0
+        | Capabilities::MIC_VIRTUAL_DEVICE.0,
 );
 
 #[derive(Debug, Clone)]
