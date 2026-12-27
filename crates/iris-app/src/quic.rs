@@ -1,4 +1,4 @@
-//! The optional QUIC connection that takes video, sound and mouse movement off the WebSocket.
+//! The optional QUIC connection that takes video, sound, gamepads and mouse movement off the WebSocket.
 
 use std::collections::BTreeMap;
 use std::future::pending;
@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::client::{tls_config, ClientEvent, Newest, PinnedCert, PING_INTERVAL, SILENCE_LIMIT};
+use crate::gamepad::Rumble;
 use crate::state::MediaTransportPref;
 
 /// Networks that block UDP mostly just drop it.
@@ -148,6 +149,18 @@ async fn receive(
         match BinaryFrame::decode(data)? {
             BinaryFrame::Audio { data, .. } => audio = Some(data),
             frame @ BinaryFrame::Video { .. } => video = Some(frame),
+            BinaryFrame::GamepadRumble {
+                index,
+                low_freq,
+                high_freq,
+            } => {
+                let rumble = Rumble {
+                    index,
+                    low_freq,
+                    high_freq,
+                };
+                events.send(ClientEvent::GamepadRumble(rumble)).await?;
+            }
             _ => {}
         }
         if let Some(packet) = audio {

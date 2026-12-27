@@ -10,6 +10,7 @@ pub mod backends;
 mod capture_bridge;
 pub mod client;
 pub mod clipboard;
+pub mod gamepad;
 mod host_windows;
 mod icons;
 pub mod integration;

@@ -18,6 +18,7 @@ use iris_voxl::{
     clipboard, cursor_shape,
     encoder_trait::{hevc_encode_available, FrameFormat},
     follow::{sample_focus_displays, FocusSample},
+    gamepad::{create_gamepad_injector, gamepad_available, GamepadInjector, RumbleEvent},
     hw_encoder,
     live_audio::{self, HostSpeakerMuteGuard},
     live_capture::{Image, ScreenCapturer},
@@ -29,8 +30,8 @@ use tokio::sync::{mpsc as async_mpsc, watch};
 
 /// What sessions do to the host machine. Sessions share one backend.
 ///
-/// Every method except [`open_display`](Self::open_display) is called from async code, so it
-/// must return quickly.
+/// Every method except [`open_display`](Self::open_display) and [`gamepads`](Self::gamepads) is
+/// called from async code, so it must return quickly.
 pub trait HostBackend: Send + Sync {
     /// The features this backend makes work, on top of those the server provides itself.
     fn capabilities(&self) -> Capabilities {
@@ -89,6 +90,14 @@ pub trait HostBackend: Send + Sync {
 
     fn wake_display(&self) {
         log::warn!("display wake requested, which this host cannot do yet");
+    }
+
+    /// Makes virtual gamepads for one session. May block, but `on_rumble` must not.
+    fn gamepads(
+        &self,
+        _on_rumble: Box<dyn Fn(RumbleEvent) + Send + Sync>,
+    ) -> Result<Box<dyn GamepadInjector>, String> {
+        Err("this host has no virtual gamepads".into())
     }
 
     /// Starts capturing what the machine plays, until the receiver is dropped. It gets only
@@ -215,6 +224,10 @@ impl HostBackend for LiveHostBackend {
         if cfg!(any(windows, target_os = "macos")) {
             all = all | Capabilities::CURSOR_SHAPE | Capabilities::STREAM_QUALITY;
         }
+        // Not kept, so that the driver can be installed while the host runs.
+        if gamepad_available() {
+            all = all | Capabilities::GAMEPAD;
+        }
         #[cfg(windows)]
         if iris_voxl::win_desktop::is_running_as_system() {
             all = all | Capabilities::REMOTE_UNLOCK_SAS;
@@ -260,6 +273,13 @@ impl HostBackend for LiveHostBackend {
         if let Some(input) = &self.input {
             input.wake_display();
         }
+    }
+
+    fn gamepads(
+        &self,
+        on_rumble: Box<dyn Fn(RumbleEvent) + Send + Sync>,
+    ) -> Result<Box<dyn GamepadInjector>, String> {
+        create_gamepad_injector(on_rumble)
     }
 
     fn audio(&self) -> Option<async_mpsc::Receiver<BinaryFrame>> {

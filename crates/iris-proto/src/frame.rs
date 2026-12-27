@@ -9,9 +9,50 @@ const AUDIO: u8 = 0x02;
 const MIC: u8 = 0x03;
 const MOUSE_REL: u8 = 0x04;
 const RAW_KEY: u8 = 0x05;
+const GAMEPAD: u8 = 0x06;
+const GAMEPAD_RUMBLE: u8 = 0x07;
 
 const FLAG_KEYFRAME: u8 = 0x01;
 const FLAG_HEVC: u8 = 0x02;
+
+/// How many gamepads a session can have. Their indexes start at 0.
+pub const MAX_GAMEPADS: u8 = 4;
+
+/// Bits of [`GamepadState::buttons`], the same as in XInput.
+pub mod gamepad_buttons {
+    pub const DPAD_UP: u16 = 0x0001;
+    pub const DPAD_DOWN: u16 = 0x0002;
+    pub const DPAD_LEFT: u16 = 0x0004;
+    pub const DPAD_RIGHT: u16 = 0x0008;
+    pub const START: u16 = 0x0010;
+    pub const BACK: u16 = 0x0020;
+    /// Pressing the left stick.
+    pub const LEFT_THUMB: u16 = 0x0040;
+    /// Pressing the right stick.
+    pub const RIGHT_THUMB: u16 = 0x0080;
+    pub const LEFT_SHOULDER: u16 = 0x0100;
+    pub const RIGHT_SHOULDER: u16 = 0x0200;
+    pub const GUIDE: u16 = 0x0400;
+    pub const A: u16 = 0x1000;
+    pub const B: u16 = 0x2000;
+    pub const X: u16 = 0x4000;
+    pub const Y: u16 = 0x8000;
+}
+
+/// Everything that is held on an Xbox 360 gamepad. The default is nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GamepadState {
+    /// Of [`gamepad_buttons`].
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    /// Positive is right.
+    pub lx: i16,
+    /// Positive is up.
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinaryFrame {
@@ -42,6 +83,22 @@ pub enum BinaryFrame {
         hid_usage: HidUsage,
         down: bool,
     },
+    /// Client to host. Only for hosts with [`Capabilities::GAMEPAD`].
+    ///
+    /// [`Capabilities::GAMEPAD`]: crate::protocol::Capabilities::GAMEPAD
+    Gamepad {
+        /// Below [`MAX_GAMEPADS`].
+        index: u8,
+        state: GamepadState,
+    },
+    /// Host to client: how fast the motors run from now on.
+    GamepadRumble {
+        index: u8,
+        /// The heavy motor.
+        low_freq: u16,
+        /// The light motor.
+        high_freq: u16,
+    },
 }
 
 impl BinaryFrame {
@@ -52,6 +109,8 @@ impl BinaryFrame {
             Self::Mic { data } => data.len(),
             Self::MouseRelative { .. } => 8,
             Self::RawKey { .. } => 3,
+            Self::Gamepad { .. } => 13,
+            Self::GamepadRumble { .. } => 5,
         }
     }
 
@@ -98,6 +157,26 @@ impl BinaryFrame {
                 dst.put_u16(hid_usage.0);
                 dst.put_u8(u8::from(*down));
             }
+            Self::Gamepad { index, state } => {
+                dst.put_u8(GAMEPAD);
+                dst.put_u8(*index);
+                dst.put_u16(state.buttons);
+                dst.put_u8(state.left_trigger);
+                dst.put_u8(state.right_trigger);
+                for axis in [state.lx, state.ly, state.rx, state.ry] {
+                    dst.put_i16(axis);
+                }
+            }
+            Self::GamepadRumble {
+                index,
+                low_freq,
+                high_freq,
+            } => {
+                dst.put_u8(GAMEPAD_RUMBLE);
+                dst.put_u8(*index);
+                dst.put_u16(*low_freq);
+                dst.put_u16(*high_freq);
+            }
         }
     }
 
@@ -142,6 +221,23 @@ impl BinaryFrame {
                     1 => true,
                     other => return Err(ProtoError::InvalidKeyState(other)),
                 },
+            },
+            GAMEPAD => Self::Gamepad {
+                index: src.try_get_u8().map_err(truncated(14))?,
+                state: GamepadState {
+                    buttons: src.try_get_u16().map_err(truncated(14))?,
+                    left_trigger: src.try_get_u8().map_err(truncated(14))?,
+                    right_trigger: src.try_get_u8().map_err(truncated(14))?,
+                    lx: src.try_get_i16().map_err(truncated(14))?,
+                    ly: src.try_get_i16().map_err(truncated(14))?,
+                    rx: src.try_get_i16().map_err(truncated(14))?,
+                    ry: src.try_get_i16().map_err(truncated(14))?,
+                },
+            },
+            GAMEPAD_RUMBLE => Self::GamepadRumble {
+                index: src.try_get_u8().map_err(truncated(6))?,
+                low_freq: src.try_get_u16().map_err(truncated(6))?,
+                high_freq: src.try_get_u16().map_err(truncated(6))?,
             },
             other => return Err(ProtoError::UnknownFrameType(other)),
         };
@@ -219,6 +315,33 @@ mod tests {
                 vec![5, 0, 0xE0, 1],
                 4,
             ),
+            (
+                BinaryFrame::Gamepad {
+                    index: 3,
+                    state: GamepadState {
+                        buttons: gamepad_buttons::Y | gamepad_buttons::DPAD_UP,
+                        left_trigger: 1,
+                        right_trigger: 255,
+                        lx: i16::MIN,
+                        ly: i16::MAX,
+                        rx: -2,
+                        ry: 258,
+                    },
+                },
+                vec![
+                    6, 3, 0x80, 1, 1, 0xFF, 0x80, 0, 0x7F, 0xFF, 0xFF, 0xFE, 1, 2,
+                ],
+                14,
+            ),
+            (
+                BinaryFrame::GamepadRumble {
+                    index: 1,
+                    low_freq: 0x0102,
+                    high_freq: u16::MAX,
+                },
+                vec![7, 1, 1, 2, 0xFF, 0xFF],
+                6,
+            ),
         ]
     }
 
@@ -254,6 +377,8 @@ mod tests {
             (&[1, 0x04], ProtoError::InvalidFlags(0x04)),
             (&[5, 0, 4, 2], ProtoError::InvalidKeyState(2)),
             (&[5, 0, 4, 1, 0], ProtoError::TrailingBytes(1)),
+            (&[6; 15], ProtoError::TrailingBytes(1)),
+            (&[7; 8], ProtoError::TrailingBytes(2)),
             (
                 &[4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2],
                 ProtoError::TrailingBytes(2),

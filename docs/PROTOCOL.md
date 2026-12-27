@@ -118,6 +118,7 @@ Unknown bits are ignored.
 | 14 | `QUIC_MEDIA` (see [QUIC media](#quic-media)) |
 | 15 | `STREAM_QUALITY` (see [Stream quality](#stream-quality)) |
 | 16 | `KEEP_AWAKE` (see [Keeping the host awake](#keeping-the-host-awake)) |
+| 17 | `GAMEPAD` (see [Gamepads](#gamepads)) |
 
 ## Binary frames
 
@@ -131,12 +132,14 @@ WebSocket message, QUIC stream or datagram.
 | `0x03` | Microphone, Opus, client → host | data: rest |
 | `0x04` | Relative mouse move | `dx: i32`, `dy: i32` |
 | `0x05` | Raw key | `hid_usage: u16`, `down: u8` (0 or 1) |
+| `0x06` | [Gamepad](#gamepads), client → host | `index: u8`, `buttons: u16`, `left_trigger: u8`, `right_trigger: u8`, `lx: i16`, `ly: i16`, `rx: i16`, `ry: i16` |
+| `0x07` | [Gamepad rumble](#gamepads), host → client | `index: u8`, `low_freq: u16`, `high_freq: u16` |
 
 Video flag bit 0 marks a keyframe. Bit 1 marks HEVC; without it, the frame is H.264. The other bits
 must be zero.
 
 Decoders reject unknown types, short headers, reserved flag bits, other `down` values, and
-extra bytes after the fixed-size frames `0x04` and `0x05`.
+extra bytes after the fixed-size frames `0x04` to `0x07`.
 
 ## QUIC media
 
@@ -160,6 +163,8 @@ generations, which can still arrive on the transport before.
 | Video | A unidirectional stream for each frame, opened in the order of the frames |
 | Audio | A datagram, or a unidirectional stream if it is too large for one. PCM always is |
 | Relative mouse move, microphone | A datagram, or a unidirectional stream |
+| Gamepad | A datagram. Hosts also take a unidirectional stream |
+| Gamepad rumble | A datagram. When both motors stop, also the WebSocket |
 | Raw key | The WebSocket, because nothing makes up for a lost key. Hosts also take it over QUIC |
 
 Clients read all streams at the same time. Each picture builds on the one before, so they decode
@@ -200,6 +205,35 @@ all held keys and buttons when the mode changes or the connection ends.
 The host's user can turn off input, the clipboard, sound and file transfer for a session at any
 time, and on again. The host then ignores or leaves out the messages in question without telling the
 client; file requests get `403`, and transfers that are running break off.
+
+### Gamepads
+
+Hosts that can make virtual Xbox 360 gamepads set `GAMEPAD`. Older hosts don't know the frame and
+hang up, so clients send it only to those. On Windows it takes the
+[ViGEmBus](https://github.com/nefarius/ViGEmBus) driver; the host looks for it at every connection.
+
+Frame `0x06` has everything that is held on one gamepad, in both input modes. `index` is 0 to 3;
+hosts ignore others. The first frame for an index plugs that gamepad in, and it stays until the
+session ends. Triggers go from 0 to 255. Sticks go from -32768 to 32767, and positive is right and
+**up**. `buttons` has the bits of XInput:
+
+| Bit | Button | Bit | Button |
+| --- | --- | --- | --- |
+| `0x0001` | D-pad up | `0x0100` | Left shoulder |
+| `0x0002` | D-pad down | `0x0200` | Right shoulder |
+| `0x0004` | D-pad left | `0x0400` | Guide |
+| `0x0008` | D-pad right | `0x1000` | A |
+| `0x0010` | Start | `0x2000` | B |
+| `0x0020` | Back | `0x4000` | X |
+| `0x0040` | Left stick pressed | `0x8000` | Y |
+| `0x0080` | Right stick pressed | | |
+
+Datagrams can get lost or arrive out of order. So clients send a frame when something changes, repeat
+it about every 100 ms while anything is held, and also repeat the first few with nothing held. A
+gamepad that nobody touches sends nothing. Clients let go of everything when they lose focus.
+
+Frame `0x07` has the speed of the motors from now on, 0 to 65535: `low_freq` for the heavy one and
+`high_freq` for the light one. Clients stop both when they lose focus or the connection.
 
 ### Automatic game mode
 

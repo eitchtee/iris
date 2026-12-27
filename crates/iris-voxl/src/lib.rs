@@ -2,7 +2,7 @@
 //! [voxl](https://github.com/tembo/voxl). See `UPSTREAM.md` for what differs.
 //!
 //! Iris code should build on [`live_capture`], [`live_audio`], [`live_input`], [`encoder_trait`],
-//! [`displays`], [`follow`], [`mouse_grab`], [`cursor_shape`], [`clipboard`] and
+//! [`displays`], [`follow`], [`mouse_grab`], [`cursor_shape`], [`clipboard`], [`gamepad`] and
 //! [`protected_windows`]; the other modules are voxl's own.
 
 // Upstream code that was private to voxl and never documented for callers.
@@ -33,6 +33,7 @@ pub mod encoder_trait;
 pub mod file_drop;
 pub mod files;
 pub mod follow;
+pub mod gamepad;
 pub mod help;
 pub mod hub;
 pub mod hw_encoder;

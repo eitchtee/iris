@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use iris_proto::auth::{content_sha256, DeviceId, DeviceIdentity};
-use iris_proto::frame::BinaryFrame;
+use iris_proto::frame::{BinaryFrame, GamepadState};
 use iris_proto::hid::HidUsage;
 use iris_proto::protocol::*;
 use iris_proto::ProtoError;
@@ -31,6 +31,7 @@ use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream,
 
 use crate::backends::decoder::hevc_decode_available;
 use crate::clipboard::ClipboardUpdate;
+use crate::gamepad::Rumble;
 use crate::quic::{self, QuicLink};
 use crate::state::{MediaTransportPref, StreamStats, DEFAULT_PORT};
 
@@ -66,7 +67,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::CURSOR_SHAPE.0
         | Capabilities::QUIC_MEDIA.0
         | Capabilities::STREAM_QUALITY.0
-        | Capabilities::KEEP_AWAKE.0,
+        | Capabilities::KEEP_AWAKE.0
+        | Capabilities::GAMEPAD.0,
 );
 
 #[derive(Debug, Clone)]
@@ -110,6 +112,7 @@ pub enum ClientEvent {
     VideoFrame(BinaryFrame),
     /// One Opus packet.
     AudioPacket(Bytes),
+    GamepadRumble(Rumble),
     Pong {
         rtt_ms: f32,
     },
@@ -147,6 +150,11 @@ pub enum ClientCommand {
     SendRawKey {
         hid_usage: HidUsage,
         down: bool,
+    },
+    /// Not sent to hosts without [`Capabilities::GAMEPAD`].
+    SendGamepad {
+        index: u8,
+        state: GamepadState,
     },
     SendSas,
     /// Whether the host silences its own speakers.
@@ -687,6 +695,15 @@ where
                 frame if !newest.admits(&frame) => continue,
                 frame @ BinaryFrame::Video { .. } => ClientEvent::VideoFrame(frame),
                 BinaryFrame::Audio { data, .. } => ClientEvent::AudioPacket(data),
+                BinaryFrame::GamepadRumble {
+                    index,
+                    low_freq,
+                    high_freq,
+                } => ClientEvent::GamepadRumble(Rumble {
+                    index,
+                    low_freq,
+                    high_freq,
+                }),
                 _ => continue,
             },
             Message::Text(json) => match serde_json::from_str(&json)? {
@@ -743,6 +760,7 @@ fn understands(host: Capabilities, command: &ClientCommand) -> bool {
         ClientCommand::SetMediaTransport(_) => host.contains(Capabilities::QUIC_MEDIA),
         ClientCommand::SetStreamQuality(_) => host.contains(Capabilities::STREAM_QUALITY),
         ClientCommand::SetKeepHostAwake(_) => host.contains(Capabilities::KEEP_AWAKE),
+        ClientCommand::SendGamepad { .. } => host.contains(Capabilities::GAMEPAD),
         _ => true,
     }
 }
@@ -775,8 +793,12 @@ where
                     if !understands(host, &command) {
                         continue;
                     }
-                    // The next movement makes up for a lost one. Nothing would for a lost key.
-                    let expendable = matches!(command, ClientCommand::SendRawMouse { .. });
+                    // The next movement makes up for a lost one, and gamepads repeat themselves.
+                    // Nothing would make up for a lost key.
+                    let expendable = matches!(
+                        command,
+                        ClientCommand::SendRawMouse { .. } | ClientCommand::SendGamepad { .. }
+                    );
                     match (encode(command)?, &*quic.borrow()) {
                         (Message::Binary(data), Some(connection))
                             if expendable && connection.send_datagram(data.clone()).is_ok() =>
@@ -811,6 +833,9 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         }
         ClientCommand::SendRawKey { hid_usage, down } => {
             return binary(BinaryFrame::RawKey { hid_usage, down })
+        }
+        ClientCommand::SendGamepad { index, state } => {
+            return binary(BinaryFrame::Gamepad { index, state })
         }
         ClientCommand::SelectDisplay(display_id) => ControlMessage::SelectDisplay { display_id },
         ClientCommand::SetFollowMode(mode) => ControlMessage::SetFollowMode { mode },
@@ -1151,7 +1176,12 @@ mod tests {
             timestamp_us: 1,
             data: packet.clone(),
         };
-        for frame in [&video, &audio] {
+        let rumble = BinaryFrame::GamepadRumble {
+            index: 1,
+            low_freq: 2,
+            high_freq: 3,
+        };
+        for frame in [&video, &audio, &rumble] {
             let mut encoded = BytesMut::new();
             frame.encode(&mut encoded);
             let message = Message::Binary(encoded.freeze());
@@ -1159,6 +1189,13 @@ mod tests {
         }
         assert_eq!(events.recv().await, Some(ClientEvent::VideoFrame(video)));
         assert_eq!(events.recv().await, Some(ClientEvent::AudioPacket(packet)));
+        let rumble = Rumble {
+            index: 1,
+            low_freq: 2,
+            high_freq: 3,
+        };
+        let rumbles = ClientEvent::GamepadRumble(rumble);
+        assert_eq!(events.recv().await, Some(rumbles));
 
         for grabbed in [true, false] {
             say(&mut socket, ControlMessage::MouseGrabChanged { grabbed }).await;

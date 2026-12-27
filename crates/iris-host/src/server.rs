@@ -105,7 +105,7 @@ pub struct HostStatus {
 /// What a session may do, besides showing the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPermissions {
-    /// Keyboard, mouse and Ctrl+Alt+Del.
+    /// Keyboard, mouse, gamepads and Ctrl+Alt+Del.
     pub input: bool,
     /// Both ways.
     pub clipboard: bool,

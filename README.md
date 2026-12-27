@@ -56,6 +56,7 @@ VideoToolbox on macOS. The default build needs no FFmpeg, x264 or other C librar
 | --- | --- |
 | **Sound** | Hear the host, mute its speakers meanwhile, or mute it on your side |
 | **Clipboard** | Text and images, in both directions |
+| **Gamepads** | Up to four, as Xbox 360 gamepads on Windows hosts that have the [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver. Windows clients also pass on rumble |
 | **File transfer** | Browse the host's drives and folders, and upload and download |
 
 ### Security

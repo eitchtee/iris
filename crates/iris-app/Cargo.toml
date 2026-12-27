@@ -19,6 +19,7 @@ dirs = "6"
 form_urlencoded = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 gethostname = "1"
+gilrs = "0.11.2"
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["font-kit"] }
 http-body-util = "0.1"

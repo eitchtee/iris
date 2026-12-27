@@ -129,6 +129,7 @@ windows = { version = "0.61", features = [
 	"Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.61"
+vigem-client = { version = "0.1.4", features = ["unstable_xtarget_notification"] }
 
 [dev-dependencies]
 # Proves that what the encoders make can be shown.
@@ -136,7 +137,8 @@ iris-decode = { path = "../iris-decode" }
 
 [target.'cfg(windows)'.dev-dependencies]
 # Shaders that keep the GPU busy.
-windows = { version = "0.61", features = ["Win32_Graphics_Direct3D_Fxc"] }
+# And reading the virtual gamepads back.
+windows = { version = "0.61", features = ["Win32_Graphics_Direct3D_Fxc", "Win32_UI_Input_XboxController"] }
 
 [build-dependencies]
 bindgen = "0.72"

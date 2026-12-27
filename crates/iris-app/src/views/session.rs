@@ -30,6 +30,7 @@ use crate::audio::Sound;
 use crate::capture_bridge::{native_window, CaptureFailure, SessionCaptureBridge};
 use crate::client::{ClientCommand, ClientEvent, ConnectOptions, ConnectedHost, IrisClient};
 use crate::clipboard::{self, ClipboardSync, ClipboardSyncGuard, SharedGuard};
+use crate::gamepad::{Rumble, SessionGamepads};
 use crate::icons;
 use crate::integration::{
     DecoderFactory, FileSession, FileTransferBridge, FrameReceiver, VideoError, VideoPicture,
@@ -153,6 +154,7 @@ pub struct SessionView {
     toolbar_bounds: Bounds<Pixels>,
     capture: SessionCaptureBridge,
     capture_failure: Option<CaptureFailure>,
+    gamepads: SessionGamepads,
     /// Says what the escape chord released, until its timer ends.
     release_toast: Option<(String, Task<()>)>,
     keys: KeyForwarder,
@@ -200,6 +202,7 @@ impl EventEmitter<SessionEvent> for SessionView {}
 struct Connection {
     client: IrisClient,
     capture: SessionCaptureBridge,
+    gamepads: SessionGamepads,
     updates: Task<()>,
     pictures: Task<()>,
 }
@@ -259,6 +262,7 @@ impl SessionView {
             toolbar_bounds: Bounds::default(),
             capture: connection.capture,
             capture_failure: None,
+            gamepads: connection.gamepads,
             release_toast: None,
             keys: KeyForwarder::default(),
             capture_hides_keys: cfg!(target_os = "macos"),
@@ -306,6 +310,7 @@ impl SessionView {
         self.client = connection.client;
         self.capture = connection.capture;
         self.capture_failure = None;
+        self.gamepads = connection.gamepads;
         self._updates = connection.updates;
         self._pictures = connection.pictures;
         self.phase = Phase::Connecting;
@@ -555,6 +560,7 @@ impl SessionView {
         self.clipboard = None;
         self.leave_picture();
         self.input_active = false;
+        self.gamepads.set_active(false);
         self.forget_held();
         self.drop_picture(cx);
         cx.emit(SessionEvent::Ended);
@@ -602,6 +608,12 @@ impl SessionView {
         if !window.is_window_active() {
             self.leave_picture();
         }
+        // Whatever has the focus in the window, because nothing here uses gamepads.
+        self.gamepads.set_active(
+            self.is_live()
+                && window.is_window_active()
+                && self.hud.capabilities.contains(Capabilities::GAMEPAD),
+        );
         let active =
             self.is_live() && window.is_window_active() && self.screen_focus.is_focused(window);
         if active == self.input_active {
@@ -2262,15 +2274,18 @@ fn connect(
     });
     // Weak, because a sender would keep the session open.
     let commands = client.sender().downgrade();
+    let gamepads = SessionGamepads::new(commands.clone());
+    let rumble = gamepads.rumbler();
     let muted = muted.clone();
     std::thread::spawn(move || {
         let mut sound = Sound::new(muted);
         let play = |packet: &[u8]| sound.play(packet);
-        pump(received, decoder, play, commands, updates, pictures);
+        pump(received, decoder, play, rumble, commands, updates, pictures);
     });
     Connection {
         client,
         capture,
+        gamepads,
         updates: cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = pending_updates.recv().await {
                 let handled = this.update_in(cx, |this, window, cx| {
@@ -2297,11 +2312,13 @@ fn connect(
     }
 }
 
-/// Decodes video in order, plays sound and passes everything else on. The UI gets only the newest picture.
+/// Decodes video in order, plays sound and rumble, and passes everything else on. The UI gets only
+/// the newest picture.
 fn pump(
     mut events: mpsc::Receiver<ClientEvent>,
     factory: Option<DecoderFactory>,
     mut play: impl FnMut(&[u8]) -> Result<(), String>,
+    rumble: impl Fn(Rumble),
     commands: mpsc::WeakUnboundedSender<ClientCommand>,
     updates: mpsc::UnboundedSender<Update>,
     pictures: watch::Sender<Option<VideoPicture>>,
@@ -2317,6 +2334,10 @@ fn pump(
                 if let Err(error) = play(&packet) {
                     let _ = updates.send(Update::MediaError(error));
                 }
+                continue;
+            }
+            ClientEvent::GamepadRumble(motors) => {
+                rumble(motors);
                 continue;
             }
             event => {
@@ -2681,6 +2702,7 @@ mod tests {
                 played.extend_from_slice(packet);
                 Ok(())
             },
+            |_| {},
             client.sender().downgrade(),
             updates,
             pictures,
@@ -2827,6 +2849,7 @@ mod tests {
         let (client, commands) = IrisClient::for_test();
         let (view, cx) = cx.add_window_view(|window, cx| {
             let connection = Connection {
+                gamepads: SessionGamepads::new(client.sender().downgrade()),
                 client,
                 capture: capture.bridge(),
                 updates: Task::ready(()),
@@ -3014,6 +3037,29 @@ mod tests {
         });
         press(cx, "x");
         assert_eq!(sent(&mut commands), []);
+    }
+
+    #[gpui::test]
+    fn gamepads_go_only_to_the_focused_window_of_a_host_that_takes_them(cx: &mut TestAppContext) {
+        let (view, _commands, cx) = live_view(None, cx);
+        let active = |cx: &VisualTestContext| view.read_with(cx, |v, _| v.gamepads.is_active());
+        connect_with(&view, Capabilities::default(), cx);
+        assert!(!active(cx));
+        connect_with(&view, Capabilities::GAMEPAD, cx);
+        assert!(active(cx));
+        // The toolbar is in the same window.
+        view.update_in(cx, |view, window, cx| view.hud_focus.focus(window, cx));
+        cx.run_until_parked();
+        assert!(active(cx));
+        cx.deactivate_window();
+        assert!(!active(cx));
+        view.update_in(cx, |_, window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(active(cx));
+        let reason = "gone".into();
+        let lost = ClientEvent::Reconnecting { attempt: 1, reason };
+        client_event(&view, lost, cx);
+        assert!(!active(cx));
     }
 
     fn commands(receiver: &mut mpsc::UnboundedReceiver<ClientCommand>) -> Vec<ClientCommand> {

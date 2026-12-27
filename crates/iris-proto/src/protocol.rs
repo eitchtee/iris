@@ -44,6 +44,11 @@ impl Capabilities {
     /// The host can keep its displays on, for clients that ask with
     /// [`ControlMessage::SetKeepHostAwake`].
     pub const KEEP_AWAKE: Self = Self(1 << 16);
+    /// The host has virtual gamepads, for clients that send [`BinaryFrame::Gamepad`]. Older hosts
+    /// hang up at it.
+    ///
+    /// [`BinaryFrame::Gamepad`]: crate::frame::BinaryFrame::Gamepad
+    pub const GAMEPAD: Self = Self(1 << 17);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

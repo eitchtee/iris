@@ -19,7 +19,7 @@ use iris_host::{
 };
 use iris_proto::{
     auth::{content_sha256, DeviceIdentity},
-    frame::BinaryFrame,
+    frame::{gamepad_buttons, BinaryFrame, GamepadState},
     hid::HidUsage,
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, CursorShape,
@@ -30,6 +30,7 @@ use iris_proto::{
 use iris_voxl::{
     encoder_trait::{hevc_encode_available, FrameFormat},
     follow::FocusSample,
+    gamepad::{GamepadInjector, RumbleEvent},
     live_input::{Injected, KeyAction, MockInputInjector},
     mouse_grab::GrabSample,
 };
@@ -72,6 +73,43 @@ struct TestBackend {
     cursor: Arc<Mutex<Vec<(String, bool)>>>,
     /// The qualities that capturing was told, and the display it was on.
     qualities: Arc<Mutex<Vec<(String, StreamQuality)>>>,
+    gamepads: Arc<Mutex<Vec<GamepadCall>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GamepadCall {
+    Created,
+    Update(u8, GamepadState),
+    ReleaseAll,
+    Dropped,
+}
+
+/// Rumbles as fast as the triggers are held.
+struct MockGamepads {
+    calls: Arc<Mutex<Vec<GamepadCall>>>,
+    on_rumble: Box<dyn Fn(RumbleEvent) + Send + Sync>,
+}
+
+impl GamepadInjector for MockGamepads {
+    fn update(&mut self, index: u8, state: GamepadState) -> Result<(), String> {
+        self.calls.lock().push(GamepadCall::Update(index, state));
+        (self.on_rumble)(RumbleEvent {
+            index,
+            low_freq: state.left_trigger.into(),
+            high_freq: state.right_trigger.into(),
+        });
+        Ok(())
+    }
+
+    fn release_all(&mut self) {
+        self.calls.lock().push(GamepadCall::ReleaseAll);
+    }
+}
+
+impl Drop for MockGamepads {
+    fn drop(&mut self) {
+        self.calls.lock().push(GamepadCall::Dropped);
+    }
 }
 
 fn display(id: &str, width: u32) -> DisplayInfo {
@@ -153,6 +191,15 @@ impl HostBackend for TestBackend {
 
     fn wake_display(&self) {
         self.done.lock().push("wake".into());
+    }
+
+    fn gamepads(
+        &self,
+        on_rumble: Box<dyn Fn(RumbleEvent) + Send + Sync>,
+    ) -> Result<Box<dyn GamepadInjector>, String> {
+        let calls = self.gamepads.clone();
+        calls.lock().push(GamepadCall::Created);
+        Ok(Box::new(MockGamepads { calls, on_rumble }))
     }
 
     fn audio(&self) -> Option<mpsc::Receiver<BinaryFrame>> {
@@ -508,6 +555,18 @@ impl Client {
                         return (keyframe, display_gen, codec);
                     }
                     other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Skips to the next binary frame that is no video.
+    async fn not_video(&mut self) -> BinaryFrame {
+        loop {
+            if let Message::Binary(data) = self.next().await.expect("the host hung up") {
+                let frame = BinaryFrame::decode(data).unwrap();
+                if !matches!(frame, BinaryFrame::Video { .. }) {
+                    return frame;
                 }
             }
         }
@@ -2172,6 +2231,70 @@ async fn input_can_be_turned_off_and_on() {
         down: true,
     };
     assert_eq!(done(), ["sas".into(), format!("one: {raw_key:?}")]);
+}
+
+#[tokio::test]
+async fn gamepads_reach_the_injector_and_rumble_comes_back() {
+    use GamepadCall::*;
+
+    let mut f = start().await;
+    let (mut client, token) = Client::paired(&f).await;
+    let id = session_id(&mut f).await;
+    let state = |left_trigger| GamepadState {
+        buttons: gamepad_buttons::A,
+        left_trigger,
+        ly: i16::MAX,
+        ..Default::default()
+    };
+    let gamepad = |index, state| BinaryFrame::Gamepad { index, state };
+    let rumble = |index, low_freq| BinaryFrame::GamepadRumble {
+        index,
+        low_freq,
+        high_freq: 0,
+    };
+    let calls = f.backend.gamepads.clone();
+    let has = |call: GamepadCall| calls.lock().contains(&call);
+
+    client.sync().await;
+    assert_eq!(*calls.lock(), [], "plugged in before there was any input");
+    client.send_frame(gamepad(4, state(9))).await;
+    client.send_frame(gamepad(1, state(5))).await;
+    assert_eq!(client.not_video().await, rumble(1, 5));
+    assert_eq!(*calls.lock(), [Created, Update(1, state(5))]);
+
+    let input = false;
+    f.host
+        .set_session_permissions(id, SessionPermissions { input, ..ALL });
+    eventually(|| has(ReleaseAll)).await;
+    client.send_frame(gamepad(1, state(6))).await;
+    client.sync().await;
+    f.host.set_session_permissions(id, ALL);
+    client.sync().await;
+
+    let quic = attach(&f.host, &token).await.unwrap();
+    // The video that goes over QUIC first shows that rumble does too.
+    quic_frame(&quic).await;
+    for low_freq in [7, 0] {
+        let mut buffer = Default::default();
+        gamepad(0, state(low_freq)).encode(&mut buffer);
+        quic.send_datagram(buffer.freeze()).unwrap();
+        let expected = (rumble(0, low_freq.into()), true);
+        assert_eq!(quic_frame(&quic).await, expected);
+    }
+    // Only the stop also goes the safe way.
+    assert_eq!(client.not_video().await, rumble(0, 0));
+
+    drop(client);
+    eventually(|| has(Dropped)).await;
+    let expected = [
+        Created,
+        Update(1, state(5)),
+        ReleaseAll,
+        Update(0, state(7)),
+        Update(0, state(0)),
+        Dropped,
+    ];
+    assert_eq!(*calls.lock(), expected);
 }
 
 #[tokio::test]

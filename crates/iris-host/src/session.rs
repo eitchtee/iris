@@ -18,7 +18,7 @@ use bytes::BytesMut;
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use iris_proto::{
     auth::{content_sha256, verify_challenge, DeviceId},
-    frame::BinaryFrame,
+    frame::{BinaryFrame, GamepadState, MAX_GAMEPADS},
     protocol::{
         AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage, DesktopState,
         DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, ServerHello, StreamQuality,
@@ -29,6 +29,7 @@ use iris_voxl::{
     cursor_shape::CursorShapeTracker,
     encoder_trait::{create_encoder, EncoderConfig, Frame, Plane, VideoEncoder},
     follow::FollowController,
+    gamepad::RumbleEvent,
     keep_awake::KeepAwakeGuard,
     mouse_grab::MouseGrabDetector,
 };
@@ -395,7 +396,7 @@ async fn copied(clipboard: &mut watch::Receiver<Option<ClipboardContent>>) -> Cl
 /// While there is a QUIC connection, it takes the sound and video. The WebSocket never waits for it.
 async fn write(
     mut sink: SplitSink<WebSocket, Message>,
-    mut out: mpsc::Receiver<String>,
+    mut out: mpsc::Receiver<Message>,
     mut audio: Option<mpsc::Receiver<BinaryFrame>>,
     mut video: mpsc::Receiver<BinaryFrame>,
     generation: Arc<AtomicU32>,
@@ -411,7 +412,7 @@ async fn write(
         let message = tokio::select! {
             biased;
             text = out.recv() => match text {
-                Some(text) => Message::Text(text.into()),
+                Some(message) => message,
                 None => break,
             },
             _ = ping.tick() => Message::Ping(Default::default()),
@@ -496,7 +497,7 @@ struct Session {
     client: ClientHello,
     allowed: watch::Receiver<SessionPermissions>,
     token: String,
-    out: mpsc::Sender<String>,
+    out: mpsc::Sender<Message>,
     video: mpsc::Sender<BinaryFrame>,
     route: watch::Sender<Route>,
     /// `display_gen` of the current picture. Frames from before it moved on are dropped.
@@ -514,6 +515,9 @@ struct Session {
     mouse_grab: MouseGrabDetector,
     cursor_shape: CursorShapeTracker,
     mode: InputMode,
+    /// To the thread that has the virtual gamepads, since the first input for one. It unplugs them
+    /// when this is dropped.
+    gamepads: Option<Sender<GamepadInput>>,
     /// Set while the client wants the displays to stay on.
     keep_awake: Option<KeepAwakeGuard>,
     /// Of the client's last update, and of ours.
@@ -545,7 +549,7 @@ impl Session {
     fn new(
         host: Arc<Host>,
         client: ClientHello,
-        out: mpsc::Sender<String>,
+        out: mpsc::Sender<Message>,
         video: mpsc::Sender<BinaryFrame>,
         generation: Arc<AtomicU32>,
         permissions: watch::Sender<SessionPermissions>,
@@ -596,6 +600,7 @@ impl Session {
             mouse_grab: MouseGrabDetector::default(),
             cursor_shape: CursorShapeTracker::default(),
             mode: InputMode::Desktop,
+            gamepads: None,
             keep_awake: None,
             clipboard_sequence: None,
             clipboard_sent: 0,
@@ -605,7 +610,7 @@ impl Session {
 
     fn send(&self, message: &ControlMessage) -> Result<(), Ended> {
         self.out
-            .try_send(json(message)?)
+            .try_send(Message::Text(json(message)?.into()))
             .map_err(|_| "the client stopped reading".into())
     }
 
@@ -804,6 +809,9 @@ impl Session {
         let allowed = *self.allowed.borrow();
         if !allowed.input {
             self.release_all();
+            if let Some(gamepads) = &self.gamepads {
+                let _ = gamepads.send(GamepadInput::ReleaseAll);
+            }
         }
         if !allowed.clipboard {
             // Either side may copy something else before it is allowed again.
@@ -843,7 +851,9 @@ impl Session {
                     BinaryFrame::RawKey { hid_usage, down } => {
                         self.input(InputEvent::RawKey { hid_usage, down })
                     }
-                    BinaryFrame::Mic { .. }
+                    BinaryFrame::Gamepad { index, state } => self.gamepad(index, state),
+                    BinaryFrame::GamepadRumble { .. }
+                    | BinaryFrame::Mic { .. }
                     | BinaryFrame::Video { .. }
                     | BinaryFrame::Audio { .. } => {}
                 }
@@ -967,11 +977,100 @@ impl Session {
         }
     }
 
+    fn gamepad(&mut self, index: u8, state: GamepadState) {
+        if !self.allowed.borrow().input || index >= MAX_GAMEPADS {
+            return;
+        }
+        if self.gamepads.is_none() {
+            self.gamepads = Some(self.plug_gamepads());
+        }
+        if let Some(gamepads) = &self.gamepads {
+            // Fails if there can be none, which has been logged.
+            let _ = gamepads.send(GamepadInput::Update(index, state));
+        }
+    }
+
+    /// Has a thread of its own, because plugging one in takes a while.
+    fn plug_gamepads(&self) -> Sender<GamepadInput> {
+        let backend = self.host.backend.clone();
+        // Weak, because the writer finishes once the session has dropped its sender.
+        let (route, out) = (self.route.subscribe(), self.out.downgrade());
+        let on_rumble = Box::new(move |rumble| send_rumble(rumble, &route, &out));
+        let (sender, inputs) = channel();
+        tokio::task::spawn_blocking(move || {
+            let mut injector = match backend.gamepads(on_rumble) {
+                Ok(injector) => injector,
+                Err(e) => return log::warn!("no gamepads: {e}"),
+            };
+            while let Ok(first) = inputs.recv() {
+                // Only the newest of each, so that delay can't build up.
+                let mut newest = [None; MAX_GAMEPADS as usize];
+                for input in std::iter::once(first).chain(inputs.try_iter()) {
+                    match input {
+                        GamepadInput::Update(index, state) => {
+                            newest[usize::from(index)] = Some(state);
+                        }
+                        GamepadInput::ReleaseAll => {
+                            newest = Default::default();
+                            injector.release_all();
+                        }
+                    }
+                }
+                for (index, state) in (0..).zip(newest) {
+                    let Some(state) = state else { continue };
+                    if let Err(e) = injector.update(index, state) {
+                        log::debug!("gamepad {index}: {e}");
+                    }
+                }
+            }
+        });
+        sender
+    }
+
     fn release_all(&self) {
         // Also once input is no longer allowed.
         self.host
             .backend
             .input(InputEvent::ReleaseAllKeys, self.active.as_ref());
+    }
+}
+
+enum GamepadInput {
+    Update(u8, GamepadState),
+    ReleaseAll,
+}
+
+/// Tells the client over QUIC if it can, and otherwise over the WebSocket.
+fn send_rumble(
+    rumble: RumbleEvent,
+    route: &watch::Receiver<Route>,
+    out: &mpsc::WeakSender<Message>,
+) {
+    let RumbleEvent {
+        index,
+        low_freq,
+        high_freq,
+    } = rumble;
+    let mut buffer = BytesMut::new();
+    BinaryFrame::GamepadRumble {
+        index,
+        low_freq,
+        high_freq,
+    }
+    .encode(&mut buffer);
+    let data = buffer.freeze();
+    let quic = route.borrow().quic.clone();
+    let sent = quic.is_some_and(|quic| quic.send_datagram(data.clone()).is_ok());
+    // If this one got lost, the motors would never stop.
+    let stop = (low_freq, high_freq) == (0, 0);
+    if sent && !stop {
+        return;
+    }
+    if let Some(out) = out.upgrade() {
+        // Leaves room for control messages, without which the session would end.
+        if stop || out.capacity() > out.max_capacity() / 2 {
+            let _ = out.try_send(Message::Binary(data));
+        }
     }
 }
 
@@ -1000,7 +1099,7 @@ impl Stats {
         }
     }
 
-    fn report(&mut self, codec: VideoCodec, out: &mpsc::WeakSender<String>) {
+    fn report(&mut self, codec: VideoCodec, out: &mpsc::WeakSender<Message>) {
         let elapsed = self.since.elapsed();
         if elapsed < STATS_INTERVAL {
             return;
@@ -1014,7 +1113,7 @@ impl Stats {
         *self = Self::new();
         // Clients that read too slowly can do without.
         if let (Some(out), Ok(text)) = (out.upgrade(), json(&message)) {
-            let _ = out.try_send(text);
+            let _ = out.try_send(Message::Text(text.into()));
         }
     }
 }
@@ -1081,7 +1180,7 @@ fn stream(
     show: Show,
     shows: Receiver<Show>,
     video: &mpsc::Sender<BinaryFrame>,
-    out: &mpsc::WeakSender<String>,
+    out: &mpsc::WeakSender<Message>,
 ) -> Result<(), String> {
     let mailbox = Mailbox::default();
     thread::scope(|scope| {
@@ -1238,7 +1337,7 @@ type NewEncoder = fn(&EncoderConfig) -> Result<Box<dyn VideoEncoder>, String>;
 fn encode(
     mailbox: &Mailbox,
     video: &mpsc::Sender<BinaryFrame>,
-    out: &mpsc::WeakSender<String>,
+    out: &mpsc::WeakSender<Message>,
     new_encoder: NewEncoder,
 ) -> Result<(), String> {
     let _close = Close(mailbox);
@@ -1654,7 +1753,7 @@ mod live_tests {
                 // Ends the stream, and the scrolling.
                 drop((frames, stop));
                 println!("{}: {fps:.1} fps", display.id);
-                while let Ok(text) = stats.try_recv() {
+                while let Ok(Message::Text(text)) = stats.try_recv() {
                     println!("  {text}");
                 }
                 assert!(fps >= 55.0, "{fps:.1} fps");
