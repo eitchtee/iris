@@ -1493,14 +1493,15 @@ async fn displays_match_the_client_and_always_get_their_own_resolution_back() {
         changed(&mut client, id, width).await;
     }
     assert_eq!(log(), [""; 0]);
-    // One that comes back is matched again.
+    // When one goes or comes back, the system may have undone the others too.
     *f.backend.unplugged.lock() = true;
     changed(&mut client, "one", 512).await;
-    assert_eq!(log(), ["two back"]);
+    assert_eq!(log(), ["two back", "one 512", "one back"]);
     *f.backend.unplugged.lock() = false;
-    while log() != ["two 512"] {
+    while f.backend.widths.lock().log.len() < 3 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert_eq!(log(), ["one 512", "one back", "two 512"]);
 
     // Only while the host's user allows input.
     let input = false;
