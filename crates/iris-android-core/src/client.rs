@@ -77,7 +77,8 @@ const CAPABILITIES: Capabilities = Capabilities(
         | Capabilities::PRIVACY_SCREEN.0
         | Capabilities::MATCH_RESOLUTION.0
         | Capabilities::MIC.0
-        | Capabilities::MIC_VIRTUAL_DEVICE.0,
+        | Capabilities::MIC_VIRTUAL_DEVICE.0
+        | Capabilities::BITRATE_LIMIT.0,
 );
 
 /// How the user wants video and sound to travel from a host.
@@ -232,6 +233,8 @@ pub enum ClientCommand {
     SetKeepHostAwake(bool),
     /// Not sent to hosts without [`Capabilities::TARGET_FPS`].
     SetTargetFps(u32),
+    /// In megabits a second. Not sent to hosts without [`Capabilities::BITRATE_LIMIT`].
+    SetBitrateLimit(u32),
     /// The pixels there are for the video, which the host's display is to match, or 0 and 0 for its
     /// own resolution. Not sent to hosts without [`Capabilities::MATCH_RESOLUTION`].
     SetPreferredResolution {
@@ -367,6 +370,7 @@ struct Choices {
     stream_quality: Option<StreamQuality>,
     keep_host_awake: Option<bool>,
     target_fps: Option<u32>,
+    bitrate_limit: Option<u32>,
     preferred_resolution: Option<(u32, u32)>,
     privacy_screen: Option<bool>,
     /// Followed by [`quic::run`].
@@ -385,6 +389,7 @@ impl Choices {
             ClientCommand::SetStreamQuality(quality) => self.stream_quality = Some(*quality),
             ClientCommand::SetKeepHostAwake(on) => self.keep_host_awake = Some(*on),
             ClientCommand::SetTargetFps(fps) => self.target_fps = Some(*fps),
+            ClientCommand::SetBitrateLimit(mbps) => self.bitrate_limit = Some(*mbps),
             ClientCommand::SetPreferredResolution { width, height } => {
                 self.preferred_resolution = Some((*width, *height));
             }
@@ -406,6 +411,7 @@ impl Choices {
         let quality = self.stream_quality.map(ClientCommand::SetStreamQuality);
         let awake = self.keep_host_awake.map(ClientCommand::SetKeepHostAwake);
         let fps = self.target_fps.map(ClientCommand::SetTargetFps);
+        let limit = self.bitrate_limit.map(ClientCommand::SetBitrateLimit);
         let resolution = self.preferred_resolution;
         let resolution = resolution
             .map(|(width, height)| ClientCommand::SetPreferredResolution { width, height });
@@ -420,6 +426,7 @@ impl Choices {
             .chain(quality)
             .chain(awake)
             .chain(fps)
+            .chain(limit)
             .chain(resolution)
             .chain(privacy)
     }
@@ -869,6 +876,7 @@ fn understands(host: Capabilities, command: &ClientCommand) -> bool {
         ClientCommand::SetStreamQuality(_) => host.contains(Capabilities::STREAM_QUALITY),
         ClientCommand::SetKeepHostAwake(_) => host.contains(Capabilities::KEEP_AWAKE),
         ClientCommand::SetTargetFps(_) => host.contains(Capabilities::TARGET_FPS),
+        ClientCommand::SetBitrateLimit(_) => host.contains(Capabilities::BITRATE_LIMIT),
         ClientCommand::SetPreferredResolution { .. } => {
             host.contains(Capabilities::MATCH_RESOLUTION)
         }
@@ -992,6 +1000,7 @@ fn encode(command: ClientCommand) -> Result<Message, ClientError> {
         ClientCommand::SetStreamQuality(quality) => ControlMessage::SetStreamQuality { quality },
         ClientCommand::SetKeepHostAwake(enabled) => ControlMessage::SetKeepHostAwake { enabled },
         ClientCommand::SetTargetFps(fps) => ControlMessage::SetTargetFps { fps },
+        ClientCommand::SetBitrateLimit(mbps) => ControlMessage::SetBitrateLimit { mbps },
         ClientCommand::SetPreferredResolution { width, height } => {
             ControlMessage::SetPreferredResolution { width, height }
         }
@@ -1638,6 +1647,7 @@ mod tests {
         };
         let awake = ControlMessage::SetKeepHostAwake { enabled: true };
         let fast = ControlMessage::SetTargetFps { fps: 120 };
+        let limit = ControlMessage::SetBitrateLimit { mbps: 50 };
         let (width, height) = (2560, 1600);
         let matching = ControlMessage::SetPreferredResolution { width, height };
         let pcm = Bytes::from_static(&[1, 2]);
@@ -1652,6 +1662,7 @@ mod tests {
         client.send(ClientCommand::SetStreamQuality(StreamQuality::Sharp));
         client.send(ClientCommand::SetKeepHostAwake(true));
         client.send(ClientCommand::SetTargetFps(120));
+        client.send(ClientCommand::SetBitrateLimit(50));
         client.send(ClientCommand::SetPreferredResolution { width, height });
         client.send(ClientCommand::HostAction(action));
         client.send(ClientCommand::SendMic(pcm.clone()));
@@ -1668,6 +1679,7 @@ mod tests {
             (old | Capabilities::STREAM_QUALITY, vec![&sharp, &keyframe]),
             (old | Capabilities::KEEP_AWAKE, vec![&awake, &keyframe]),
             (old | Capabilities::TARGET_FPS, vec![&fast, &keyframe]),
+            (old | Capabilities::BITRATE_LIMIT, vec![&limit, &keyframe]),
             (
                 old | Capabilities::MATCH_RESOLUTION,
                 vec![&matching, &keyframe],

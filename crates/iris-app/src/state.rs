@@ -11,7 +11,7 @@ use iris_input_capture::CaptureMode;
 use iris_proto::auth::{DeviceId, DeviceIdentity};
 use iris_proto::protocol::{
     Capabilities, DesktopState, DisplayInfo, FollowMode, InputMode, MediaTransport, StreamQuality,
-    VideoCodec, DEFAULT_TARGET_FPS,
+    VideoCodec, AUTO_BITRATE, DEFAULT_TARGET_FPS,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -196,6 +196,9 @@ pub struct HostSessionPrefs {
     /// One of [`TARGET_FPS`](iris_proto::protocol::TARGET_FPS).
     #[serde(default = "default_target_fps")]
     pub target_fps: u32,
+    /// In megabits a second, one of [`BITRATE_LIMITS`](iris_proto::protocol::BITRATE_LIMITS).
+    #[serde(default)]
+    pub bitrate_limit: u32,
     /// Has the host's displays take the resolution closest to this window while connected.
     #[serde(default)]
     pub match_resolution: bool,
@@ -225,6 +228,7 @@ impl Default for HostSessionPrefs {
             keep_host_awake: true,
             show_stats: false,
             target_fps: DEFAULT_TARGET_FPS,
+            bitrate_limit: AUTO_BITRATE,
             match_resolution: false,
         }
     }
@@ -1264,6 +1268,7 @@ mod tests {
         assert!(expected.keep_client_awake && expected.keep_host_awake);
         assert!(!expected.show_stats);
         assert_eq!(expected.target_fps, AUTO_FPS);
+        assert_eq!(expected.bitrate_limit, AUTO_BITRATE);
         assert!(!expected.match_resolution);
     }
 
@@ -1320,6 +1325,7 @@ mod tests {
             keep_host_awake: false,
             show_stats: true,
             target_fps: 120,
+            bitrate_limit: 50,
             match_resolution: true,
         };
         store.save_host_prefs("a:1", &prefs).unwrap();

@@ -73,6 +73,9 @@ sealed interface SessionControl {
     @Serializable @SerialName("setTargetFps")
     data class SetTargetFps(val fps: Int) : SessionControl
 
+    @Serializable @SerialName("setBitrateLimit")
+    data class SetBitrateLimit(val mbps: Int) : SessionControl
+
     /** Without a size, the host's display gets its own resolution back. */
     @Serializable @SerialName("setPreferredResolution")
     data class SetPreferredResolution(val width: Int, val height: Int) : SessionControl
@@ -243,4 +246,5 @@ object Capabilities {
     const val MATCH_RESOLUTION = 1 shl 21
     const val MIC = 1 shl 22
     const val MIC_VIRTUAL_DEVICE = 1 shl 23
+    const val BITRATE_LIMIT = 1 shl 25
 }

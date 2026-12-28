@@ -6,6 +6,7 @@ import com.iris.android.core.SessionControl
 import com.iris.android.core.SessionEvent
 import com.iris.android.core.VideoCodec
 import com.iris.android.core.json
+import com.iris.android.data.AUTO_BITRATE
 import com.iris.android.data.AUTO_FPS
 import com.iris.android.data.HostSessionPrefs
 import com.iris.android.data.NearbyHost
@@ -133,8 +134,9 @@ class DataTest {
         assertEquals("Desk", Store(folder.root).devices.value.value.single().name)
         assertEquals(1f, store.devices.value.value.single().prefs.pointerSensitivity)
         assertEquals(AUTO_FPS, store.devices.value.value.single().prefs.targetFps)
+        assertEquals(AUTO_BITRATE, store.devices.value.value.single().prefs.bitrateLimit)
         assertFalse(store.devices.value.value.single().prefs.matchResolution)
-        val prefs = HostSessionPrefs(pointerSensitivity = 2.5f, showStats = true, targetFps = 120, matchResolution = true)
+        val prefs = HostSessionPrefs(pointerSensitivity = 2.5f, showStats = true, targetFps = 120, bitrateLimit = 50, matchResolution = true)
         store.updateDevice("a") { it.copy(prefs = prefs) }
         assertEquals(prefs, Store(folder.root).devices.value.value.single().prefs)
 
@@ -152,6 +154,7 @@ class DataTest {
         assertEquals("""{"type":"setPrivacyScreen","enabled":true}""", encode(SessionControl.SetPrivacyScreen(true)))
         assertEquals("""{"type":"sendSas"}""", encode(SessionControl.SendSas))
         assertEquals("""{"type":"setTargetFps","fps":90}""", encode(SessionControl.SetTargetFps(90)))
+        assertEquals("""{"type":"setBitrateLimit","mbps":50}""", encode(SessionControl.SetBitrateLimit(50)))
         val resolution = SessionControl.SetPreferredResolution(2960, 1848)
         assertEquals("""{"type":"setPreferredResolution","width":2960,"height":1848}""", encode(resolution))
         val action = SessionControl.Run(HostAction.TASK_MANAGER)

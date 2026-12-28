@@ -132,6 +132,7 @@ Unknown bits are ignored.
 | 22 | `MIC` (see [Microphone](#microphone)) |
 | 23 | `MIC_VIRTUAL_DEVICE` (see [Microphone](#microphone)) |
 | 24 | `CAMERA_MONITOR` (see [Camera and microphone monitor](#camera-and-microphone-monitor)) |
+| 25 | `BITRATE_LIMIT` (see [Bitrate limit](#bitrate-limit)) |
 
 ## Binary frames
 
@@ -346,7 +347,16 @@ the message and hang up, so clients send it only to hosts that set `TARGET_FPS`.
 session that sent it, and stays on across display switches.
 
 A new choice starts a new generation. No host sends more pictures than its display shows. Above 60, the
-highest bitrate grows with the square root of the frame rate.
+highest bitrate grows with the square root of the frame rate, unless the client sets a limit.
+
+### Bitrate limit
+
+`set_bitrate_limit` has an `mbps`: the most megabits of video that the host sends a second from now on.
+Hosts take more than `100` as `100`. Sessions start with `0`, which leaves it to the host: 18 for 1080p,
+25 for 1440p and 35 for 4K, at 60 pictures a second. Hosts use less when the connection can't carry it
+or the picture doesn't need it, and get to a limit above their own only gradually. Older hosts don't
+know the message and hang up, so clients send it only to hosts that set `BITRATE_LIMIT`. It applies only
+to the session that sent it, and stays on across display switches. A new choice starts a new generation.
 
 ### Matching the client's resolution
 

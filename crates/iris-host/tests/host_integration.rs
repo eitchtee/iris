@@ -766,6 +766,7 @@ async fn unknown_client_pairs_and_stays_paired_across_restarts() {
     let promised = Capabilities::GAME_MODE | Capabilities::MULTI_MONITOR;
     let promised = promised | Capabilities::FILE_TRANSFER | Capabilities::QUIC_MEDIA;
     let promised = promised | Capabilities::KEEP_AWAKE | Capabilities::TARGET_FPS;
+    let promised = promised | Capabilities::BITRATE_LIMIT;
     assert_eq!(client.1, promised);
     assert_eq!(verdict["status"], "pairing_required");
     assert_eq!(f.host.status().connected_clients, 0);
@@ -1436,6 +1437,23 @@ async fn clients_choose_the_frame_rate() {
     // It starts as automatic, for a display that doesn't say.
     let rates = [60, 120, 30, 60, 90, 30, 120, 30, 60];
     assert_eq!(*f.backend.rates.lock(), rates);
+}
+
+#[tokio::test]
+async fn clients_limit_the_bitrate() {
+    let f = start().await;
+    let (mut client, _) = Client::paired(&f).await;
+    assert_eq!(client.video().await, (true, 1));
+    // A repeated choice changes nothing, and neither does more than the most there is.
+    for (limits, display_gen) in [([10, 10], 2), ([100, u32::MAX], 3), ([0, 0], 4)] {
+        for mbps in limits {
+            client.send(ControlMessage::SetBitrateLimit { mbps }).await;
+        }
+        client.sync().await;
+        assert_eq!(client.video().await, (true, display_gen));
+    }
+    client.send(ControlMessage::RequestKeyframe).await;
+    assert_eq!(client.video().await, (true, 5));
 }
 
 #[tokio::test]

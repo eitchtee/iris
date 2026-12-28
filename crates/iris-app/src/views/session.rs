@@ -25,7 +25,7 @@ use iris_proto::auth::DeviceIdentity;
 use iris_proto::frame::BinaryFrame;
 use iris_proto::protocol::{
     Capabilities, FollowMode, HostAction, InputEvent, MediaTransport, MouseButton, StreamQuality,
-    VideoCodec, AUTO_FPS, DEFAULT_TARGET_FPS, TARGET_FPS,
+    VideoCodec, AUTO_BITRATE, AUTO_FPS, BITRATE_LIMITS, DEFAULT_TARGET_FPS, TARGET_FPS,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
@@ -521,6 +521,11 @@ impl SessionView {
         if prefs.target_fps != DEFAULT_TARGET_FPS && has(Capabilities::TARGET_FPS) {
             self.client
                 .send(ClientCommand::SetTargetFps(prefs.target_fps));
+        }
+        // As with this.
+        if prefs.bitrate_limit != AUTO_BITRATE && has(Capabilities::BITRATE_LIMIT) {
+            self.client
+                .send(ClientCommand::SetBitrateLimit(prefs.bitrate_limit));
         }
         self.hud.keep_client_awake = prefs.keep_client_awake;
         self.hud.keep_host_awake = prefs.keep_host_awake;
@@ -1261,6 +1266,12 @@ impl SessionView {
     fn set_target_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
         self.client.send(ClientCommand::SetTargetFps(fps));
         self.change_prefs(|prefs| prefs.target_fps = fps);
+        cx.notify();
+    }
+
+    fn set_bitrate_limit(&mut self, mbps: u32, cx: &mut Context<Self>) {
+        self.client.send(ClientCommand::SetBitrateLimit(mbps));
+        self.change_prefs(|prefs| prefs.bitrate_limit = mbps);
         cx.notify();
     }
 
@@ -2342,6 +2353,9 @@ impl SessionView {
         if has(Capabilities::TARGET_FPS) {
             items.push(self.frame_rate_row(cx).into_any_element());
         }
+        if has(Capabilities::BITRATE_LIMIT) {
+            items.push(self.bitrate_row(cx).into_any_element());
+        }
         if has(Capabilities::AUTO_FOLLOW) {
             items.push(self.follow_row(cx).into_any_element());
         }
@@ -2617,6 +2631,23 @@ impl SessionView {
             };
             choice("fps", name, label, self.target_fps() == fps)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_target_fps(fps, cx)))
+        });
+        choice_row(name, choices)
+    }
+
+    fn bitrate_row(&self, cx: &mut Context<Self>) -> Div {
+        let name = "Most Mbit/s";
+        let limit = self
+            .prefs
+            .as_ref()
+            .map_or(AUTO_BITRATE, |p| p.bitrate_limit);
+        let choices = BITRATE_LIMITS.map(|mbps| {
+            let label = match mbps {
+                AUTO_BITRATE => "Auto".into(),
+                mbps => mbps.to_string(),
+            };
+            choice("bitrate", name, label, limit == mbps)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_bitrate_limit(mbps, cx)))
         });
         choice_row(name, choices)
     }
@@ -4276,6 +4307,7 @@ mod tests {
             view.set_media_transport(MediaTransportPref::Tcp, cx);
             view.set_stream_quality(StreamQuality::Sharp, cx);
             view.set_target_fps(120, cx);
+            view.set_bitrate_limit(50, cx);
             view.toggle_match_resolution(cx);
             view.toggle_keep_client_awake(cx);
             view.toggle_keep_host_awake(cx);
@@ -4307,6 +4339,7 @@ mod tests {
             keep_host_awake: false,
             show_stats: true,
             target_fps: 120,
+            bitrate_limit: 50,
             match_resolution: true,
         };
         assert_eq!(store.load_host_prefs("desk:7890"), chosen);
@@ -4325,6 +4358,7 @@ mod tests {
             hevc,
             ClientCommand::SetStreamQuality(StreamQuality::Sharp),
             ClientCommand::SetTargetFps(120),
+            ClientCommand::SetBitrateLimit(50),
             second,
         ] {
             assert!(sent.contains(&command), "{command:?} is not in {sent:?}");

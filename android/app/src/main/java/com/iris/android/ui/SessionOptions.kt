@@ -52,7 +52,9 @@ import androidx.compose.ui.unit.dp
 import com.iris.android.R
 import com.iris.android.core.Capabilities
 import com.iris.android.core.HostAction
+import com.iris.android.data.AUTO_BITRATE
 import com.iris.android.data.AUTO_FPS
+import com.iris.android.data.BITRATE_LIMITS
 import com.iris.android.data.FollowMode
 import com.iris.android.data.MediaTransportPref
 import com.iris.android.data.StreamQuality
@@ -191,6 +193,11 @@ private fun ViewOptions(
     if (state.has(Capabilities.TARGET_FPS)) {
         Choice("Frame rate", TARGET_FPS, prefs.targetFps, { if (it == AUTO_FPS) "Auto" else "$it" }) {
             session.change { old -> old.copy(targetFps = it) }
+        }
+    }
+    if (state.has(Capabilities.BITRATE_LIMIT)) {
+        Choice("Most Mbit/s", BITRATE_LIMITS, prefs.bitrateLimit, { if (it == AUTO_BITRATE) "Auto" else "$it" }) {
+            session.change { old -> old.copy(bitrateLimit = it) }
         }
     }
     if (state.displays.size > 1) {

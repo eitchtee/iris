@@ -24,7 +24,8 @@ use iris_proto::{
     protocol::{
         valid_target_fps, AuthStatus, Capabilities, ClientHello, ClipboardContent, ControlMessage,
         DesktopState, DisplayInfo, FollowMode, InputEvent, InputMode, MediaTransport, ServerHello,
-        StreamQuality, VideoCodec, AUTO_FPS, DEFAULT_TARGET_FPS, PROTOCOL_VERSION,
+        StreamQuality, VideoCodec, AUTO_BITRATE, AUTO_FPS, BITRATE_LIMITS, DEFAULT_TARGET_FPS,
+        PROTOCOL_VERSION,
     },
 };
 use iris_voxl::{
@@ -173,6 +174,7 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
             | Capabilities::FILE_TRANSFER
             | Capabilities::KEEP_AWAKE
             | Capabilities::TARGET_FPS
+            | Capabilities::BITRATE_LIMIT
             | if host.quic {
                 Capabilities::QUIC_MEDIA
             } else {
@@ -509,6 +511,8 @@ struct Show {
     codec: VideoCodec,
     quality: StreamQuality,
     fps: u32,
+    /// In kilobits a second, if the client chose it.
+    max_kbps: Option<u32>,
 }
 
 /// The threads that capture and encode. They end when this is dropped.
@@ -542,6 +546,7 @@ struct Session {
     codec: VideoCodec,
     quality: StreamQuality,
     target_fps: u32,
+    max_kbps: Option<u32>,
     /// What the client has pixels for, if the displays are to match it.
     preferred_resolution: Option<(u32, u32)>,
     /// By ID, what each display was last matched to, and what gives it its own resolution back when
@@ -657,6 +662,7 @@ impl Session {
             codec: VideoCodec::H264,
             quality: StreamQuality::default(),
             target_fps: DEFAULT_TARGET_FPS,
+            max_kbps: None,
             preferred_resolution: None,
             display_modes: HashMap::new(),
             follow: FollowController::default(),
@@ -894,6 +900,7 @@ impl Session {
             cursor: self.show_cursor,
             codec: self.codec,
             quality: self.quality,
+            max_kbps: self.max_kbps,
         };
         if let Some(stream) = &mut self.stream {
             match stream.show.send(show) {
@@ -1046,6 +1053,14 @@ impl Session {
                     self.restart_stream()?;
                 }
             }
+            ControlMessage::SetBitrateLimit { mbps } => {
+                let most = *BITRATE_LIMITS.last().unwrap_or(&AUTO_BITRATE);
+                let kbps = (mbps != AUTO_BITRATE).then(|| mbps.min(most) * 1_000);
+                if kbps != self.max_kbps {
+                    self.max_kbps = kbps;
+                    self.restart_stream()?;
+                }
+            }
             ControlMessage::SetPreferredResolution { width, height } => {
                 self.preferred_resolution = (width > 0 && height > 0).then_some((width, height));
                 self.follow_displays()?;
@@ -1112,6 +1127,7 @@ impl Session {
                         codec: self.codec,
                         quality: self.quality,
                         fps: self.fps(display),
+                        max_kbps: self.max_kbps,
                     });
                 }
             }
@@ -1314,6 +1330,7 @@ struct Picture {
     generation: u32,
     codec: VideoCodec,
     fps: u32,
+    max_kbps: Option<u32>,
     frame: CapturedFrame,
 }
 
@@ -1329,6 +1346,7 @@ impl Mailbox {
             generation: show.generation,
             codec: show.codec,
             fps: show.fps,
+            max_kbps: show.max_kbps,
             frame,
         };
         // The stale picture is dropped after the lock.
@@ -1482,11 +1500,13 @@ impl Bitrate {
     const LATE_FOR: Duration = Duration::from_millis(40);
     const RAISE_AFTER_ON_TIME: Duration = Duration::from_millis(500);
 
-    fn new(width: u32, height: u32, fps: u32, now: Instant) -> Self {
-        let ceiling = Self::ceiling(width, height, fps);
+    /// Starts no higher than without a limit, because nobody knows yet what the connection can carry.
+    fn new(width: u32, height: u32, fps: u32, limit: Option<u32>, now: Instant) -> Self {
+        let automatic = Self::automatic(width, height, fps);
+        let ceiling = limit.unwrap_or(automatic);
         Self {
             ceiling,
-            kbps: ceiling,
+            kbps: automatic.min(ceiling),
             slow: 0,
             late: Vec::new(),
             full: None,
@@ -1497,7 +1517,7 @@ impl Bitrate {
 
     /// Between the sizes that these are for, the nearest one counts. More than 60 pictures a second
     /// differ less from each other, so they need more, but not in proportion.
-    fn ceiling(width: u32, height: u32, fps: u32) -> u32 {
+    fn automatic(width: u32, height: u32, fps: u32) -> u32 {
         let kbps = match width * height {
             0..=2_800_000 => 18_000,         // 1080p
             2_800_001..=5_500_000 => 25_000, // 1440p
@@ -1507,13 +1527,13 @@ impl Bitrate {
     }
 
     /// For pictures of another size or rate from now on. The connection stays the same.
-    fn adapt(&mut self, width: u32, height: u32, fps: u32) {
-        let ceiling = Self::ceiling(width, height, fps);
+    fn adapt(&mut self, width: u32, height: u32, fps: u32, limit: Option<u32>) {
+        let automatic = Self::automatic(width, height, fps);
         if self.kbps == self.ceiling {
-            self.kbps = ceiling;
+            self.kbps = self.kbps.max(automatic);
         }
-        self.ceiling = ceiling;
-        self.kbps = self.kbps.min(ceiling);
+        self.ceiling = limit.unwrap_or(automatic);
+        self.kbps = self.kbps.min(self.ceiling);
     }
 
     /// Counts how long one packet had to wait for the WebSocket.
@@ -1695,16 +1715,19 @@ fn encode(
         // Without a new one, `current` goes again if the encoder dropped it or owes the keyframe, and
         // to make it sharp.
         let Some(Picture {
-            generation, frame, ..
+            generation,
+            frame,
+            max_kbps,
+            ..
         }) = &current
         else {
             continue;
         };
 
         let now = Instant::now();
-        let bitrate =
-            bitrate.get_or_insert_with(|| Bitrate::new(frame.width, frame.height, fps, now));
-        bitrate.adapt(frame.width, frame.height, fps);
+        let (width, height, limit) = (frame.width, frame.height, *max_kbps);
+        let bitrate = bitrate.get_or_insert_with(|| Bitrate::new(width, height, fps, limit, now));
+        bitrate.adapt(width, height, fps, limit);
         // Only with a picture to send: an idle connection says nothing about what it can carry.
         match deliveries.take() {
             Some(pictures) => bitrate.delivered(pictures, now),
@@ -1816,7 +1839,7 @@ mod tests {
     #[test]
     fn bitrate_falls_with_a_slow_connection_and_recovers() {
         let mut now = Instant::now();
-        let mut bitrate = Bitrate::new(1920, 1080, 60, now);
+        let mut bitrate = Bitrate::new(1920, 1080, 60, None, now);
         assert_eq!(after(&mut bitrate, &mut now, 2, 30), [18_000]);
         assert_eq!(after(&mut bitrate, &mut now, 1, 30), [18_000, 13_500]);
         // What was already on its way doesn't lower it again.
@@ -1839,7 +1862,7 @@ mod tests {
     #[test]
     fn bitrate_ignores_single_waits_and_stays_while_waits_are_middling() {
         let mut now = Instant::now();
-        let mut bitrate = Bitrate::new(1920, 1080, 60, now);
+        let mut bitrate = Bitrate::new(1920, 1080, 60, None, now);
         for _ in 0..200 {
             after(&mut bitrate, &mut now, 2, 100);
             after(&mut bitrate, &mut now, 1, 0);
@@ -1852,25 +1875,41 @@ mod tests {
     #[test]
     fn bitrate_goes_by_the_size_of_the_picture() {
         let mut now = Instant::now();
-        let mut bitrate = Bitrate::new(1080, 1920, 60, now);
+        let mut bitrate = Bitrate::new(1080, 1920, 60, None, now);
         assert_eq!(bitrate.kbps, 18_000);
-        bitrate.adapt(2560, 1440, 60);
+        bitrate.adapt(2560, 1440, 60, None);
         assert_eq!(bitrate.kbps, 25_000);
         // A slow connection doesn't get faster with another display.
         after(&mut bitrate, &mut now, 3, 100);
-        bitrate.adapt(3840, 2160, 60);
+        bitrate.adapt(3840, 2160, 60, None);
         assert_eq!((bitrate.kbps, bitrate.ceiling), (18_750, 35_000));
-        bitrate.adapt(1920, 1080, 60);
+        bitrate.adapt(1920, 1080, 60, None);
         assert_eq!(bitrate.kbps, 18_000);
     }
 
     #[test]
     fn bitrate_grows_less_than_the_frame_rate() {
-        let mut bitrate = Bitrate::new(1920, 1080, 60, Instant::now());
+        let mut bitrate = Bitrate::new(1920, 1080, 60, None, Instant::now());
         for (fps, kbps) in [(30, 18_000), (90, 22_045), (120, 25_455), (60, 18_000)] {
-            bitrate.adapt(1920, 1080, fps);
+            bitrate.adapt(1920, 1080, fps, None);
             assert_eq!((bitrate.kbps, bitrate.ceiling), (kbps, kbps), "{fps} fps");
         }
+    }
+
+    #[test]
+    fn a_higher_limit_is_reached_step_by_step_and_a_lower_one_at_once() {
+        let mut now = Instant::now();
+        let limit = Some(50_000);
+        let mut bitrate = Bitrate::new(1920, 1080, 60, limit, now);
+        assert_eq!(bitrate.kbps, 18_000);
+        let rising = after(&mut bitrate, &mut now, 5000, 0);
+        assert_eq!((rising[1], rising.last()), (20_700, Some(&50_000)));
+        bitrate.adapt(3840, 2160, 120, limit);
+        assert_eq!(bitrate.kbps, 50_000);
+        bitrate.adapt(1920, 1080, 60, Some(5_000));
+        assert_eq!(bitrate.kbps, 5_000);
+        bitrate.adapt(1920, 1080, 60, None);
+        assert_eq!(bitrate.kbps, 18_000);
     }
 
     /// Has a new picture whenever it is asked.
@@ -1948,6 +1987,7 @@ mod tests {
             codec,
             quality: StreamQuality::default(),
             fps: BASE_FPS,
+            max_kbps: None,
         }
     }
 
@@ -2167,6 +2207,7 @@ mod live_tests {
                     codec: VideoCodec::H264,
                     quality: StreamQuality::default(),
                     fps: BASE_FPS,
+                    max_kbps: None,
                 };
                 let (backend, out) = (&backend, out.downgrade());
                 let runtime = runtime.handle();
