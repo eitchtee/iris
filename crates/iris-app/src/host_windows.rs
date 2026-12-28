@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use gpui::{
-    point, prelude::*, px, size, AnyWindowHandle, App, Bounds, Context, Entity, SharedString,
-    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowId, WindowOptions,
+    point, prelude::*, px, size, AnyWindowHandle, App, Bounds, Context, Entity, Pixels,
+    SharedString, Size, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowId,
+    WindowOptions,
 };
 use iris_host::protected_windows::{
     register_protected_window, unregister_protected_window, window_id,
@@ -119,7 +120,10 @@ impl HostWindows {
                     options("Connection request", bounds, focus),
                     move |window, cx| {
                         opened(&this, shows, focus, window, cx);
-                        cx.new(|_| PairingPopup::new(host, peer, window))
+                        cx.new(|cx| {
+                            keep_size(bounds.size, window, cx);
+                            PairingPopup::new(host, peer, window)
+                        })
                     },
                 )
                 .detach_and_log_err(cx);
@@ -139,6 +143,7 @@ impl HostWindows {
                             !kept.unwrap_or(false)
                         });
                         cx.new(|cx| {
+                            keep_size(bounds.size, window, cx);
                             minimize_when_left(window, cx);
                             HostSessionView::new(host, id, window, cx)
                         })
@@ -206,6 +211,21 @@ fn opened(
         // Also in front of the programs of others.
         window.activate_window();
     }
+}
+
+/// Gives the window this size, and again whenever something changes it.
+fn keep_size<T: 'static>(size: Size<Pixels>, window: &mut Window, cx: &mut Context<T>) {
+    // If the screen's resolution changed since the place was chosen, GPUI may have replaced the
+    // bounds with its much larger default.
+    window.resize(size);
+    cx.observe_window_bounds(window, move |_, window, _| {
+        let off = window.viewport_size() - size;
+        // Whole pixels of the screen can't always match it exactly.
+        if off.width.abs() > px(1.) || off.height.abs() > px(1.) {
+            window.resize(size);
+        }
+    })
+    .detach();
 }
 
 /// Gets the window out of the way once somebody works elsewhere, because a remote user cannot move it.
@@ -317,7 +337,7 @@ fn close(window: AnyWindowHandle, cx: &mut App) {
     });
 }
 
-fn options(title: &'static str, bounds: Bounds<gpui::Pixels>, focus: bool) -> WindowOptions {
+fn options(title: &'static str, bounds: Bounds<Pixels>, focus: bool) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -331,7 +351,7 @@ fn options(title: &'static str, bounds: Bounds<gpui::Pixels>, focus: bool) -> Wi
 }
 
 /// The lower right corner of the main screen, with room for `before` other windows to show.
-fn in_corner(before: usize, cx: &App) -> Bounds<gpui::Pixels> {
+fn in_corner(before: usize, cx: &App) -> Bounds<Pixels> {
     let size = size(px(340.), px(410.));
     let Some(display) = cx.primary_display() else {
         return Bounds::centered(None, size, cx);
@@ -674,6 +694,29 @@ mod tests {
         assert!(minimized().is_empty());
         activate(page, cx);
         assert_eq!(minimized(), [monitor]);
+    }
+
+    #[gpui::test]
+    fn host_windows_keep_their_size(cx: &mut TestAppContext) {
+        let host = FakeHost::default();
+        let (_page, _windows) = host.open(cx);
+        host.connect(7, cx);
+        let session = (newest(cx), size(px(340.), px(410.)));
+        host.ask(1, cx);
+        let request = (newest(cx), size(px(420.), px(300.)));
+        for (window, fixed) in [session, request] {
+            let mut after = |resized| {
+                cx.simulate_window_resize(window, resized);
+                window
+                    .update(cx, |_, window, _| window.bounds().size)
+                    .unwrap()
+            };
+            assert_eq!(after(size(px(1536.), px(1095.))), fixed);
+            assert_eq!(after(size(fixed.width, px(100.))), fixed);
+            // Rounded to whole pixels, which must not be corrected forever.
+            let rounded = size(fixed.width, fixed.height + px(0.4));
+            assert_eq!(after(rounded), rounded);
+        }
     }
 
     #[gpui::test]
