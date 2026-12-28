@@ -88,6 +88,8 @@ pub use platform::installed_service_needs_update;
 pub(crate) use platform::security;
 #[cfg(windows)]
 pub(crate) use platform::show_error;
+#[cfg(windows)]
+pub use platform::{install_parameters, start_elevated_script};
 
 #[cfg(windows)]
 mod platform {
@@ -296,7 +298,8 @@ mod platform {
         elevate(OsStr::new("--uninstall-service"))
     }
 
-    pub(super) fn install_parameters(import_pairings_from: &Path) -> OsString {
+    /// The arguments that make this program install itself when it runs as administrator.
+    pub fn install_parameters(import_pairings_from: &Path) -> OsString {
         let mut parameters = OsString::from("--install-service --import-pairings-from \"");
         // Paths have no quotes, and with the dot no backslash that would escape the last one.
         parameters.push(import_pairings_from.join("."));
@@ -305,7 +308,38 @@ mod platform {
     }
 
     fn elevate(parameters: &OsStr) -> Result<(), String> {
-        let program = HSTRING::from(current_exe()?.as_os_str());
+        let process = start_elevated(&current_exe()?, parameters)?;
+        let process = HANDLE(process.as_raw_handle());
+        let mut code = 0;
+        // SAFETY: the handle is open until the end of this function.
+        unsafe {
+            WaitForSingleObject(process, INFINITE);
+            GetExitCodeProcess(process, &mut code).map_err(|e| e.message())?;
+        }
+        match code {
+            0 => Ok(()),
+            code => Err(format!("Remote unlock was not changed (exit code {code})")),
+        }
+    }
+
+    /// Runs a PowerShell script after asking the user with a UAC prompt. Blocks until that is
+    /// answered, but not until the script ends.
+    pub fn start_elevated_script(script: &str) -> Result<(), String> {
+        // With its path, because Windows would look next to this program first.
+        let powershell =
+            known_folder(&FOLDERID_System)?.join(r"WindowsPowerShell\v1.0\powershell.exe");
+        start_elevated(&powershell, script_parameters(script).as_ref()).map(drop)
+    }
+
+    /// No backslash may come right before a quote in `script`.
+    pub(super) fn script_parameters(script: &str) -> String {
+        let script = script.replace('"', "\\\"");
+        format!("-NoProfile -NonInteractive -WindowStyle Hidden -Command \"{script}\"")
+    }
+
+    /// Returns once the user has answered the UAC prompt.
+    fn start_elevated(program: &Path, parameters: &OsStr) -> Result<OwnedHandle, String> {
+        let program = HSTRING::from(program.as_os_str());
         let parameters = HSTRING::from(parameters);
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -317,20 +351,12 @@ mod platform {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        let mut code = 0;
         // SAFETY: the strings outlive the call, and the process handle is new and ours.
         unsafe {
             // Shell extensions may need it. Fails harmlessly if the thread has chosen already.
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             ShellExecuteExW(&mut info).map_err(|e| e.message())?;
-            let process = OwnedHandle::from_raw_handle(info.hProcess.0);
-            let process = HANDLE(process.as_raw_handle());
-            WaitForSingleObject(process, INFINITE);
-            GetExitCodeProcess(process, &mut code).map_err(|e| e.message())?;
-        }
-        match code {
-            0 => Ok(()),
-            code => Err(format!("Remote unlock was not changed (exit code {code})")),
+            Ok(OwnedHandle::from_raw_handle(info.hProcess.0))
         }
     }
 
@@ -1091,6 +1117,21 @@ mod tests {
         assert_eq!(std::fs::read(&installed).unwrap(), b"new 1");
         let files = std::fs::read_dir(installed.parent().unwrap()).unwrap();
         assert_eq!(files.count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_gets_the_script_as_it_is() {
+        use std::os::windows::process::CommandExt;
+
+        let script = r#"[Console]::Write('/i "C:\Ana O''Neil\Iris.msi" /passive'); exit 7"#;
+        let output = std::process::Command::new("powershell.exe")
+            .raw_arg(platform::script_parameters(script))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(said, r#"/i "C:\Ana O'Neil\Iris.msi" /passive"#);
+        assert_eq!(output.status.code(), Some(7));
     }
 
     #[cfg(windows)]

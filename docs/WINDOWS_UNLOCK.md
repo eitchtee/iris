@@ -30,6 +30,7 @@ also refuses the client from then on without asking, and **Unblock** work the sa
 
 While the service runs, the app does not share by itself and shows **Sharing via the Remote
 Unlock service**. **Stop sharing** pauses the service until you click **Start sharing** or open Iris again.
+Updating an installed Iris from its settings replaces the service too, with the same UAC prompt.
 When you start a version of Iris other than the one the service runs, it asks once with a UAC prompt
 to replace it, and takes over the app's identity and paired clients again. If you decline, **Update**
 under **Share** does the same later.

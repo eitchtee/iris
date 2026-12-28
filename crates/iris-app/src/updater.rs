@@ -201,8 +201,13 @@ pub async fn check() -> Result<Option<Update>, String> {
 }
 
 /// Replaces the installed app, or prepares its installer. Quit and start the result after.
-/// `progress` gets the percentage that is downloaded.
-pub async fn install(update: Update, mut progress: impl FnMut(u64)) -> Result<Launch, String> {
+/// `data_dir` has the pairings for the service, and `progress` gets the percentage that is
+/// downloaded.
+pub async fn install(
+    update: Update,
+    data_dir: PathBuf,
+    mut progress: impl FnMut(u64),
+) -> Result<Launch, String> {
     let exe = std::env::current_exe().map_err(message)?;
     // Before the download, which would be for nothing.
     platform::can_replace(&exe)?;
@@ -232,7 +237,7 @@ pub async fn install(update: Update, mut progress: impl FnMut(u64)) -> Result<La
             .map_err(message)?;
         let file = folder.path().join(&asset.name);
         fs::write(&file, content).map_err(message)?;
-        platform::install(&exe, folder, &file)
+        platform::install(&exe, &data_dir, folder, &file)
     })
     .await
     .map_err(message)?
@@ -431,6 +436,7 @@ exec /usr/bin/open -n "$2""#;
 mod platform {
     use std::path::{Path, PathBuf};
 
+    use iris_host::self_install;
     use tempfile::TempDir;
 
     use super::{message, swap, Launch};
@@ -462,10 +468,19 @@ mod platform {
         Ok(())
     }
 
-    pub fn install(exe: &Path, folder: TempDir, file: &Path) -> Result<Launch, String> {
+    pub fn install(
+        exe: &Path,
+        data_dir: &Path,
+        folder: TempDir,
+        file: &Path,
+    ) -> Result<Launch, String> {
         if file.extension().is_some_and(|extension| extension == "msi") {
-            let launch = install_and_open(std::process::id(), file, exe)?;
-            // The helper removes it.
+            let script = installer_script(std::process::id(), file, exe, data_dir)?;
+            let launch = open_after_installer(file, exe)?;
+            // While Iris still runs, so that a remote user can answer too, and stays connected if
+            // nobody does.
+            self_install::start_elevated_script(&script)?;
+            // The launch removes it.
             let _ = folder.keep();
             return Ok(launch);
         }
@@ -473,18 +488,43 @@ mod platform {
         Ok(Launch::new(exe, []))
     }
 
-    /// Runs the installer once the process `old` has ended and freed `exe`, removes the installer
-    /// with its folder, and opens `exe` if it was installed.
-    pub(super) fn install_and_open(old: u32, msi: &Path, exe: &Path) -> Result<Launch, String> {
-        let folder = quoted(msi.parent().ok_or("The installer has no folder")?)?;
-        let arguments = quoted(format!("/i \"{}\"", msi.display()).as_ref())?;
-        let exe = quoted(exe)?;
-        // 3010 is success too, but some file waits for a restart of Windows.
-        let script = format!(
-            "Wait-Process -Id {old} -Timeout 30 -ErrorAction SilentlyContinue; \
+    /// Runs the installer once the process `old` has ended and freed `exe`, and replaces the
+    /// service too, if there is one, which would ask for administrator rights again. Removes the
+    /// installer when done.
+    pub(super) fn installer_script(
+        old: u32,
+        msi: &Path,
+        exe: &Path,
+        data_dir: &Path,
+    ) -> Result<String, String> {
+        let arguments = quoted(format!("/i \"{}\" /passive /norestart", msi.display()).as_ref())?;
+        let service = quoted(self_install::install_parameters(data_dir).as_ref())?;
+        let (msi, exe) = (quoted(msi)?, quoted(exe)?);
+        // 3010 is success too, but some file waits for a restart of Windows. The service's
+        // installer shows its errors, which nobody may be there to close.
+        Ok(format!(
+            "try {{ \
+             Wait-Process -Id {old} -Timeout 30 -ErrorAction SilentlyContinue; \
              $installer = Start-Process msiexec.exe -ArgumentList {arguments} -Wait -PassThru; \
+             if ($installer.ExitCode -in 0, 3010 -and \
+             (Get-Service IrisHostService -ErrorAction SilentlyContinue)) {{ \
+             $service = Start-Process -FilePath {exe} -ArgumentList {service} -PassThru; \
+             $service.WaitForExit(90000) }} \
+             }} finally {{ Remove-Item -LiteralPath {msi} -Force }}"
+        ))
+    }
+
+    /// Opens `exe`, without administrator rights, once [`installer_script`] has removed `msi`. Also
+    /// if the update failed: the previous version is back then, and clients need Iris to be open.
+    pub(super) fn open_after_installer(msi: &Path, exe: &Path) -> Result<Launch, String> {
+        let folder = quoted(msi.parent().ok_or("The installer has no folder")?)?;
+        let (msi, exe) = (quoted(msi)?, quoted(exe)?);
+        // Ten minutes at most, in case the script was ended.
+        let script = format!(
+            "for ($i = 0; $i -lt 1200 -and (Test-Path -LiteralPath {msi}); $i++) \
+             {{ Start-Sleep -Milliseconds 500 }}; \
              Remove-Item -LiteralPath {folder} -Recurse -Force -ErrorAction SilentlyContinue; \
-             if ($installer.ExitCode -in 0, 3010) {{ Start-Process -FilePath {exe} }}"
+             Start-Process -FilePath {exe}"
         );
         let options = ["-NoProfile", "-NonInteractive", "-Command"].map(Into::into);
         let args = options.into_iter().chain([script.into()]);
@@ -540,7 +580,7 @@ mod platform {
         bundle(exe).map(drop)
     }
 
-    pub fn install(exe: &Path, folder: TempDir, file: &Path) -> Result<Launch, String> {
+    pub fn install(exe: &Path, _: &Path, folder: TempDir, file: &Path) -> Result<Launch, String> {
         let bundle = bundle(exe)?;
         let mount = folder.path().join("mount");
         std::fs::create_dir(&mount).map_err(message)?;
@@ -625,7 +665,7 @@ mod platform {
         Err("There are no updates for this system".into())
     }
 
-    pub fn install(exe: &Path, _: TempDir, _: &Path) -> Result<Launch, String> {
+    pub fn install(exe: &Path, _: &Path, _: TempDir, _: &Path) -> Result<Launch, String> {
         can_replace(exe).map(|()| Launch::new(exe, []))
     }
 }
@@ -843,46 +883,61 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_installer_is_removed_and_opens_the_app_if_it_succeeded() {
+    fn one_approval_covers_the_app_and_the_service() {
         let msi = Path::new(r"C:\Users\Ana O'Neil\Temp\iris-update-x\Iris.msi");
         let exe = Path::new(r"C:\Program Files\Iris\iris-app.exe");
-        let launch = platform::install_and_open(42, msi, exe).unwrap();
-        assert_eq!(launch.program, "powershell.exe");
-        let script = launch.args.last().unwrap().to_str().unwrap();
-        let steps: Vec<_> = script.split("; ").collect();
-        assert_eq!(
-            steps,
-            [
-                "Wait-Process -Id 42 -Timeout 30 -ErrorAction SilentlyContinue",
-                r#"$installer = Start-Process msiexec.exe -ArgumentList '/i "C:\Users\Ana O''Neil\Temp\iris-update-x\Iris.msi"' -Wait -PassThru"#,
-                r"Remove-Item -LiteralPath 'C:\Users\Ana O''Neil\Temp\iris-update-x' -Recurse -Force -ErrorAction SilentlyContinue",
-                r"if ($installer.ExitCode -in 0, 3010) { Start-Process -FilePath 'C:\Program Files\Iris\iris-app.exe' }",
-            ]
-        );
+        let data_dir = Path::new(r"C:\Users\Ana O'Neil\Iris");
+        let script = platform::installer_script(42, msi, exe, data_dir).unwrap();
+        let steps = [
+            "Wait-Process -Id 42 ",
+            r#"msiexec.exe -ArgumentList '/i "C:\Users\Ana O''Neil\Temp\iris-update-x\Iris.msi" /passive"#,
+            "if ($installer.ExitCode -in 0, 3010 -and (Get-Service IrisHostService ",
+            r#"'C:\Program Files\Iris\iris-app.exe' -ArgumentList '--install-service --import-pairings-from "C:\Users\Ana O''Neil\Iris\."'"#,
+            r"finally { Remove-Item -LiteralPath 'C:\Users\Ana O''Neil\Temp\iris-update-x\Iris.msi'",
+        ];
+        let found = steps.map(|step| script.find(step).unwrap_or_else(|| panic!("{step}")));
+        assert!(found.is_sorted(), "{script}");
     }
 
     #[cfg(windows)]
     #[test]
-    fn a_portable_app_is_replaced_and_an_installer_is_started() {
+    fn the_app_opens_once_the_installer_is_gone() {
+        let dir = tempfile::Builder::new()
+            .prefix("O'Neil ")
+            .tempdir()
+            .unwrap();
+        let folder = dir.path().join("iris-update-x");
+        fs::create_dir(&folder).unwrap();
+        let msi = folder.join("Iris.msi");
+        fs::write(&msi, "2").unwrap();
+        // Stands in for the app, and ends at once.
+        let exe = std::env::var("ComSpec")
+            .unwrap()
+            .replace("cmd.exe", "whoami.exe");
+        let launch = platform::open_after_installer(&msi, Path::new(&exe)).unwrap();
+        let mut helper = Command::new(&launch.program)
+            .args(&launch.args)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(helper.try_wait().unwrap().is_none());
+        fs::remove_file(&msi).unwrap();
+        assert!(helper.wait().unwrap().success());
+        assert!(!folder.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_portable_app_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("iris-app.exe");
         fs::write(&exe, "1").unwrap();
-        let download = |name: &str| {
-            let folder = tempfile::tempdir_in(dir.path()).unwrap();
-            let file = folder.path().join(name);
-            fs::write(&file, "2").unwrap();
-            (folder, file)
-        };
+        let folder = tempfile::tempdir_in(dir.path()).unwrap();
+        let file = folder.path().join(NAME);
+        fs::write(&file, "2").unwrap();
 
-        let (folder, file) = download("Iris-windows-x86_64.msi");
-        let launch = platform::install(&exe, folder, &file).unwrap();
-        let expected = platform::install_and_open(std::process::id(), &file, &exe);
-        assert_eq!(launch, expected.unwrap());
-        assert!(file.exists());
-        assert_eq!(fs::read(&exe).unwrap(), b"1");
-
-        let (folder, file) = download(NAME);
-        let launch = platform::install(&exe, folder, &file).unwrap();
+        let launch = platform::install(&exe, dir.path(), folder, &file).unwrap();
         assert_eq!(launch, Launch::new(&exe, []));
         assert!(!file.exists());
         assert_eq!(fs::read(&exe).unwrap(), b"2");

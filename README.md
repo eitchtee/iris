@@ -113,6 +113,10 @@ the file. Install newer versions the same way; the app does not update itself.
 Iris looks for a newer release when it starts, and **Settings** > **Updates** installs it and opens Iris again. Turn off
 **Check for updates automatically** there to look only when you ask.
 
+If Iris was installed with the `.msi`, Windows asks for administrator rights once, while Iris is still open. With
+**Remote Unlock** on, you can confirm that from a connected device too. The device is disconnected while the update
+installs, and can connect again when Iris has opened. If nobody confirms, Iris stays open as it is.
+
 ### Uninstalling on Windows
 
 Turn off **Remote Unlock** under **Share** first if you use it, because uninstalling Iris leaves that

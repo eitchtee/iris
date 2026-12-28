@@ -141,9 +141,12 @@ impl SettingsView {
         self.update_status = Some("Downloading…".into());
         cx.notify();
         let (progress, mut downloaded) = mpsc::unbounded_channel();
-        let install = self.runtime.spawn(updater::install(update, move |percent| {
-            let _ = progress.send(percent);
-        }));
+        let data_dir = self.store.dir().into();
+        let install = self
+            .runtime
+            .spawn(updater::install(update, data_dir, move |percent| {
+                let _ = progress.send(percent);
+            }));
         cx.spawn(async move |this, cx| {
             while let Some(percent) = downloaded.recv().await {
                 let _ = this.update(cx, |this, cx| {
