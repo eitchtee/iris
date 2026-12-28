@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use iris_proto::protocol::{DisplayInfo, InputEvent};
+use iris_proto::protocol::{DisplayInfo, InputEvent, MouseButton};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
@@ -44,6 +44,13 @@ pub fn point_is_protected(x: i32, y: i32) -> bool {
     !ids.is_empty() && platform::covers(&ids, x, y)
 }
 
+/// Lets remote users drag this protected window by its title bar. Marks the window itself, so that
+/// it counts in every process. Takes an `HWND`.
+#[cfg(windows)]
+pub fn allow_moving(handle: usize) {
+    platform::allow_moving(handle);
+}
+
 /// Whether typed keys would reach a protected window.
 pub fn foreground_is_protected() -> bool {
     let ids = ids();
@@ -73,9 +80,13 @@ pub fn blocks(event: &InputEvent, display: Option<&DisplayInfo>) -> bool {
             false
         }
         InputEvent::MouseButton { down: true, .. } | InputEvent::MouseScroll { .. } => {
+            // Other buttons open the window's menu.
+            let button = MouseButton::Left;
+            let may_drag = *event == InputEvent::MouseButton { button, down: true };
             let aimed = *AIMED.lock();
             let mut places = aimed.into_iter().chain(platform::cursor());
-            places.any(|(x, y)| point_is_protected(x, y))
+            places
+                .any(|(x, y)| point_is_protected(x, y) && !(may_drag && platform::is_handle(x, y)))
         }
         InputEvent::KeySym { down: true, .. }
         | InputEvent::RawKey { down: true, .. }
@@ -90,15 +101,53 @@ pub fn blocks(event: &InputEvent, display: Option<&DisplayInfo>) -> bool {
 
 #[cfg(windows)]
 mod platform {
-    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetCursorPos, GetForegroundWindow, WindowFromPoint, GA_ROOT,
+        GetAncestor, GetCursorPos, GetForegroundWindow, GetPropW, SendMessageTimeoutW, SetPropW,
+        WindowFromPoint, GA_ROOT, HTCAPTION, SMTO_ABORTIFHUNG, WM_NCHITTEST,
     };
 
     use crate::displays::PhysicalPixels;
 
+    const MOVABLE: PCWSTR = w!("IrisRemotelyMovable");
+    /// In milliseconds. Input waits meanwhile.
+    const ANSWER_TIMEOUT: u32 = 100;
+
     pub fn id(handle: usize) -> usize {
         handle
+    }
+
+    pub fn allow_moving(handle: usize) {
+        // SAFETY: only stores a number with the window, which never is used as a handle.
+        let set = unsafe { SetPropW(HWND(handle as _), MOVABLE, Some(HANDLE(1 as _))) };
+        if let Err(e) = set {
+            log::warn!("remote users cannot move a protected window: {e}");
+        }
+    }
+
+    /// Whether dragging from here moves a window that allows it.
+    pub fn is_handle(x: i32, y: i32) -> bool {
+        let _dpi = PhysicalPixels::enter();
+        let at = LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as isize);
+        let mut part = 0;
+        // SAFETY: no preconditions, and `part` outlives the call.
+        unsafe {
+            let window = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+            if GetPropW(window, MOVABLE).is_invalid() {
+                return false;
+            }
+            let answered = SendMessageTimeoutW(
+                window,
+                WM_NCHITTEST,
+                WPARAM(0),
+                at,
+                SMTO_ABORTIFHUNG,
+                ANSWER_TIMEOUT,
+                Some(&mut part),
+            );
+            answered.0 != 0 && part == HTCAPTION as usize
+        }
     }
 
     fn is_one_of(ids: &[usize], window: HWND) -> bool {
@@ -185,6 +234,11 @@ mod platform {
     }
 
     /// The first ordinary window is the active one, as in `follow`.
+    /// The window server does not tell where the title bar is.
+    pub fn is_handle(_: i32, _: i32) -> bool {
+        false
+    }
+
     pub fn has_foreground(ids: &[usize]) -> bool {
         on_screen(|window| {
             // SAFETY: as above.
@@ -206,6 +260,9 @@ mod platform {
     pub fn covers(_: &[usize], _: i32, _: i32) -> bool {
         false
     }
+    pub fn is_handle(_: i32, _: i32) -> bool {
+        false
+    }
     pub fn has_foreground(_: &[usize]) -> bool {
         false
     }
@@ -217,12 +274,11 @@ mod platform {
 #[cfg(all(test, windows))]
 mod tests {
     use iris_proto::hid::HidUsage;
-    use iris_proto::protocol::MouseButton;
     use windows::core::w;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetForegroundWindow, WS_CHILD, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DestroyWindow, GetForegroundWindow, WS_CAPTION, WS_CHILD,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
     };
 
     use super::*;
@@ -280,6 +336,55 @@ mod tests {
         assert!(!blocks(&InputEvent::RawKey { hid_usage, down }, None));
         unregister_protected_window(handle);
         assert!(!click(0.25, true));
+        unsafe { DestroyWindow(window) }.unwrap();
+    }
+
+    #[test]
+    fn remote_users_move_only_windows_that_allow_it_and_only_by_the_title_bar() {
+        const AT: i32 = -22_000;
+        let _dpi = PhysicalPixels::enter();
+        let extended = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        let class = w!("BUTTON");
+        let window = unsafe {
+            CreateWindowExW(
+                extended, class, None, style, AT, AT, 300, 300, None, None, None, None,
+            )
+        }
+        .unwrap();
+        let handle = window.0 as usize;
+        let display = DisplayInfo {
+            id: "d".into(),
+            name: "d".into(),
+            x: AT,
+            y: AT,
+            width: 300,
+            height: 300,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let blocked = |(x, y): (f32, f32), event: InputEvent| {
+            let (x, y) = (x / 300., y / 300.);
+            let to = InputEvent::MouseMoveAbs {
+                x,
+                y,
+                display_gen: 0,
+            };
+            assert!(!blocks(&to, Some(&display)));
+            blocks(&event, None)
+        };
+        let press = |button| InputEvent::MouseButton { button, down: true };
+        let (title, close, content) = ((100., 12.), (287., 12.), (150., 200.));
+
+        register_protected_window(handle);
+        assert!(blocked(title, press(MouseButton::Left)));
+        allow_moving(handle);
+        assert!(!blocked(title, press(MouseButton::Left)));
+        assert!(blocked(title, press(MouseButton::Right)));
+        assert!(blocked(title, InputEvent::MouseScroll { dx: 0.0, dy: 1.0 }));
+        assert!(blocked(close, press(MouseButton::Left)));
+        assert!(blocked(content, press(MouseButton::Left)));
+        unregister_protected_window(handle);
         unsafe { DestroyWindow(window) }.unwrap();
     }
 

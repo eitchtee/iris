@@ -7,6 +7,8 @@ use gpui::{
     SharedString, Size, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowId,
     WindowOptions,
 };
+#[cfg(windows)]
+use iris_host::protected_windows::allow_moving;
 use iris_host::protected_windows::{
     register_protected_window, unregister_protected_window, window_id,
 };
@@ -145,6 +147,10 @@ impl HostWindows {
                         cx.new(|cx| {
                             keep_size(bounds.size, window, cx);
                             minimize_when_left(window, cx);
+                            #[cfg(windows)]
+                            if let WindowHandle::WindowsHwnd(hwnd) = native_window(window) {
+                                allow_moving(hwnd as usize);
+                            }
                             HostSessionView::new(host, id, window, cx)
                         })
                     },
