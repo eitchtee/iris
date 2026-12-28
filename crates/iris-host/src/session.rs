@@ -30,7 +30,7 @@ use iris_proto::{
 };
 use iris_voxl::{
     cursor_shape::CursorShapeTracker,
-    encoder_trait::{create_encoder, EncoderConfig, Frame, Plane, VideoEncoder},
+    encoder_trait::{create_encoder, EncoderConfig, Frame, FrameFormat, Plane, VideoEncoder},
     follow::FollowController,
     gamepad::RumbleEvent,
     keep_awake::KeepAwakeGuard,
@@ -1655,7 +1655,7 @@ impl Refinement {
     }
 }
 
-type NewEncoder = fn(&EncoderConfig) -> Result<Box<dyn VideoEncoder>, String>;
+type NewEncoder = fn(&EncoderConfig, &FrameFormat) -> Result<Box<dyn VideoEncoder>, String>;
 
 /// Encodes and sends the pictures from the mailbox until it is closed.
 fn encode(
@@ -1765,12 +1765,13 @@ fn encode(
         };
         let even = config.max_kbps as usize * 125 / fps as usize;
         let mut encoding = Duration::ZERO;
-        let encoded = prepare(&mut encoder, new_encoder, config).and_then(|encoder| {
-            let began = Instant::now();
-            let packet = encoder.encode(&frame);
-            encoding = began.elapsed();
-            packet
-        });
+        let encoded =
+            prepare(&mut encoder, new_encoder, config, &frame.format).and_then(|encoder| {
+                let began = Instant::now();
+                let packet = encoder.encode(&frame);
+                encoding = began.elapsed();
+                packet
+            });
         let packet = match encoded {
             Err(e) if codec == VideoCodec::Hevc => {
                 log::warn!("cannot encode HEVC, so H.264 it is: {e}");
@@ -1806,11 +1807,12 @@ fn encode(
 }
 
 /// The encoder, set up for `config`. It is made or changed first if need be.
-fn prepare(
-    encoder: &mut Option<(Box<dyn VideoEncoder>, EncoderConfig)>,
+fn prepare<'a>(
+    encoder: &'a mut Option<(Box<dyn VideoEncoder>, EncoderConfig)>,
     new_encoder: NewEncoder,
     config: EncoderConfig,
-) -> Result<&mut Box<dyn VideoEncoder>, String> {
+    first: &FrameFormat,
+) -> Result<&'a mut Box<dyn VideoEncoder>, String> {
     Ok(match encoder {
         Some((encoder, old)) => {
             if *old != config {
@@ -1819,13 +1821,13 @@ fn prepare(
             }
             encoder
         }
-        none => &mut none.insert((new_encoder(&config)?, config)).0,
+        none => &mut none.insert((new_encoder(&config, first)?, config)).0,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use iris_voxl::encoder_trait::{EncodedPacket, FrameFormat, StubEncoder};
+    use iris_voxl::encoder_trait::{EncodedPacket, StubEncoder};
 
     use super::*;
     use crate::CapturedPlane;
@@ -2061,13 +2063,13 @@ mod tests {
     #[test]
     fn h264_stands_in_for_hevc_that_fails() {
         let (h264, hevc) = (VideoCodec::H264, VideoCodec::Hevc);
-        let stub: NewEncoder = |config| Ok(Box::new(StubEncoder::new(config)?));
+        let stub: NewEncoder = |config, _| Ok(Box::new(StubEncoder::new(config)?));
         // The stub refuses HEVC when it is opened, and when it is reconfigured.
         assert_eq!(sent_with(stub, [hevc, hevc])[0], (true, h264, 1));
         let sent = sent_with(stub, [h264, hevc]);
         assert_eq!(sent, [(true, h264, 1), (true, h264, 2)]);
 
-        let breaks: NewEncoder = |config| match config.codec {
+        let breaks: NewEncoder = |config, _| match config.codec {
             VideoCodec::Hevc => Ok(Box::new(BrokenHevc)),
             _ => Ok(Box::new(StubEncoder::new(config)?)),
         };

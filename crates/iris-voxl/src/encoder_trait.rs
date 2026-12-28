@@ -171,11 +171,17 @@ pub trait VideoEncoder: Send {
 }
 
 /// The best encoder that works here: the system's own, then x264 if it is built in. Only
-/// hardware encodes HEVC, so without that, H.264 is the better choice.
-pub fn create_encoder(cfg: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, String> {
+/// hardware encodes HEVC, so without that, H.264 is the better choice. `first` is the format of the
+/// first frame.
+pub fn create_encoder(
+    cfg: &EncoderConfig,
+    first: &FrameFormat,
+) -> Result<Box<dyn VideoEncoder>, String> {
     cfg.validate()?;
+    #[cfg(not(target_os = "windows"))]
+    let _ = first;
     #[cfg(target_os = "windows")]
-    match crate::hw_encoder::MediaFoundationEncoder::new(cfg) {
+    match crate::hw_encoder::MediaFoundationEncoder::new(cfg, first) {
         Ok(encoder) => return Ok(Box::new(encoder)),
         Err(e) => log::warn!("no Media Foundation encoder: {e}"),
     }
@@ -487,7 +493,7 @@ mod tests {
 
     #[test]
     fn default_encoder_keeps_the_contract() {
-        check_contract(&mut *create_encoder(&CFG).unwrap());
+        check_contract(&mut *create_encoder(&CFG, &FrameFormat::Bgra).unwrap());
     }
 
     #[cfg(all(feature = "x264", not(target_os = "macos")))]

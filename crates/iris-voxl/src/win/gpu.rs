@@ -105,8 +105,8 @@ fn enable_privilege(name: PCWSTR) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// The device that everything in this process which uses a GPU shares, because a device can't
-/// use the textures of another.
+/// The device of a capture and its encoder, because a device can't use the textures of another.
+/// The others in this process share it too, except on AMD's GPUs.
 pub(crate) struct Gpu {
     pub(crate) device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -117,17 +117,23 @@ pub(crate) struct Gpu {
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
+/// AMD's encoders mix up the pictures and packets of sessions that share a device: clients would
+/// see each other's. Locking the device doesn't prevent it.
+const AMD: u32 = 0x1002;
+
 static GPUS: Mutex<Vec<Weak<Gpu>>> = Mutex::new(Vec::new());
 
 impl Gpu {
+    /// Another one every time on AMD's GPUs.
     pub(crate) fn on(adapter: &IDXGIAdapter1) -> Result<Arc<Self>, String> {
-        let luid = unsafe { adapter.GetDesc1() }
-            .context("GetDesc1")?
-            .AdapterLuid;
+        let desc = unsafe { adapter.GetDesc1() }.context("GetDesc1")?;
+        let luid = desc.AdapterLuid;
         let mut gpus = GPUS.lock();
         gpus.retain(|gpu| gpu.strong_count() > 0);
         let mut open = gpus.iter().filter_map(Weak::upgrade);
-        if let Some(gpu) = open.find(|gpu| gpu.luid == luid && !gpu.is_lost()) {
+        if let Some(gpu) =
+            open.find(|gpu| gpu.luid == luid && desc.VendorId != AMD && !gpu.is_lost())
+        {
             return Ok(gpu);
         }
         let (mut device, mut context) = (None, None);

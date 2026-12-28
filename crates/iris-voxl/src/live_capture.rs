@@ -1493,15 +1493,20 @@ mod platform {
                         }
                         let encoder = scope.spawn(move || {
                             let (first, _) = encode_next.recv().unwrap();
-                            let mut encoder = MediaFoundationEncoder::new(&EncoderConfig {
+                            let format = match &first.image {
+                                Image::Gpu(picture) => FrameFormat::Gpu(picture.clone()),
+                                Image::Bgra { .. } => FrameFormat::Bgra,
+                            };
+                            let config = EncoderConfig {
                                 codec: VideoCodec::H264,
                                 width: first.width as u32 & !1,
                                 height: first.height as u32 & !1,
                                 fps: 60,
                                 max_kbps: 18_000,
                                 min_kbps: 500,
-                            })
-                            .unwrap();
+                            };
+                            let mut encoder =
+                                MediaFoundationEncoder::new(&config, &format).unwrap();
                             let mut took = Vec::new();
                             for (at, (picture, since)) in encode_next.into_iter().enumerate() {
                                 encode(&mut encoder, &picture, at as u64);

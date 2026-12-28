@@ -312,9 +312,14 @@ mod win {
     }
 
     impl MediaFoundationEncoder {
-        pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
+        /// `first` is the format of the first frame, whose GPU is the best to encode on.
+        pub fn new(cfg: &EncoderConfig, first: &FrameFormat) -> Result<Self, String> {
             cfg.validate()?;
-            Self::open(cfg, 0, None)
+            let home = match first {
+                FrameFormat::Gpu(picture) => Some(picture.gpu.clone()),
+                _ => None,
+            };
+            Self::open(cfg, 0, home)
         }
 
         /// Opens the first encoder that accepts `cfg`, leaving out the best `skip`. Those on the
@@ -340,7 +345,7 @@ mod win {
             }
             let mut why = format!("no {:?} encoder is left to try", cfg.codec);
             for (index, activate) in all.iter().enumerate().skip(skip) {
-                match Transform::open(activate, cfg, home.as_ref().map(|h| h.luid)) {
+                match Transform::open(activate, cfg, home.as_ref()) {
                     Ok(encoder) => {
                         let (w, h, codec) = (cfg.width, cfg.height, cfg.codec);
                         log::info!("encoding {w}x{h} {codec:?} with {}", encoder.name);
@@ -513,13 +518,18 @@ mod win {
         adapter.ok_or("its GPU is not there".into())
     }
 
-    /// Gives a hardware encoder a device on its GPU. AMD's doesn't start without one.
+    /// Gives a hardware encoder a device on its GPU: that of `home` if it is there. AMD's doesn't
+    /// start without one.
     unsafe fn attach_gpu(
         activate: &IMFActivate,
-        home: Option<LUID>,
+        home: Option<&Arc<Gpu>>,
         transform: &IMFTransform,
     ) -> Result<Arc<Gpu>, String> {
-        let gpu = Gpu::on(&gpu(activate, home)?.0)?;
+        let (adapter, desc) = gpu(activate, home.map(|h| h.luid))?;
+        let gpu = match home {
+            Some(home) if home.luid == desc.AdapterLuid && !home.is_lost() => home.clone(),
+            _ => Gpu::on(&adapter)?,
+        };
         let (mut token, mut manager) = (0, None);
         MFCreateDXGIDeviceManager(&mut token, &mut manager).context("MFCreateDXGIDeviceManager")?;
         let manager = manager.ok_or("no device manager")?;
@@ -560,7 +570,7 @@ mod win {
         fn open(
             activate: &IMFActivate,
             cfg: &EncoderConfig,
-            home: Option<LUID>,
+            home: Option<&Arc<Gpu>>,
         ) -> Result<Self, String> {
             let name = text(activate, &MFT_FRIENDLY_NAME_Attribute)
                 .unwrap_or_else(|| "an unnamed encoder".into());
@@ -570,7 +580,7 @@ mod win {
         fn start(
             activate: &IMFActivate,
             cfg: &EncoderConfig,
-            home: Option<LUID>,
+            home: Option<&Arc<Gpu>>,
             name: &str,
         ) -> Result<Self, String> {
             let session = MfSession::start()?;
@@ -1511,15 +1521,9 @@ mod tests {
 
     /// Encodes real pictures with every installed encoder, down to Microsoft's software one,
     /// and has the client's decoder show them again.
-    /// For one test at a time: with several sessions of AMD's encoders at once, a packet now and then
-    /// has an old or an empty picture.
-    #[cfg(target_os = "windows")]
-    static ENCODERS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
     #[cfg(target_os = "windows")]
     #[test]
     fn media_foundation_h264_decodes_to_the_same_picture() {
-        let _alone = ENCODERS.lock();
         let encoders = (0..)
             .take_while(|&skip| check_encoder(VideoCodec::H264, skip))
             .count();
@@ -1529,7 +1533,6 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn media_foundation_hevc_decodes_to_the_same_picture() {
-        let _alone = ENCODERS.lock();
         let encoders = (0..)
             .take_while(|&skip| check_encoder(VideoCodec::Hevc, skip))
             .count();
@@ -1659,7 +1662,6 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn bitrates_change_without_a_keyframe() {
-        let _alone = ENCODERS.lock();
         check_bitrates(VideoCodec::H264);
         check_bitrates(VideoCodec::Hevc);
     }
@@ -1676,7 +1678,7 @@ mod tests {
             max_kbps: 18_000,
             min_kbps: 500,
         };
-        let mut encoder = match MediaFoundationEncoder::new(&cfg) {
+        let mut encoder = match MediaFoundationEncoder::new(&cfg, &FrameFormat::Bgra) {
             Err(e) if codec == VideoCodec::Hevc => {
                 println!("skipped: {e}");
                 return;
@@ -1721,7 +1723,6 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn encoders_leave_out_no_pictures_after_a_keyframe() {
-        let _alone = ENCODERS.lock();
         use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
 
         const W: usize = 1920;
@@ -1778,11 +1779,64 @@ mod tests {
         }
     }
 
+    /// AMD's did, when they shared a device: clients got the pictures of others.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn encoders_at_work_side_by_side_keep_to_their_own_pictures() {
+        use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
+
+        const SESSIONS: u8 = 8;
+        std::thread::scope(|scope| {
+            for session in 0..SESSIONS {
+                scope.spawn(move || {
+                    // Half of each, because their packets got mixed up too.
+                    let codec = [VideoCodec::H264, VideoCodec::Hevc][session as usize % 2];
+                    let cfg = EncoderConfig {
+                        codec,
+                        width: 1280,
+                        height: 720,
+                        fps: 60,
+                        max_kbps: 18_000,
+                        min_kbps: 500,
+                    };
+                    let amd = (0..)
+                        .map_while(|skip| MediaFoundationEncoder::open(&cfg, skip, None).ok())
+                        .find(|e| e.name().contains("AMD"));
+                    let (Some(mut encoder), Some(mut decoder)) = (amd, decoder(codec)) else {
+                        println!("skipped: no {codec:?} encoder of AMD");
+                        return;
+                    };
+                    for i in 0..30u8 {
+                        let grey = 40 + session * 20 + i % 2 * 10;
+                        let frame = Frame {
+                            format: FrameFormat::Bgra,
+                            planes: &[Plane {
+                                data: &vec![grey; 1280 * 720 * 4],
+                                stride: 1280 * 4,
+                            }],
+                            timestamp_us: i as u64,
+                        };
+                        let packet = encoder.encode(&frame).unwrap().expect("a packet");
+                        let picture = decoder
+                            .decode(&packet.data, i as u64, 0, packet.is_keyframe)
+                            .unwrap()
+                            .expect("a picture");
+                        let data = picture.buffer.into_packed_bgra(picture.width).unwrap();
+                        let got = data[(360 * 1280 + 640) * 4];
+                        assert!(
+                            got.abs_diff(grey) <= 4,
+                            "session {session}, frame {i}: {got}, want {grey}"
+                        );
+                    }
+                });
+            }
+        });
+    }
+
     /// With pictures from main memory in between, as while a UAC prompt shows.
     #[cfg(target_os = "windows")]
     #[test]
     fn encoders_take_pictures_from_gpus() {
-        let _alone = ENCODERS.lock();
         check_gpu_pictures(VideoCodec::H264);
         check_gpu_pictures(VideoCodec::Hevc);
     }
@@ -1861,7 +1915,6 @@ mod tests {
     #[test]
     #[ignore = "measures this machine: run alone, with --release and --nocapture"]
     fn keeps_up_with_60_fps() {
-        let _alone = ENCODERS.lock();
         check_speed(VideoCodec::H264);
         check_speed(VideoCodec::Hevc);
     }

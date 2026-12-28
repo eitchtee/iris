@@ -58,7 +58,7 @@ fn windows_show_each_picture_without_reading_it_from_the_gpu() {
         max_kbps: 35_000,
         min_kbps: 500,
     };
-    let mut encoder = MediaFoundationEncoder::new(&config).unwrap();
+    let mut encoder = MediaFoundationEncoder::new(&config, &FrameFormat::Bgra).unwrap();
     let packets = (0..PICTURES).map(|i| {
         let pixels = halves(width, height, i % 2 == 1);
         let planes = [Plane {

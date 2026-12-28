@@ -219,7 +219,7 @@ fn stream_over(link: Link, length: Duration) -> Seen {
     thread::scope(|scope| {
         scope.spawn(|| {
             let _entered = runtime.enter();
-            let new_encoder: NewEncoder = |config| {
+            let new_encoder: NewEncoder = |config, _| {
                 Ok(Box::new(SizedEncoder {
                     config: config.clone(),
                     keyframe: true,
