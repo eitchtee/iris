@@ -368,7 +368,8 @@ resolution. Older hosts don't know the message and hang up, so clients send it o
 `MATCH_RESOLUTION`. Clients send it again when their size changes, but not while it is still changing.
 
 Sizes on macOS are in points, so a Retina display has more pixels than the client. Switching between
-displays changes none of them, and one that is plugged in later is matched too. They get their own
+displays changes none of them, and one that is plugged in later is matched too. All are matched again
+whenever one comes or goes, because the system may have undone the changes. They get their own
 resolutions back when the session ends, and while the host's user has turned off input for the session.
 Hosts before 0.2.1 match only the streamed display. If several sessions ask for the same display, the last one to ask decides, and
 the display gets its own resolution back after the last of them.

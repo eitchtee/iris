@@ -784,13 +784,19 @@ impl Session {
             return any;
         };
         let (width, height) = wanted;
+        // Windows may give all displays their own modes back when one comes or goes.
+        let rearranged = self.displays.len() != self.display_modes.len()
+            || self
+                .displays
+                .iter()
+                .any(|d| !self.display_modes.contains_key(&d.id));
         self.display_modes
             .retain(|id, _| self.displays.iter().any(|d| d.id == *id));
         let mut any = false;
         for display in &self.displays {
             let (matched, before) = self.display_modes.remove(&display.id).unzip();
             let mut mode = before.flatten();
-            if matched != Some(wanted) {
+            if rearranged || matched != Some(wanted) {
                 any = true;
                 let backend = &self.host.backend;
                 match backend.match_resolution(display, width, height) {
