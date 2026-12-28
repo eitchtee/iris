@@ -204,10 +204,15 @@ mod win {
     /// A hardware encoder that takes longer than this for a frame is given up on. The first
     /// frame, which sets up the GPU, can take a few hundred milliseconds.
     const TIMEOUT: Duration = Duration::from_secs(1);
-    /// 0 is the fastest and 100 the best looking.
+    /// 0 is the fastest and 100 the best looking. More costs NVIDIA's encoders two to four times as
+    /// long, for less than 1 dB.
     const SPEED: u32 = 0;
+    /// AMD's HEVC encoder takes no longer for this, and looks much better.
+    const AMD_HEVC_SPEED: u32 = 66;
     /// The smallest rate control buffer, in bytes, so that keyframes stay readable.
     const MIN_BUFFER: u32 = 128 * 1024;
+    const NVIDIA: &str = "VEN_10DE";
+    const AMD: &str = "VEN_1002";
     /// Input buffers to keep. Encoders may hold on to some after they return a packet.
     const INPUT_BUFFERS: usize = 3;
 
@@ -430,6 +435,8 @@ mod win {
         transform: IMFTransform,
         codec: ICodecAPI,
         name: String,
+        /// Such as [`AMD`]. `None` for software.
+        vendor: Option<String>,
         /// Hardware encoders are asynchronous: they say when they want input or have output.
         events: Option<IMFMediaEventGenerator>,
         raised: ComObject<Raised>,
@@ -585,6 +592,7 @@ mod win {
                     transform,
                     codec,
                     name: name.into(),
+                    vendor: text(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute),
                     events,
                     raised: ComObject::default(),
                     gpu: None,
@@ -601,8 +609,7 @@ mod win {
                         .inspect_err(|e| log::debug!("{name} gets no GPU device: {e}"))
                         .ok();
                 }
-                let vendor = text(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
-                encoder.tune(cfg, vendor.as_deref() == Some("VEN_10DE"));
+                encoder.tune(cfg);
 
                 let output = video_type(cfg, &subtype(cfg.codec)).context("output type")?;
                 let profile = match cfg.codec {
@@ -633,7 +640,7 @@ mod win {
         }
 
         /// Asks for low delay. Every encoder supports some of this, so nothing here is fatal.
-        fn tune(&self, cfg: &EncoderConfig, nvidia: bool) {
+        fn tune(&self, cfg: &EncoderConfig) {
             let try_set = |what: &str, result: Result<(), String>| {
                 if let Err(e) = result {
                     log::debug!("{} has no {what}: {e}", self.name);
@@ -655,7 +662,7 @@ mod win {
             };
             try_set(
                 "rate control",
-                if nvidia {
+                if self.is_from(NVIDIA) {
                     // The only one in which it follows changes of the bitrate. It doesn't pad,
                     // unlike AMD's.
                     mode(eAVEncCommonRateControlMode_CBR).or_else(|_| vbr())
@@ -672,9 +679,14 @@ mod win {
                 "B-frame control",
                 set(&self.codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32),
             );
+            let speed = if self.is_from(AMD) && cfg.codec == VideoCodec::Hevc {
+                AMD_HEVC_SPEED
+            } else {
+                SPEED
+            };
             try_set(
                 "speed control",
-                set(&self.codec, &CODECAPI_AVEncCommonQualityVsSpeed, SPEED),
+                set(&self.codec, &CODECAPI_AVEncCommonQualityVsSpeed, speed),
             );
             // Clients ask for the keyframes they need; others only cost a burst of data.
             try_set(
@@ -684,12 +696,18 @@ mod win {
             );
         }
 
+        fn is_from(&self, vendor: &str) -> bool {
+            self.vendor.as_deref() == Some(vendor)
+        }
+
         fn set_bitrate(&self, cfg: &EncoderConfig) -> Result<(), String> {
             let rate = bits_per_second(cfg);
             // Not every encoder has these.
             let _ = set(&self.codec, &CODECAPI_AVEncCommonMaxBitRate, rate);
-            // A tenth of a second, in bytes: bounds how long a burst takes to send.
-            let buffer = (rate / 8 / 10).max(MIN_BUFFER);
+            // In bytes: bounds how long a burst takes to send. AMD's keyframes need more than a tenth of
+            // a second, after which the encoder would leave out pictures to make up for them.
+            let part_of_second = if self.is_from(AMD) { 4 } else { 10 };
+            let buffer = (rate / 8 / part_of_second).max(MIN_BUFFER);
             let _ = set(&self.codec, &CODECAPI_AVEncCommonBufferSize, buffer);
             set(&self.codec, &CODECAPI_AVEncCommonMeanBitRate, rate)
         }
@@ -1689,6 +1707,66 @@ mod tests {
         let slow = rate(&mut encoder);
         println!("{}: {fast} and then {slow} kbit/s", encoder.name());
         assert!(slow < fast / 2, "{fast} and then {slow} kbit/s");
+    }
+
+    /// AMD's did, for keyframes that were too large for its buffer: the picture froze.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn encoders_leave_out_no_pictures_after_a_keyframe() {
+        use crate::encoder_trait::{EncoderConfig, Plane, VideoEncoder};
+
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const STEP: usize = 24;
+        let difference = |a: &[u8], b: &[u8]| -> u64 {
+            let bytes = a.iter().zip(b).step_by(41);
+            bytes.map(|(a, b)| u64::from(a.abs_diff(*b))).sum()
+        };
+        // Scrolls, so that there is something new in each picture.
+        let page = blocks(1, W, H + STEP * 20);
+        let shown = |i: usize| &page[i * STEP * W * 4..][..W * H * 4];
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let cfg = EncoderConfig {
+                codec,
+                width: W as u32,
+                height: H as u32,
+                fps: 60,
+                max_kbps: 18_000,
+                min_kbps: 500,
+            };
+            for skip in 0.. {
+                let Ok(mut encoder) = MediaFoundationEncoder::open(&cfg, skip, None) else {
+                    break;
+                };
+                let Some(mut decoder) = decoder(codec) else {
+                    break;
+                };
+                let mut frozen = Vec::new();
+                for i in 0..20 {
+                    let planes = [Plane {
+                        data: shown(i),
+                        stride: W * 4,
+                    }];
+                    let frame = Frame {
+                        format: FrameFormat::Bgra,
+                        planes: &planes,
+                        timestamp_us: i as u64,
+                    };
+                    let packet = encoder.encode(&frame).unwrap().expect("a packet");
+                    let picture = decoder
+                        .decode(&packet.data, i as u64, 0, packet.is_keyframe)
+                        .unwrap()
+                        .expect("a picture");
+                    let picture = picture.buffer.into_packed_bgra(W as u32).unwrap();
+                    if i > 0 && difference(&picture, shown(i)) > difference(&picture, shown(i - 1))
+                    {
+                        frozen.push(i);
+                    }
+                }
+                println!("{} {codec:?} freezes at {frozen:?}", encoder.name());
+                assert!(frozen.is_empty(), "{} at {frozen:?}", encoder.name());
+            }
+        }
     }
 
     /// With pictures from main memory in between, as while a UAC prompt shows.

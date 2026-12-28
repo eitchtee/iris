@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::future::pending;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,8 @@ use bytes::{Bytes, BytesMut};
 use iris_proto::frame::BinaryFrame;
 use iris_proto::protocol::{MediaTransport, QUIC_ALPN, QUIC_ATTACHED};
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Connection, Endpoint, TransportConfig};
+use quinn::udp::UdpSocketState;
+use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, TokioRuntime, TransportConfig};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -25,6 +26,8 @@ use crate::client::{
 /// Networks that block UDP mostly just drop it.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FRAME: usize = 32 << 20;
+/// Room for a few large keyframes. Windows gives 64 KB, which overflow when the client is busy.
+const RECEIVE_BUFFER: usize = 2 << 20;
 /// Pictures on their way, and some sound. A client that is this far behind slows the host down.
 const MAX_STREAMS: u32 = 64;
 /// 10 ms of the microphone. The usual 20 ms are too large for a datagram.
@@ -70,8 +73,17 @@ impl QuicLink {
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
+        let socket = UdpSocket::bind(any)?;
+        // Works with less, too.
+        let _ = UdpSocketState::new((&socket).into())
+            .and_then(|state| state.set_recv_buffer_size((&socket).into(), RECEIVE_BUFFER));
         // Lives on for as long as the connection.
-        let endpoint = Endpoint::client(any)?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(TokioRuntime),
+        )?;
         // Nobody looks at the name.
         let connection = endpoint.connect_with(config, self.address, "iris")?.await?;
         let (mut token, mut answer) = connection.open_bi().await?;

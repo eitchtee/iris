@@ -45,7 +45,8 @@ use tokio::{
 
 use crate::{
     backend::Microphone,
-    clean_name, discovery, monitor, quic,
+    clean_name, discovery, monitor,
+    quic::{self, Deliveries, Delivery},
     server::{Host, Live},
     ActiveSessionInfo, CapturedFrame, HostBackend, HostSessionEvent, PairingPrompt,
     SessionPermissions,
@@ -295,7 +296,8 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
     // A client that doesn't even read this many replies is not worth keeping.
     let (out, out_rx) = mpsc::channel(64);
     // Short, so that a slow connection skips pictures instead of piling up old ones.
-    let (video, video_rx) = mpsc::channel(2);
+    let (video, video_rx) = mpsc::channel(1);
+    let deliveries = Arc::new(Deliveries::default());
     let generation = Arc::new(AtomicU32::new(0));
     let audio = client
         .capabilities
@@ -311,6 +313,7 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
         client,
         out,
         video,
+        deliveries.clone(),
         generation.clone(),
         permissions,
         attach,
@@ -323,6 +326,7 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
         generation,
         allowed.clone(),
         session.route.subscribe(),
+        deliveries,
     );
     let writer = tokio::spawn(sending);
     let why: Result<(), Ended> = async {
@@ -412,6 +416,7 @@ async fn copied(clipboard: &mut watch::Receiver<Option<ClipboardContent>>) -> Cl
 /// before video too, because gaps in it are heard.
 ///
 /// While there is a QUIC connection, it takes the sound and video. The WebSocket never waits for it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn write(
     mut sink: SplitSink<WebSocket, Message>,
     mut out: mpsc::Receiver<Message>,
@@ -420,6 +425,7 @@ pub(crate) async fn write(
     generation: Arc<AtomicU32>,
     allowed: watch::Receiver<SessionPermissions>,
     route: watch::Receiver<Route>,
+    deliveries: Arc<Deliveries>,
 ) {
     let mut ping = interval(PING_INTERVAL);
     let mut buffer = BytesMut::new();
@@ -468,9 +474,11 @@ pub(crate) async fn write(
                 frame.encode(&mut buffer);
                 let data = buffer.split().freeze();
                 if let Some(connection) = quic {
-                    quic_video = Some(Box::pin(quic::send_video(connection, data)));
+                    let sent = quic::send_video(connection, data, deliveries.clone());
+                    quic_video = Some(Box::pin(sent));
                     continue;
                 }
+                deliveries.stop();
                 Message::Binary(data)
             }
         };
@@ -520,6 +528,7 @@ struct Session {
     token: String,
     out: mpsc::Sender<Message>,
     video: mpsc::Sender<BinaryFrame>,
+    deliveries: Arc<Deliveries>,
     route: watch::Sender<Route>,
     /// `display_gen` of the current picture. Frames from before it moved on are dropped.
     generation: Arc<AtomicU32>,
@@ -616,11 +625,13 @@ pub(crate) fn unregister(host: &Host, id: u64) {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         host: Arc<Host>,
         client: ClientHello,
         out: mpsc::Sender<Message>,
         video: mpsc::Sender<BinaryFrame>,
+        deliveries: Arc<Deliveries>,
         generation: Arc<AtomicU32>,
         permissions: watch::Sender<SessionPermissions>,
         media: mpsc::Sender<quinn::Connection>,
@@ -635,6 +646,7 @@ impl Session {
             token,
             out,
             video,
+            deliveries,
             route: watch::Sender::default(),
             generation,
             desktop_state: DesktopState::Unknown,
@@ -895,11 +907,12 @@ impl Session {
         }
         let backend = self.host.backend.clone();
         let video = self.video.clone();
+        let deliveries = self.deliveries.clone();
         // Weak, because the writer finishes once the session has dropped its sender.
         let out = self.out.downgrade();
         let (sender, shows) = channel();
         let task = tokio::task::spawn_blocking(move || {
-            if let Err(e) = stream(&*backend, show, shows, &video, &out) {
+            if let Err(e) = stream(&*backend, show, shows, &video, &deliveries, &out) {
                 log::warn!("streaming stopped: {e}");
             }
         });
@@ -1353,6 +1366,7 @@ fn stream(
     show: Show,
     shows: Receiver<Show>,
     video: &mpsc::Sender<BinaryFrame>,
+    deliveries: &Deliveries,
     out: &mpsc::WeakSender<Message>,
 ) -> Result<(), String> {
     let mailbox = Mailbox::default();
@@ -1361,7 +1375,7 @@ fn stream(
             .name("iris-capture".into())
             .spawn_scoped(scope, || capture(backend, show, shows, &mailbox))
             .map_err(|e| format!("cannot start capturing: {e}"))?;
-        let encoded = encode(&mailbox, video, out, create_encoder);
+        let encoded = encode(&mailbox, video, deliveries, out, create_encoder);
         let captured = capture
             .join()
             .unwrap_or_else(|_| Err("capturing panicked".into()));
@@ -1432,14 +1446,18 @@ fn capture(
     Ok(())
 }
 
-/// Follows what the connection can carry, going by how long the encoder has to wait until there is
-/// room for its next packet.
+/// Follows what the connection can carry. QUIC tells when pictures arrive. For the WebSocket, it goes
+/// by how long the encoder has to wait until there is room for its next packet.
 struct Bitrate {
     ceiling: u32,
     kbps: u32,
     /// Waits in a row that were too long.
     slow: u32,
-    /// Since when no wait was long, and the bitrate didn't change.
+    /// Pictures in a row that arrived too late.
+    late: Vec<Delivery>,
+    /// What the connection carried when it was last full.
+    full: Option<u32>,
+    /// Since when nothing was slow, and the bitrate didn't change.
     clear_since: Instant,
     /// What was sent before a change says nothing about it.
     settled_at: Instant,
@@ -1457,6 +1475,12 @@ impl Bitrate {
     const SLOW_WAITS: u32 = 3;
     const SETTLE: Duration = Duration::from_millis(250);
     const RAISE_AFTER: Duration = Duration::from_millis(2_500);
+    /// A picture that is this late waited for others.
+    const LATE: Duration = Duration::from_millis(25);
+    const ON_TIME: Duration = Duration::from_millis(12);
+    /// As long as this many pictures take at 60 fps, or the pauses of Wi-Fi would count.
+    const LATE_FOR: Duration = Duration::from_millis(40);
+    const RAISE_AFTER_ON_TIME: Duration = Duration::from_millis(500);
 
     fn new(width: u32, height: u32, fps: u32, now: Instant) -> Self {
         let ceiling = Self::ceiling(width, height, fps);
@@ -1464,6 +1488,8 @@ impl Bitrate {
             ceiling,
             kbps: ceiling,
             slow: 0,
+            late: Vec::new(),
+            full: None,
             clear_since: now,
             settled_at: now,
         }
@@ -1490,7 +1516,7 @@ impl Bitrate {
         self.kbps = self.kbps.min(ceiling);
     }
 
-    /// Counts how long one packet had to wait.
+    /// Counts how long one packet had to wait for the WebSocket.
     fn waited(&mut self, wait: Duration, now: Instant) {
         if wait > Self::CLEAR {
             self.clear_since = now;
@@ -1500,13 +1526,59 @@ impl Bitrate {
         } else if now >= self.settled_at {
             self.slow += 1;
         }
-        let kbps = if self.slow >= Self::SLOW_WAITS {
-            (self.kbps * 3 / 4).max(Self::FLOOR)
+        if self.slow >= Self::SLOW_WAITS {
+            self.change(self.kbps * 3 / 4, now);
         } else if now.duration_since(self.clear_since) >= Self::RAISE_AFTER {
-            (self.kbps * 23 / 20).min(self.ceiling)
-        } else {
-            return;
+            self.change(self.kbps * 23 / 20, now);
+        }
+    }
+
+    /// Counts pictures that arrived over QUIC.
+    fn delivered(&mut self, pictures: Vec<Delivery>, now: Instant) {
+        for picture in pictures {
+            if picture.late > Self::ON_TIME {
+                self.clear_since = now;
+            }
+            if picture.late <= Self::LATE {
+                self.late.clear();
+            } else if now >= self.settled_at {
+                self.late.push(picture);
+            }
+        }
+        if let Some(carried) = self.carried() {
+            self.late.clear();
+            // Some of it is for the pictures that wait already.
+            let kbps = carried / 20 * 17;
+            // Otherwise it was only one big picture, or a pause.
+            if kbps < self.kbps {
+                self.full = Some(carried);
+                self.change(kbps.clamp(self.kbps * 3 / 10, self.kbps * 19 / 20), now);
+            }
+        } else if now.duration_since(self.clear_since) >= Self::RAISE_AFTER_ON_TIME {
+            // Slowly where it was full before, and faster again once that is no longer so.
+            self.full = self.full.filter(|full| self.kbps < full / 5 * 6);
+            let near = self.full.is_some_and(|full| self.kbps > full / 10 * 8);
+            let percent = if near { 103 } else { 115 };
+            self.change(self.kbps * percent / 100, now);
+        }
+    }
+
+    /// The kilobits a second that got through while pictures were late, which is all there is.
+    /// `None` while that is too short to tell.
+    fn carried(&self) -> Option<u32> {
+        let [first, .., last] = &self.late[..] else {
+            return None;
         };
+        let time = last.arrived - first.arrived;
+        if time < Self::LATE_FOR {
+            return None;
+        }
+        let bytes: usize = self.late[1..].iter().map(|p| p.bytes).sum();
+        Some((bytes as f64 / 125.0 / time.as_secs_f64()) as u32)
+    }
+
+    fn change(&mut self, kbps: u32, now: Instant) {
+        let kbps = kbps.max(Self::FLOOR).min(self.ceiling);
         if kbps != self.kbps {
             log::debug!("bitrate {} -> {kbps} kbit/s", self.kbps);
         }
@@ -1517,12 +1589,53 @@ impl Bitrate {
     }
 }
 
+/// Sends a picture that no longer changes a few more times. Motion leaves it blurry, and encoders add
+/// what is missing only to pictures that they get.
+#[derive(Default)]
+struct Refinement {
+    sent: u32,
+    /// Packets in a row that had little to add.
+    small: u32,
+    /// Of the last one.
+    encoding: Duration,
+}
+
+impl Refinement {
+    /// Longer than between the pictures of a film, whose bits this would take.
+    const STILL_FOR: Duration = Duration::from_millis(100);
+    /// Two seconds at 60 fps, for slow connections.
+    const MOST: u32 = 120;
+    /// Encoders pause for a few after a big one.
+    const SMALL_IN_A_ROW: u32 = 10;
+
+    fn is_done(&self) -> bool {
+        self.sent >= Self::MOST || self.small >= Self::SMALL_IN_A_ROW
+    }
+
+    /// How long to wait for a new picture first.
+    fn pause(&self, frame_time: Duration) -> Duration {
+        if self.sent == 0 || self.is_done() {
+            return Self::STILL_FOR;
+        }
+        // Or a new picture would often have to wait for a slow encoder.
+        frame_time.max(self.encoding * 4)
+    }
+
+    /// `even` is the size of packets that use the whole bitrate.
+    fn sent(&mut self, bytes: usize, even: usize, encoding: Duration) {
+        self.sent += 1;
+        self.small = if bytes < even / 4 { self.small + 1 } else { 0 };
+        self.encoding = encoding;
+    }
+}
+
 type NewEncoder = fn(&EncoderConfig) -> Result<Box<dyn VideoEncoder>, String>;
 
 /// Encodes and sends the pictures from the mailbox until it is closed.
 fn encode(
     mailbox: &Mailbox,
     video: &mpsc::Sender<BinaryFrame>,
+    deliveries: &Deliveries,
     out: &mpsc::WeakSender<Message>,
     new_encoder: NewEncoder,
 ) -> Result<(), String> {
@@ -1530,8 +1643,10 @@ fn encode(
     let runtime = Handle::current();
     let mut encoder: Option<(Box<dyn VideoEncoder>, EncoderConfig)> = None;
     let mut bitrate: Option<Bitrate> = None;
-    // Until its packet is there. Not longer, because captures have few pictures to draw on.
+    // The capturing thread keeps it too, until there is a new one.
     let mut current: Option<Picture> = None;
+    // Once the packet of `current` is there.
+    let mut refinement: Option<Refinement> = None;
     let mut last_generation = None;
     let mut fps = BASE_FPS;
     // As asked for, and as encoded: H.264 also stands in for HEVC that failed.
@@ -1549,7 +1664,10 @@ fn encode(
             return Ok(());
         };
         let waited = waiting.elapsed();
-        let slot = mailbox.take(frame_time(fps));
+        let pause = refinement
+            .as_ref()
+            .map_or(frame_time(fps), |r| r.pause(frame_time(fps)));
+        let slot = mailbox.take(pause);
         if slot.closed {
             return Ok(());
         }
@@ -1569,8 +1687,13 @@ fn encode(
             }
             fps = newest.fps;
             current = Some(newest);
+            refinement = None;
         }
-        // Without a new one, `current` goes again if the encoder dropped it or owes the keyframe.
+        if refinement.as_ref().is_some_and(Refinement::is_done) {
+            continue;
+        }
+        // Without a new one, `current` goes again if the encoder dropped it or owes the keyframe, and
+        // to make it sharp.
         let Some(Picture {
             generation, frame, ..
         }) = &current
@@ -1583,7 +1706,10 @@ fn encode(
             bitrate.get_or_insert_with(|| Bitrate::new(frame.width, frame.height, fps, now));
         bitrate.adapt(frame.width, frame.height, fps);
         // Only with a picture to send: an idle connection says nothing about what it can carry.
-        bitrate.waited(waited, now);
+        match deliveries.take() {
+            Some(pictures) => bitrate.delivered(pictures, now),
+            None => bitrate.waited(waited, now),
+        }
         let config = EncoderConfig {
             codec,
             width: frame.width,
@@ -1603,12 +1729,17 @@ fn encode(
         let frame = Frame {
             format: frame.format.clone(),
             planes: &planes,
-            timestamp_us: frame.timestamp_us,
+            // Each time later than the last, but never than now.
+            timestamp_us: frame.timestamp_us
+                + refinement.as_ref().map_or(0, |r| u64::from(r.sent) + 1)
+                    * frame_time(fps).as_micros() as u64,
         };
+        let even = config.max_kbps as usize * 125 / fps as usize;
+        let mut encoding = Duration::ZERO;
         let encoded = prepare(&mut encoder, new_encoder, config).and_then(|encoder| {
-            let encoding = Instant::now();
+            let began = Instant::now();
             let packet = encoder.encode(&frame);
-            stats.encoding += encoding.elapsed();
+            encoding = began.elapsed();
             packet
         });
         let packet = match encoded {
@@ -1625,8 +1756,15 @@ fn encode(
         // While starting, a packet that isn't a keyframe belongs to the display before.
         if let Some(packet) = packet.filter(|p| p.is_keyframe || !starting) {
             starting = false;
-            stats.frames += 1;
             stats.bytes += packet.data.len();
+            match &mut refinement {
+                Some(refinement) => refinement.sent(packet.data.len(), even, encoding),
+                None => {
+                    stats.frames += 1;
+                    stats.encoding += encoding;
+                    refinement = Some(Refinement::default());
+                }
+            }
             room.send(BinaryFrame::Video {
                 keyframe: packet.is_keyframe,
                 codec,
@@ -1634,7 +1772,6 @@ fn encode(
                 display_gen: *generation,
                 data: packet.data,
             });
-            current = None;
         }
     }
 }
@@ -1793,7 +1930,7 @@ mod tests {
         assert!(pictures.0 > pictures.1, "{pictures:?}");
     }
 
-    fn show(generation: u32, codec: VideoCodec) -> Show {
+    pub(super) fn show(generation: u32, codec: VideoCodec) -> Show {
         let display = DisplayInfo {
             id: String::new(),
             name: String::new(),
@@ -1838,7 +1975,7 @@ mod tests {
         thread::scope(|scope| {
             scope.spawn(|| {
                 let _entered = runtime.enter();
-                encode(&mailbox, &video, &out, new_encoder).unwrap();
+                encode(&mailbox, &video, &Deliveries::default(), &out, new_encoder).unwrap();
             });
             let _close = Close(&mailbox);
             let mut sent = Vec::new();
@@ -1855,16 +1992,21 @@ mod tests {
                     timestamp_us: 1,
                 };
                 mailbox.put(&show(generation, codec), frame);
-                let Some(BinaryFrame::Video {
-                    keyframe,
-                    codec,
-                    display_gen,
-                    ..
-                }) = frames.blocking_recv()
-                else {
-                    panic!("no video");
-                };
-                sent.push((keyframe, codec, display_gen));
+                sent.push(loop {
+                    let Some(BinaryFrame::Video {
+                        keyframe,
+                        codec,
+                        display_gen,
+                        ..
+                    }) = frames.blocking_recv()
+                    else {
+                        panic!("no video");
+                    };
+                    // On a busy machine, the one before may be sent again meanwhile.
+                    if display_gen == generation {
+                        break (keyframe, codec, display_gen);
+                    }
+                });
             }
             sent
         })
@@ -1885,6 +2027,36 @@ mod tests {
         };
         let sent = sent_with(breaks, [hevc, hevc]);
         assert_eq!(sent, [(true, h264, 1), (true, h264, 2)]);
+    }
+
+    #[test]
+    fn still_pictures_are_sent_until_there_is_little_to_add() {
+        let mut refinement = Refinement::default();
+        let (frame_time, quick) = (frame_time(60), Duration::from_millis(3));
+        assert_eq!(refinement.pause(frame_time), Refinement::STILL_FOR);
+        for _ in 0..30 {
+            refinement.sent(40_000, 40_000, quick);
+        }
+        assert_eq!(refinement.pause(frame_time), frame_time);
+        // A pause of the encoder is not the end.
+        for bytes in [0, 0, 0, 40_000] {
+            refinement.sent(bytes, 40_000, quick);
+        }
+        assert_eq!((refinement.small, refinement.is_done()), (0, false));
+        refinement.sent(40_000, 40_000, frame_time);
+        assert_eq!(refinement.pause(frame_time), frame_time * 4);
+        for _ in 0..Refinement::SMALL_IN_A_ROW {
+            assert!(!refinement.is_done());
+            refinement.sent(100, 40_000, quick);
+        }
+        assert!(refinement.is_done());
+        // One that never gets there ends as well.
+        let mut endless = Refinement::default();
+        for _ in 0..Refinement::MOST {
+            assert!(!endless.is_done());
+            endless.sent(40_000, 40_000, quick);
+        }
+        assert!(endless.is_done());
     }
 
     #[test]
@@ -1911,6 +2083,9 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod link_tests;
 
 #[cfg(all(test, windows))]
 mod live_tests {
@@ -1997,7 +2172,7 @@ mod live_tests {
                 let runtime = runtime.handle();
                 scope.spawn(move || {
                     let _entered = runtime.enter();
-                    stream(backend, show, shows, &video, &out).unwrap()
+                    stream(backend, show, shows, &video, &Deliveries::default(), &out).unwrap()
                 });
                 frames.blocking_recv().unwrap();
                 let began = Instant::now();

@@ -187,6 +187,11 @@ Clients read all streams at the same time. Each picture builds on the one before
 video in the order of the stream IDs, except that a keyframe doesn't wait for earlier streams and
 makes those obsolete. Sound never waits for video.
 
+The host takes the acknowledgement of a stream for the arrival of its picture, and lowers the bitrate
+when pictures arrive late. It therefore asks for acknowledgements within 2 ms, with QUIC's
+acknowledgement frequency extension. When the picture stops changing, the host sends it again until it
+is sharp, so a video frame can show the same as the one before.
+
 `set_media_transport` has a `transport`, `tcp` or `quic`. With `tcp`, the host closes the QUIC
 connection. `quic` changes nothing, because attaching is enough. Clients send it only to hosts that
 set `QUIC_MEDIA`.
