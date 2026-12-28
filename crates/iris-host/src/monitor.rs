@@ -115,6 +115,7 @@ pub(crate) async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHell
         Arc::default(),
         allowed.clone(),
         watch::channel(Default::default()).1,
+        Arc::default(),
     ));
 
     let mut permitted = host.camera_monitor.subscribe();

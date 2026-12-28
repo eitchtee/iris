@@ -75,6 +75,8 @@ data class HostSessionPrefs(
     val virtualGamepadScale: Float = 1f,
     /** One of [TARGET_FPS]. */
     val targetFps: Int = DEFAULT_TARGET_FPS,
+    /** In megabits a second, one of [BITRATE_LIMITS]. */
+    val bitrateLimit: Int = AUTO_BITRATE,
     /** Has the host's displays take the resolution closest to this screen while connected. */
     val matchResolution: Boolean = false,
 )
@@ -87,6 +89,12 @@ const val AUTO_FPS = 0
 
 /** How every session starts. */
 const val DEFAULT_TARGET_FPS = AUTO_FPS
+
+/** The most megabits of video a second. */
+val BITRATE_LIMITS = listOf(AUTO_BITRATE, 5, 10, 20, 50, 100)
+
+/** Leaves it to the host. How every session starts. */
+const val AUTO_BITRATE = 0
 
 /** A host that has accepted this device. Its certificate identifies it. */
 @Serializable

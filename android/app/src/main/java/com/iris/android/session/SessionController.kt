@@ -20,6 +20,7 @@ import com.iris.android.core.SessionControl
 import com.iris.android.core.SessionEvent
 import com.iris.android.core.VideoCodec
 import com.iris.android.core.json
+import com.iris.android.data.AUTO_BITRATE
 import com.iris.android.data.DEFAULT_TARGET_FPS
 import com.iris.android.data.HostSessionPrefs
 import com.iris.android.data.MediaTransportPref
@@ -242,6 +243,7 @@ class SessionController(
             control(SessionControl.SetStreamQuality(prefs.streamQuality))
         }
         if (prefs.targetFps != DEFAULT_TARGET_FPS) control(SessionControl.SetTargetFps(prefs.targetFps))
+        if (prefs.bitrateLimit != AUTO_BITRATE) control(SessionControl.SetBitrateLimit(prefs.bitrateLimit))
         // Later, so that the display that was chosen last comes first and no other one changes.
         matchResolutionSoon()
         // A host that was saved under another address can have another preference than at the start.
@@ -374,6 +376,7 @@ class SessionController(
         if (new.videoCodec != old.videoCodec) sendCodec(new.videoCodec)
         if (new.streamQuality != old.streamQuality) control(SessionControl.SetStreamQuality(new.streamQuality))
         if (new.targetFps != old.targetFps) control(SessionControl.SetTargetFps(new.targetFps))
+        if (new.bitrateLimit != old.bitrateLimit) control(SessionControl.SetBitrateLimit(new.bitrateLimit))
         if (new.matchResolution != old.matchResolution) {
             main.removeCallbacks(sendResolution)
             sendResolution.run()

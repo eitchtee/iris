@@ -70,6 +70,8 @@ impl Capabilities {
     /// A host sets it while its user allows [`ControlMessage::StartCameraMonitor`]. A client sets it
     /// only for a connection that is meant for that, which gets no desktop.
     pub const CAMERA_MONITOR: Self = Self(1 << 24);
+    /// The host takes [`ControlMessage::SetBitrateLimit`].
+    pub const BITRATE_LIMIT: Self = Self(1 << 25);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -180,6 +182,11 @@ pub enum ControlMessage {
     /// [`Capabilities::TARGET_FPS`].
     SetTargetFps {
         fps: u32,
+    },
+    /// The most megabits of video a second, such as those in [`BITRATE_LIMITS`], where
+    /// [`AUTO_BITRATE`] leaves it to the host. Only for hosts with [`Capabilities::BITRATE_LIMIT`].
+    SetBitrateLimit {
+        mbps: u32,
     },
     /// The size in pixels that the client shows the video at. While the session lasts, the streamed
     /// display has the resolution that is closest to it. `0` and `0` give the display its own one
@@ -472,6 +479,11 @@ pub const AUTO_FPS: u32 = 0;
 /// How every session starts.
 pub const DEFAULT_TARGET_FPS: u32 = AUTO_FPS;
 
+/// The bitrate limits that clients offer, in megabits a second.
+pub const BITRATE_LIMITS: [u32; 6] = [AUTO_BITRATE, 5, 10, 20, 50, 100];
+/// As much as pictures of that size and rate need. How every session starts.
+pub const AUTO_BITRATE: u32 = 0;
+
 /// `fps` if clients can choose it, and otherwise the default.
 pub fn valid_target_fps(fps: u32) -> u32 {
     if TARGET_FPS.contains(&fps) {
@@ -654,6 +666,10 @@ mod tests {
             (
                 ControlMessage::SetTargetFps { fps: 120 },
                 json!({"type": "set_target_fps", "fps": 120}),
+            ),
+            (
+                ControlMessage::SetBitrateLimit { mbps: 50 },
+                json!({"type": "set_bitrate_limit", "mbps": 50}),
             ),
             (
                 ControlMessage::SetPreferredResolution {

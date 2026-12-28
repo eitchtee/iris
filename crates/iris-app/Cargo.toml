@@ -50,6 +50,7 @@ webpki-roots = "1"
 # arboard, which has the clipboard crates already, does not tell when the clipboard changes.
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5"
+gpui_renderer_d3d11 = "0.3"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -68,4 +69,5 @@ winresource = "0.1"
 
 [dev-dependencies]
 gpui = { version = "0.3", features = ["test-support"] }
+gpui_platform = { version = "0.3", features = ["test-support"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }

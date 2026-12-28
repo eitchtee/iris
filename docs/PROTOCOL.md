@@ -132,6 +132,7 @@ Unknown bits are ignored.
 | 22 | `MIC` (see [Microphone](#microphone)) |
 | 23 | `MIC_VIRTUAL_DEVICE` (see [Microphone](#microphone)) |
 | 24 | `CAMERA_MONITOR` (see [Camera and microphone monitor](#camera-and-microphone-monitor)) |
+| 25 | `BITRATE_LIMIT` (see [Bitrate limit](#bitrate-limit)) |
 
 ## Binary frames
 
@@ -186,6 +187,11 @@ generations, which can still arrive on the transport before.
 Clients read all streams at the same time. Each picture builds on the one before, so they decode
 video in the order of the stream IDs, except that a keyframe doesn't wait for earlier streams and
 makes those obsolete. Sound never waits for video.
+
+The host takes the acknowledgement of a stream for the arrival of its picture, and lowers the bitrate
+when pictures arrive late. It therefore asks for acknowledgements within 2 ms, with QUIC's
+acknowledgement frequency extension. When the picture stops changing, the host sends it again until it
+is sharp, so a video frame can show the same as the one before.
 
 `set_media_transport` has a `transport`, `tcp` or `quic`. With `tcp`, the host closes the QUIC
 connection. `quic` changes nothing, because attaching is enough. Clients send it only to hosts that
@@ -341,7 +347,16 @@ the message and hang up, so clients send it only to hosts that set `TARGET_FPS`.
 session that sent it, and stays on across display switches.
 
 A new choice starts a new generation. No host sends more pictures than its display shows. Above 60, the
-highest bitrate grows with the square root of the frame rate.
+highest bitrate grows with the square root of the frame rate, unless the client sets a limit.
+
+### Bitrate limit
+
+`set_bitrate_limit` has an `mbps`: the most megabits of video that the host sends a second from now on.
+Hosts take more than `100` as `100`. Sessions start with `0`, which leaves it to the host: 18 for 1080p,
+25 for 1440p and 35 for 4K, at 60 pictures a second. Hosts use less when the connection can't carry it
+or the picture doesn't need it, and get to a limit above their own only gradually. Older hosts don't
+know the message and hang up, so clients send it only to hosts that set `BITRATE_LIMIT`. It applies only
+to the session that sent it, and stays on across display switches. A new choice starts a new generation.
 
 ### Matching the client's resolution
 

@@ -28,12 +28,13 @@ use yuv::{yuv_nv12_to_bgra, YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvSt
 use crate::h264::{nal_units, Bits, NalUnitType};
 use crate::hevc;
 use crate::video::{Codec, DecodeError, DecodedFrame, FrameBuffer, VideoDecoder};
+use crate::win_shared::{Converter, SharedPicture};
 
 /// How long to wait for a picture that is still being decoded. Only damaged frames take this long.
 const PICTURE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Names the step that failed.
-trait Context<T> {
+pub(crate) trait Context<T> {
     fn context(self, operation: &'static str) -> Result<T, DecodeError>;
 }
 
@@ -73,17 +74,17 @@ impl Drop for MfSession {
 }
 
 /// How the decoder lays out its NV12 pictures.
-#[derive(Debug, Clone, Copy, Default)]
-struct OutputLayout {
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct OutputLayout {
     /// Rows in the buffer, which has whole macroblocks: 1088 for 1080p.
     coded_height: usize,
     /// Bytes per row in buffers that do not say themselves.
     stride: usize,
     /// The visible part.
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
+    pub(crate) x: usize,
+    pub(crate) y: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
 }
 
 pub struct MfDecoder {
@@ -98,6 +99,9 @@ pub struct MfDecoder {
     pending: VecDeque<(i64, u64, u32)>,
     /// Where frames are read from the GPU, and its size.
     staging: Option<((u32, u32), ID3D11Texture2D)>,
+    /// Whether pictures can stay on the GPU, because windows are drawn by the same one.
+    shares: bool,
+    converter: Option<Converter>,
     // Last, so that it outlives the transform.
     _session: MfSession,
 }
@@ -137,9 +141,7 @@ impl MfDecoder {
                 .GetAttributes()
                 .and_then(|a| a.SetUINT32(&MF_LOW_LATENCY, 1))
                 .context("enabling low latency")?;
-            if hardware {
-                attach_gpu(&transform, codec).context("attaching the GPU")?;
-            }
+            let shares = hardware && attach_gpu(&transform, codec).context("attaching the GPU")?;
 
             let input = MFCreateMediaType().context("MFCreateMediaType")?;
             input
@@ -162,6 +164,8 @@ impl MfDecoder {
                 next_id: 0,
                 pending: VecDeque::new(),
                 staging: None,
+                shares,
+                converter: None,
                 _session: session,
             };
             decoder.negotiate_output()?;
@@ -282,17 +286,44 @@ impl MfDecoder {
             source.ok_or(DecodeError::InvalidData("a frame that was never sent"))?;
 
         let OutputLayout { width, height, .. } = self.layout;
-        let data = self.read_picture(sample)?;
+        let buffer = match self.share_picture(sample) {
+            Some(picture) => FrameBuffer::Shared(picture),
+            None => FrameBuffer::BgraCpu {
+                data: self.read_picture(sample)?.into(),
+                stride: width as u32 * 4,
+            },
+        };
         Ok(DecodedFrame {
             width: width as u32,
             height: height as u32,
             timestamp_us,
             display_gen,
-            buffer: FrameBuffer::BgraCpu {
-                data: data.into(),
-                stride: width as u32 * 4,
-            },
+            buffer,
         })
+    }
+
+    /// Converts a frame without reading it from the GPU. `None` if that doesn't work here.
+    fn share_picture(&mut self, sample: &IMFSample) -> Option<SharedPicture> {
+        if !self.shares {
+            return None;
+        }
+        let shared = unsafe { sample.GetBufferByIndex(0).and_then(|b| b.cast()) }
+            .context("reading a frame")
+            .and_then(|buffer| {
+                let (texture, index) = unsafe { frame_texture(&buffer) }?;
+                let device = unsafe { texture.GetDevice() }.context("reading a frame's GPU")?;
+                let converter = match &mut self.converter {
+                    Some(converter) if converter.fits(&device, &self.layout) => converter,
+                    outdated => outdated.insert(Converter::new(device, self.layout)?),
+                };
+                converter.convert(&texture, index)
+            });
+        shared
+            .inspect_err(|error| {
+                tracing::warn!(%error, "pictures go through main memory");
+                self.shares = false;
+            })
+            .ok()
     }
 
     fn read_picture(&mut self, sample: &IMFSample) -> Result<Vec<u8>, DecodeError> {
@@ -315,14 +346,7 @@ impl MfDecoder {
     /// Reads a frame from the GPU. Locking `buffer` would too, but several times slower, because
     /// that makes a new staging texture for every frame.
     unsafe fn read_texture(&mut self, buffer: &IMFDXGIBuffer) -> Result<Vec<u8>, DecodeError> {
-        let mut texture: Option<ID3D11Texture2D> = None;
-        buffer
-            .GetResource(&ID3D11Texture2D::IID, (&raw mut texture).cast())
-            .context("reading a frame's texture")?;
-        let texture = texture.ok_or(DecodeError::InvalidData("a frame without a texture"))?;
-        let index = buffer
-            .GetSubresourceIndex()
-            .context("reading a frame's index")?;
+        let (texture, index) = frame_texture(buffer)?;
         let device = texture.GetDevice().context("reading a frame's GPU")?;
         let context = device
             .GetImmediateContext()
@@ -541,14 +565,15 @@ unsafe fn hevc_transform() -> Result<IMFTransform, DecodeError> {
 }
 
 /// Lets the decoder use a GPU's video engine: the discrete one's, which has more memory of its own
-/// and is several times faster, if there is one.
-unsafe fn attach_gpu(transform: &IMFTransform, codec: Codec) -> WinResult<()> {
+/// and is several times faster, if there is one. Returns whether GPUI draws with the same one, which
+/// is the first.
+unsafe fn attach_gpu(transform: &IMFTransform, codec: Codec) -> WinResult<bool> {
     let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
     let memory = |a: &IDXGIAdapter1| a.GetDesc1().map_or(0, |d| d.DedicatedVideoMemory);
     // The first of those with the most, so the default one if they are equal.
-    let adapter = (0..)
-        .map_while(|i| factory.EnumAdapters1(i).ok())
-        .min_by_key(|a| Reverse(memory(a)))
+    let (index, adapter) = (0..)
+        .map_while(|i| Some((i, factory.EnumAdapters1(i).ok()?)))
+        .min_by_key(|(_, a)| Reverse(memory(a)))
         .ok_or(E_UNEXPECTED)?;
     let mut device: Option<ID3D11Device> = None;
     D3D11CreateDevice(
@@ -582,7 +607,21 @@ unsafe fn attach_gpu(transform: &IMFTransform, codec: Codec) -> WinResult<()> {
     let manager = manager.ok_or(E_UNEXPECTED)?;
     manager.ResetDevice(&device, token)?;
     // The transform takes its own reference.
-    transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+    transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+    Ok(index == 0)
+}
+
+/// The decoder's texture, which has several frames, and which of them this is.
+unsafe fn frame_texture(buffer: &IMFDXGIBuffer) -> Result<(ID3D11Texture2D, u32), DecodeError> {
+    let mut texture: Option<ID3D11Texture2D> = None;
+    buffer
+        .GetResource(&ID3D11Texture2D::IID, (&raw mut texture).cast())
+        .context("reading a frame's texture")?;
+    let texture = texture.ok_or(DecodeError::InvalidData("a frame without a texture"))?;
+    let index = buffer
+        .GetSubresourceIndex()
+        .context("reading a frame's index")?;
+    Ok((texture, index))
 }
 
 unsafe fn memory_sample(len: usize) -> WinResult<IMFSample> {
