@@ -3142,11 +3142,32 @@ fn request_capture_permission() {
     iris_input_capture::request_accessibility_permission();
 }
 
+/// Only for the mouse event being handled.
 fn remote_button(button: gpui::MouseButton) -> Option<MouseButton> {
+    // GPUI turns Ctrl+click into a right click on macOS, but what it means is up to the host.
+    #[cfg(target_os = "macos")]
+    if left_button_event() {
+        return Some(MouseButton::Left);
+    }
     let mut buttons = BUTTONS.into_iter();
     buttons
         .find(|(local, _)| *local == button)
         .map(|(_, remote)| remote)
+}
+
+/// Whether AppKit is delivering a press or release of the left button.
+#[cfg(target_os = "macos")]
+fn left_button_event() -> bool {
+    use objc2_app_kit::{NSApplication, NSEventType};
+
+    objc2::MainThreadMarker::new()
+        .and_then(|main_thread| NSApplication::sharedApplication(main_thread).currentEvent())
+        .is_some_and(|event| {
+            matches!(
+                event.r#type(),
+                NSEventType::LeftMouseDown | NSEventType::LeftMouseUp
+            )
+        })
 }
 
 /// GPUI's horizontal axis is positive to the left, the protocol's to the right.
