@@ -9,6 +9,8 @@ pub mod mac_vt;
 pub mod video;
 #[cfg(target_os = "windows")]
 pub mod win_mf;
+#[cfg(target_os = "windows")]
+mod win_shared;
 
 pub use audio::{AudioError, AudioPlayer, AudioRingBuffer};
 #[cfg(target_os = "macos")]
@@ -17,3 +19,5 @@ pub use video::{
     create_decoder, create_default_decoder, hevc_decode_available, Codec, DecodeError,
     DecodedFrame, FrameBuffer, StubDecoder, VideoDecoder,
 };
+#[cfg(target_os = "windows")]
+pub use win_shared::SharedPicture;

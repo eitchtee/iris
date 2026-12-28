@@ -16,6 +16,8 @@ use gpui::{
     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 
+use crate::shared_images::{shared_handle, with_shared_texture};
+
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
     height: DevicePixels(1024),
@@ -44,6 +46,8 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    /// Where the image that is being inserted is, if not in memory.
+    shared: Option<isize>,
 }
 
 struct DirectXAtlasTexture {
@@ -66,6 +70,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            shared: None,
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
@@ -110,7 +115,12 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        let mut state = self.state.lock();
+        state.backend.shared = match &key {
+            AtlasKey::Image(image) => shared_handle(image.image_id),
+            _ => None,
+        };
+        state.get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -144,7 +154,17 @@ impl AtlasBackend for DirectXAtlasTextures {
         let texture = self
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        let Some(shared) = self.shared else {
+            texture.upload(&self.device_context, tile.bounds, bytes);
+            return Ok(tile);
+        };
+        let copied = with_shared_texture(&self.device, shared, |from| {
+            texture.copy(&self.device_context, tile.bounds, from)
+        });
+        if let Err(error) = copied {
+            self.remove(tile);
+            return Err(error);
+        }
         Ok(tile)
     }
 
@@ -378,6 +398,34 @@ impl DirectXAtlasTexture {
                 bytes.as_ptr() as _,
                 bounds.size.width.to_bytes(self.bytes_per_pixel as u8),
                 0,
+            );
+        }
+    }
+
+    fn copy(
+        &self,
+        device_context: &ID3D11DeviceContext,
+        bounds: Bounds<DevicePixels>,
+        from: &ID3D11Texture2D,
+    ) {
+        let whole = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: bounds.size.width.0 as u32,
+            bottom: bounds.size.height.0 as u32,
+            back: 1,
+        };
+        unsafe {
+            device_context.CopySubresourceRegion(
+                &self.texture,
+                0,
+                bounds.left().0 as u32,
+                bounds.top().0 as u32,
+                0,
+                from,
+                0,
+                Some(&whole),
             );
         }
     }

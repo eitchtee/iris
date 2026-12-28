@@ -25,6 +25,9 @@ pub enum FrameBuffer {
     /// An IOSurface-backed picture still on the GPU: NV12, BT.601 full range.
     #[cfg(target_os = "macos")]
     CvPixelBuffer(crate::RetainedCvPixelBuffer),
+    /// Still on the GPU that Windows lists first, as opaque BGRA.
+    #[cfg(target_os = "windows")]
+    Shared(crate::SharedPicture),
 }
 
 impl FrameBuffer {
@@ -34,6 +37,8 @@ impl FrameBuffer {
             Self::BgraCpu { data, stride } => (data, stride as usize),
             #[cfg(target_os = "macos")]
             Self::CvPixelBuffer(buffer) => return buffer.to_packed_bgra(),
+            #[cfg(target_os = "windows")]
+            Self::Shared(picture) => return picture.to_packed_bgra(),
         };
         let row = width as usize * 4;
         if stride == row {

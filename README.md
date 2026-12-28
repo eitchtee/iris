@@ -174,8 +174,10 @@ cargo fmt --check
 
 The capture and encoding engine started as [`tembo/voxl`](https://github.com/tembo/voxl);
 [`UPSTREAM.md`](crates/iris-voxl/UPSTREAM.md) lists what Iris changed. The interface uses
-[`gpui`](https://www.gpui.rs), from the makers of [Zed](https://zed.dev).
+[`gpui`](https://www.gpui.rs), from the makers of [Zed](https://zed.dev). Its Direct3D renderer is in
+[`vendor`](vendor/gpui_renderer_d3d11) with a [small change](vendor/gpui_renderer_d3d11/UPSTREAM.md).
 
 ## License
 
-[MIT](LICENSE). The code from voxl keeps [its own MIT license](crates/iris-voxl/LICENSE).
+[MIT](LICENSE). The code from voxl keeps [its own MIT license](crates/iris-voxl/LICENSE). GPUI's renderer is
+under the [Apache License 2.0](vendor/gpui_renderer_d3d11/LICENSE-APACHE).

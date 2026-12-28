@@ -106,6 +106,33 @@ impl FrameReceiver for PlatformDecoder {
             })
         })
     }
+
+    #[cfg(windows)]
+    fn receive_surface(
+        &mut self,
+        frame: BinaryFrame,
+    ) -> Result<Option<crate::integration::VideoPicture>, VideoError> {
+        use crate::video_surface::VideoFrameSurface;
+
+        let picture = self.decode(frame, |picture| {
+            let surface = match picture.buffer {
+                iris_decode::FrameBuffer::Shared(shared) => VideoFrameSurface::from_shared(shared),
+                buffer => {
+                    let bgra = buffer.into_packed_bgra(picture.width)?;
+                    VideoFrameSurface::from_bgra(picture.width, picture.height, bgra)
+                }
+            };
+            Ok((picture.display_gen, surface))
+        })?;
+        let Some((display_gen, surface)) = picture else {
+            return Ok(None);
+        };
+        let surface = surface.map_err(VideoError::Failed)?;
+        Ok(Some(crate::integration::VideoPicture {
+            display_gen,
+            surface,
+        }))
+    }
 }
 
 #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]

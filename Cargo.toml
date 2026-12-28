@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/iris-proto", "crates/iris-voxl", "crates/iris-input-capture", "crates/iris-host", "crates/iris-decode", "crates/iris-app"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.2.3"
@@ -22,3 +23,7 @@ tracing = "0.1"
 # Full debug symbols made target/ grow past 180 GB; line tables keep backtraces readable.
 [profile.dev]
 debug = "line-tables-only"
+
+# Takes video that is on the GPU already; see its UPSTREAM.md.
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
