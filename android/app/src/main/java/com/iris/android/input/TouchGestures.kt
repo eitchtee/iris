@@ -112,12 +112,12 @@ private class ScrollMomentum(private val out: RemoteInput, private val schedule:
 class TrackpadGestures(
     private val pointer: RemotePointer,
     private val out: RemoteInput,
-    /** In dp, as the fingers. */
-    private val viewport: Viewport,
+    /** In dp, as the fingers. `null` without a picture to zoom, where two fingers always scroll. */
+    private val viewport: Viewport?,
     schedule: Scheduler,
     /** A real touchpad, where two fingers scroll or zoom. On the screen they zoom and pan. */
     private val hardware: Boolean = false,
-    private val onZoom: () -> Unit,
+    private val onZoom: () -> Unit = {},
 ) : TouchGestures {
     private val momentum = ScrollMomentum(out, schedule)
     private var mostFingers = 0
@@ -200,20 +200,18 @@ class TrackpadGestures(
                 val (dx, dy) = now.x - last.x to now.y - last.y
                 val speed = hypot(dx, dy) / max(1L, frame.time - lastTime)
                 // As fast on the screen whatever the zoom, and so more precise when zoomed in.
-                val gain = PIXELS_PER_DP * (SLOWEST + ACCELERATION * speed).coerceAtMost(FASTEST) / viewport.zoom
+                val gain = PIXELS_PER_DP * (SLOWEST + ACCELERATION * speed).coerceAtMost(FASTEST) / (viewport?.zoom ?: 1f)
                 pointer.moveBy(dx * gain, dy * gain)
             }
-            mostFingers == 2 && hardware -> if (zooms) {
-                viewport.pinchAt(pointer, span / max(1f, lastSpan))
-                onZoom()
-            } else {
-                momentum.scroll(last, now, frame.time)
-            }
-            mostFingers == 2 -> {
+            mostFingers == 2 && viewport != null && !hardware -> {
                 viewport.pinchWith(last, now, lastSpan, span)
                 onZoom()
             }
-            mostFingers == 3 -> momentum.scroll(last, now, frame.time)
+            mostFingers == 2 && viewport != null && zooms -> {
+                viewport.pinchAt(pointer, span / max(1f, lastSpan))
+                onZoom()
+            }
+            mostFingers in 2..3 -> momentum.scroll(last, now, frame.time)
         }
         last = now
         lastSpan = span

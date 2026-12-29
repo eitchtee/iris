@@ -13,6 +13,7 @@ import androidx.activity.viewModels
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
+import com.iris.android.session.RemoteControl
 import com.iris.android.session.RemoteView
 import com.iris.android.ui.IrisApp
 
@@ -21,6 +22,9 @@ class MainActivity : ComponentActivity() {
 
     /** Gets the keys while there is one, also when something beside it has the focus. */
     var remoteView: RemoteView? = null
+
+    /** Gets the volume buttons while the remote shows. */
+    var remoteControl: RemoteControl? = null
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -37,7 +41,7 @@ class MainActivity : ComponentActivity() {
     // of Activity for an internal one of AndroidX.
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
-        remoteView?.onKey(event) == true || super.dispatchKeyEvent(event)
+        remoteView?.onKey(event) == true || remoteControl?.onKey(event) == true || super.dispatchKeyEvent(event)
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
         remoteView?.onGamepadMotion(event) == true || super.dispatchGenericMotionEvent(event)

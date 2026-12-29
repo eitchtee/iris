@@ -117,6 +117,8 @@ pub struct ConnectOptions {
     pub hevc: bool,
     /// Asks for the host's cameras and microphone, and nothing else.
     pub camera_monitor: bool,
+    /// Only sends input, and gets nothing of the host's screen.
+    pub remote_control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +283,8 @@ pub enum ClientError {
         "Camera & microphone monitoring is disabled on this host, or its Iris is too old for it"
     )]
     NoCameraMonitor,
+    #[error("Iris on this host is too old for the remote. Update it there")]
+    NoRemoteControl,
     #[error("The pairing request was declined")]
     PairingDeclined,
     #[error("The host sent an unexpected message during the handshake")]
@@ -605,6 +609,9 @@ async fn handshake(
     let capabilities = if options.camera_monitor {
         // Alone, because it tells the host what this connection is for.
         Capabilities::CAMERA_MONITOR
+    } else if options.remote_control {
+        // Alone too, for the same reason.
+        Capabilities::REMOTE_CONTROL
     } else if options.hevc {
         CAPABILITIES | Capabilities::HEVC
     } else {
@@ -625,6 +632,10 @@ async fn handshake(
     }
     if options.camera_monitor && !host.capabilities.contains(Capabilities::CAMERA_MONITOR) {
         return Err(ClientError::NoCameraMonitor);
+    }
+    // Older hosts would start to stream.
+    if options.remote_control && !host.capabilities.contains(Capabilities::REMOTE_CONTROL) {
+        return Err(ClientError::NoRemoteControl);
     }
     let ControlMessage::AuthChallenge { nonce } = next_step(&mut socket).await? else {
         return Err(ClientError::UnexpectedMessage);
@@ -1188,6 +1199,7 @@ mod tests {
                 media_transport: MediaTransportPref::Quic,
                 hevc: true,
                 camera_monitor: false,
+                remote_control: false,
             };
             let client = IrisClient::connect(&Handle::current(), options, sender);
             (client, events)
@@ -1278,6 +1290,40 @@ mod tests {
             session_token: Some("t0k".into()),
             reason: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_remote_never_starts_a_session_with_a_host_that_would_stream() {
+        let host = TestHost::start().await;
+        let (sender, mut events) = mpsc::channel(64);
+        let options = ConnectOptions {
+            addresses: vec![host.address()],
+            identity: DeviceIdentity::generate(),
+            device_name: "phone".into(),
+            pinned_cert: None,
+            media_transport: MediaTransportPref::Tcp,
+            hevc: false,
+            camera_monitor: false,
+            remote_control: true,
+        };
+        let _client = IrisClient::connect(&Handle::current(), options, sender);
+        let (tcp, _) = host.listener.accept().await.unwrap();
+        let tls = host.acceptor.accept(tcp).await.unwrap();
+        let mut socket = accept_async(tls).await.unwrap();
+        let ControlMessage::ClientHello(hello) = next_control(&mut socket).await.unwrap() else {
+            panic!("expected client_hello")
+        };
+        assert_eq!(hello.capabilities, Capabilities::REMOTE_CONTROL);
+        let old = ControlMessage::ServerHello(ServerHello {
+            protocol_version: PROTOCOL_VERSION,
+            public_key: host.identity.public_key(),
+            device_name: "desk".into(),
+            capabilities: host.capabilities,
+            addresses: Vec::new(),
+            mac_addresses: Vec::new(),
+        });
+        say(&mut socket, old).await;
+        assert_ended(&mut events, &ClientError::NoRemoteControl.to_string()).await;
     }
 
     #[tokio::test]

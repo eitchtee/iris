@@ -31,7 +31,8 @@
 | --- | --- |
 | **Sound** | Hear the host, mute its speakers meanwhile, or mute it on your side |
 | **Microphone** | Send yours to the host, off until you turn it on in each session. For programs there to record it, the host needs a virtual audio cable: [VB-CABLE](https://vb-audio.com/Cable/) on Windows, or [BlackHole](https://github.com/ExistentialAudio/BlackHole) on macOS. Choose the cable as the microphone in those programs. Without one, the switch is disabled. After installing it, reconnect |
-| **Camera & Mic** | Watch all webcams of a host and listen to its microphone in a window of their own, from the ⋮ menu of a saved device. Off until you turn on "Allow camera & microphone monitoring" under Share on the host, which shows you who is watching and lets you disconnect them |
+| **Camera & Mic** | Watch all webcams of a host and listen to its microphone in a window of their own, from the camera button of a saved device. Off until you turn on "Allow camera & microphone monitoring" under Share on the host, which shows you who is watching and lets you disconnect them |
+| **Remote** | On Android, a trackpad, media keys and a keyboard for a host whose screen you see anyway, or don't need to. The remote button of a saved device opens it, and nothing of the screen is sent. The phone's volume buttons change the host's volume. The host needs a version of Iris that has it too |
 | **Clipboard** | Text and images, in both directions |
 | **Gamepads** | Up to four, as Xbox 360 gamepads on Windows hosts that have the [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver, from controllers on Windows, macOS and Android. Windows and Android clients also pass on rumble |
 | **Virtual gamepad** | On Android, an Xbox gamepad on the screen for hosts with gamepads. Its button in the toolbar shows it, and size and opacity are kept for each host |
@@ -51,7 +52,7 @@
 | | |
 | --- | --- |
 | **Discovery** | Finds hosts over mDNS and Tailscale, and tries a host's other addresses when one stops answering |
-| **Wake-on-LAN** | Wakes a saved host from its menu, on the same local network. The host needs Wake-on-LAN turned on |
+| **Wake-on-LAN** | Wakes a saved host with the power button on its card, on the same local network. The host needs Wake-on-LAN turned on |
 | **Start on login** | Starts in the system tray or the menu bar |
 | **Start minimized to tray** | Does the same whenever you open Iris |
 | **Keep screen awake** | For each host, on your computer, the host or both |

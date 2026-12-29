@@ -72,6 +72,9 @@ impl Capabilities {
     pub const CAMERA_MONITOR: Self = Self(1 << 24);
     /// The host takes [`ControlMessage::SetBitrateLimit`].
     pub const BITRATE_LIMIT: Self = Self(1 << 25);
+    /// The host takes input from clients that see nothing. A client that sets it asks for exactly
+    /// that: the host then sends no displays, video, sound or clipboard.
+    pub const REMOTE_CONTROL: Self = Self(1 << 26);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

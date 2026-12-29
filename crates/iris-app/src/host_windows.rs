@@ -519,6 +519,7 @@ mod tests {
                 device_name: "laptop".into(),
                 permissions: SessionPermissions::default(),
                 camera_monitor: false,
+                remote_control: false,
             };
             self.tell(HostEvent::SessionStarted(session), cx);
         }

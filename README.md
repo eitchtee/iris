@@ -38,6 +38,8 @@ through an Iris server, because there aren't any.
   [Windows PC](docs/FEATURES.md#sound-clipboard-and-files).
 - **Connect from Android.** Control your computers from a phone or tablet, with an on-screen gamepad
   for games.
+- **Use your phone as a remote.** A trackpad, media keys and a keyboard, for when you can see the
+  computer's screen yourself.
 - **Move files.** Browse the other computer's folders, then upload or download what you need.
 - **Use all your monitors.** Switch between them, or let the picture follow your cursor.
 - **Wake a sleeping computer.** If it's on the same network and has Wake-on-LAN turned on, you can

@@ -24,6 +24,8 @@ pub struct SessionConfig {
     hevc: bool,
     #[serde(default)]
     camera_monitor: bool,
+    #[serde(default)]
+    remote_control: bool,
 }
 
 impl SessionConfig {
@@ -49,6 +51,7 @@ impl SessionConfig {
             media_transport: self.media_transport,
             hevc: self.hevc,
             camera_monitor: self.camera_monitor,
+            remote_control: self.remote_control,
         })
     }
 }

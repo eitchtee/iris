@@ -133,6 +133,7 @@ Unknown bits are ignored.
 | 23 | `MIC_VIRTUAL_DEVICE` (see [Microphone](#microphone)) |
 | 24 | `CAMERA_MONITOR` (see [Camera and microphone monitor](#camera-and-microphone-monitor)) |
 | 25 | `BITRATE_LIMIT` (see [Bitrate limit](#bitrate-limit)) |
+| 26 | `REMOTE_CONTROL` (see [Remote control](#remote-control)) |
 
 ## Binary frames
 
@@ -506,6 +507,19 @@ cameras and its microphone as soon as the session ends, for whatever reason. Tur
 session turns off only the microphone.
 
 In any other session, the host ignores `start_camera_monitor` and `set_camera_monitor`.
+
+## Remote control
+
+A client can point and type without getting the host's screen. It sets `REMOTE_CONTROL` in the
+`capabilities` of its `client_hello`, and no other bit. **It must leave the bit out of all other
+connections**, because the host then sends no displays, video, sound or clipboard. `accepted` has no
+`session_token`, so there is no QUIC and no file transfer. If `server_hello` lacks the bit, the client
+gives up, because older hosts would start to stream.
+
+The host sends `desktop_state_changed` as in other sessions, and takes [input](#input-modes) as in
+`desktop` mode, but with relative mouse moves: there is no display that `mouse_move_abs` could refer to.
+The media keys are the `key_sym`s of X11: `0x1008FF11` to `0x1008FF13` for volume down, mute and volume
+up, `0x1008FF14` for play and pause, `0x1008FF16` for the previous track and `0x1008FF17` for the next.
 
 ## Clipboard
 

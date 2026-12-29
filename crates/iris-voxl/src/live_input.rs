@@ -434,6 +434,20 @@ fn us_keycode_with_shift(c: char) -> Option<(u16, bool)> {
     Some((iris_proto::hid::hid_to_macos_keycode(usage)?, shift))
 }
 
+/// The `NX_KEYTYPE_*` of a media key.
+#[cfg(target_os = "macos")]
+fn mac_media_key(keysym: u32) -> Option<isize> {
+    Some(match keysym {
+        0x1008ff11 => 1,  // volume down
+        0x1008ff12 => 7,  // mute
+        0x1008ff13 => 0,  // volume up
+        0x1008ff14 => 16, // play and pause
+        0x1008ff16 => 18, // previous
+        0x1008ff17 => 17, // next
+        _ => return None,
+    })
+}
+
 /// The flags that macOS expects on every event while modifier keys are held.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
@@ -887,6 +901,9 @@ mod platform {
         }
 
         fn key_sym(&mut self, keysym: u32, action: KeyAction, shortcut: bool) {
+            if let Some(key) = mac_media_key(keysym) {
+                return press_media_key(key, action);
+            }
             if action == KeyAction::Up {
                 if let Some(keycode) = self.keys.remove(&keysym) {
                     self.key(keycode, action);
@@ -945,6 +962,37 @@ mod platform {
         fn wake_display(&mut self) {
             crate::mac::wake_display();
         }
+    }
+
+    /// These have no keycode. Keyboards send them as system events, which only AppKit can make.
+    fn press_media_key(key: isize, action: KeyAction) {
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+        /// `NX_SUBTYPE_AUX_CONTROL_BUTTONS`
+        const MEDIA_KEYS: i16 = 8;
+        // `NX_KEYDOWN` and `NX_KEYUP`, and whether it repeats.
+        let state = match action {
+            KeyAction::Down => 0xA00,
+            KeyAction::Repeat => 0xA01,
+            KeyAction::Up => 0xB00,
+        };
+        crate::mac::wake_display();
+        objc2::rc::autoreleasepool(|_| {
+            let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::SystemDefined,
+                Default::default(),
+                NSEventModifierFlags(state as usize & 0xF00),
+                0.0,
+                0,
+                None,
+                MEDIA_KEYS,
+                (key << 16) | state,
+                -1,
+            );
+            if let Some(event) = event.and_then(|event| event.CGEvent()) {
+                let event: *const _ = &*event;
+                unsafe { CGEventPost(kCGHIDEventTap, event.cast_mut().cast()) };
+            }
+        });
     }
 
     /// Posts and frees an event with exactly these modifier flags.

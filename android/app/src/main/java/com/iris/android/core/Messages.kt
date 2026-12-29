@@ -25,6 +25,8 @@ data class SessionConfig(
     val hevc: Boolean,
     /** Asks for the host's cameras and microphone, and nothing else. */
     val cameraMonitor: Boolean = false,
+    /** Only sends input, and gets nothing of the host's screen. */
+    val remoteControl: Boolean = false,
 )
 
 @Serializable

@@ -1210,6 +1210,7 @@ mod tests {
             device_name: "laptop".into(),
             permissions: SessionPermissions::default(),
             camera_monitor: false,
+            remote_control: false,
         };
         events.send(HostEvent::PairingRequested(peer)).unwrap();
         cx.run_until_parked();
@@ -1381,6 +1382,7 @@ mod tests {
             device_name: "laptop".into(),
             permissions: SessionPermissions::default(),
             camera_monitor: false,
+            remote_control: false,
         };
         events.send(HostEvent::SessionStarted(session)).unwrap();
         cx.run_until_parked();
@@ -1537,11 +1539,9 @@ mod tests {
         let (app, main) = open_app(store, Integrations::default(), handle, cx);
         for expected in [2, 2] {
             let mut devices = VisualTestContext::from_window(main, cx);
-            for selector in ["device-menu-0", "camera-mic"] {
-                devices.run_until_parked();
-                let bounds = devices.debug_bounds(selector).unwrap();
-                devices.simulate_click(bounds.center(), Modifiers::none());
-            }
+            devices.run_until_parked();
+            let bounds = devices.debug_bounds("camera-mic-0").unwrap();
+            devices.simulate_click(bounds.center(), Modifiers::none());
             cx.run_until_parked();
             assert_eq!(cx.windows().len(), expected);
         }

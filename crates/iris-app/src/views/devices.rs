@@ -16,7 +16,8 @@ use crate::integration::DiscoveredHostInfo;
 use crate::state::{resolve_typed, upsert_device, HostOs, HostSessionPrefs, SavedDevice, Store};
 use crate::text_input::{Submitted, TextInput};
 use crate::ui::{
-    self, button, dot, icon, notice, overflow_menu, theme, title_and_detail, ButtonKind, MenuItem,
+    self, button, dot, icon, icon_button, notice, overflow_menu, theme, title_and_detail,
+    ButtonKind, MenuItem,
 };
 use crate::wol;
 use iris_proto::protocol::Capabilities;
@@ -381,20 +382,13 @@ impl DevicesView {
 
     fn menu_items(device: &Listed, cx: &mut Context<Self>) -> Vec<MenuItem> {
         let Listed { name, address, .. } = device;
-        let connect = {
-            let (name, address) = (name.clone(), address.clone());
-            cx.listener(move |this, _, _, cx| this.connect(&address, Some(name.clone()), cx))
-        };
         let copy = {
             let address = address.clone();
             move |_: &_, _: &mut _, cx: &mut gpui::App| {
                 cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
             }
         };
-        let mut items = vec![
-            MenuItem::new("connect", "Connect", connect),
-            MenuItem::new("copy-address", "Copy address", copy),
-        ];
+        let mut items = vec![MenuItem::new("copy-address", "Copy address", copy)];
         if device.saved {
             let (name, renamed, removed) = (name.clone(), address.clone(), address.clone());
             let rename = cx.listener(move |this, _, window, cx| {
@@ -404,22 +398,52 @@ impl DevicesView {
                 cx.notify();
             });
             let remove = cx.listener(move |this, _, _, cx| this.remove(&removed, cx));
-            items.insert(1, MenuItem::new("rename", "Rename", rename));
-            let monitored = address.clone();
-            let monitor = cx.listener(move |this, _, _, cx| {
-                if let Some(target) = this.target(&monitored, None, cx) {
-                    cx.emit(MonitorRequested(target));
-                }
-            });
-            items.push(MenuItem::new("camera-mic", "Camera & Mic", monitor));
-            if device.can_wake {
-                let woken = address.clone();
-                let wake = cx.listener(move |this, _, _, cx| this.wake(&woken, cx));
-                items.push(MenuItem::new("wake", "Wake (WoL)", wake));
-            }
+            items.insert(0, MenuItem::new("rename", "Rename", rename));
             items.push(MenuItem::new("remove", "Remove", remove).danger());
         }
         items
+    }
+
+    /// What else a saved device can do, without a menu.
+    fn quick_actions(index: usize, device: &Listed, cx: &mut Context<Self>) -> Div {
+        let Listed { name, address, .. } = device;
+        let action = |id: &str, path, label: &'static str| {
+            let selector = format!("{id}-{index}");
+            icon_button(
+                format!("{id}-{address}"),
+                path,
+                label,
+                ButtonKind::Secondary,
+            )
+            .debug_selector(|| selector)
+            .aria_label(format!("{label}, {name}"))
+        };
+        let (monitored, woken) = (address.clone(), address.clone());
+        let monitor = action("camera-mic", icons::VIDEO, "Camera & Mic").on_click(cx.listener(
+            move |this, _, _, cx| {
+                // The card would connect.
+                cx.stop_propagation();
+                if let Some(target) = this.target(&monitored, None, cx) {
+                    cx.emit(MonitorRequested(target));
+                }
+            },
+        ));
+        let wake = device.can_wake.then(|| {
+            action("wake", icons::POWER, "Wake (WoL)").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.wake(&woken, cx);
+                },
+            ))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .gap_1()
+            .h(px(32.))
+            .pl_1()
+            .child(monitor)
+            .children(wake)
     }
 
     fn device_card(
@@ -432,7 +456,7 @@ impl DevicesView {
         let frame = div()
             .flex()
             .flex_col()
-            .h(px(184.))
+            .h(px(if device.saved { 216. } else { 184. }))
             .min_w_0()
             .p(px(6.))
             .rounded_xl()
@@ -461,6 +485,9 @@ impl DevicesView {
             cx,
         )
         .debug_selector(|| format!("device-menu-{index}"));
+        let actions = device
+            .saved
+            .then(|| Self::quick_actions(index, &device, cx));
         let Listed {
             name,
             address,
@@ -536,6 +563,7 @@ impl DevicesView {
                     .child(title_and_detail(name.clone(), address.clone()))
                     .child(menu),
             )
+            .children(actions)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.connect(&address, Some(name.clone()), cx);
             }))
@@ -886,12 +914,10 @@ mod tests {
                 view.remember(host.address.clone(), &host, cx);
             }
         });
-        click(cx, "device-menu-0");
-        assert!(cx.debug_bounds("remove").is_some());
-        assert!(cx.debug_bounds("wake").is_none());
-        cx.simulate_keystrokes("escape");
-        click(cx, "device-menu-1");
-        click(cx, "wake");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("camera-mic-0").is_some());
+        assert!(cx.debug_bounds("wake-0").is_none());
+        click(cx, "wake-1");
         // Machines without a network cannot send.
         let told = |view: &DevicesView| (view.done.clone(), view.error.clone());
         let (done, error) = view.read_with(cx, |view, _| told(view));
@@ -940,6 +966,18 @@ mod tests {
         click(cx, "device-1");
         assert_eq!(*targets.borrow(), ["attic"]);
 
+        // The buttons on a card do only what they say.
+        let monitored = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let requested = monitored.clone();
+        let _monitored = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, MonitorRequested(target), _| {
+                requested.borrow_mut().push(target.name.clone());
+            })
+        });
+        click(cx, "camera-mic-0");
+        assert_eq!(*monitored.borrow(), ["desk"]);
+        assert_eq!(targets.borrow().len(), 1);
+
         // Neither the button nor the click that closes the menu connects.
         click(cx, "device-menu-0");
         assert!(cx.debug_bounds("menu").is_some());
@@ -953,10 +991,6 @@ mod tests {
         // Escape gave the focus back to the button. The last item comes before the first.
         press(cx, "enter");
         assert!(cx.debug_bounds("menu").is_some());
-        press(cx, "enter");
-        assert_eq!(*targets.borrow(), ["attic", "desk"]);
-        press(cx, "enter");
-        press(cx, "down");
         press(cx, "down");
         press(cx, "enter");
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
@@ -977,11 +1011,11 @@ mod tests {
         assert_eq!(targets.borrow().last().unwrap(), "laptop");
         click(cx, "device-menu-0");
         click(cx, "remove");
+        assert!(cx.debug_bounds("camera-mic-0").is_none());
         click(cx, "device-menu-0");
+        assert!(cx.debug_bounds("copy-address").is_some());
         assert!(cx.debug_bounds("remove").is_none());
-        click(cx, "connect");
-        assert_eq!(targets.borrow().last().unwrap(), "laptop");
         assert!(cx.debug_bounds("device-1").is_none());
-        assert_eq!(targets.borrow().len(), 4);
+        assert_eq!(*targets.borrow(), ["attic", "laptop"]);
     }
 }

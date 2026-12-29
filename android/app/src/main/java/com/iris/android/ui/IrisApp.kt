@@ -38,11 +38,14 @@ private enum class Screen(val label: String, @param:DrawableRes val icon: Int) {
 fun IrisApp(model: IrisViewModel, compact: Boolean) = IrisTheme {
     val session by model.session.collectAsStateWithLifecycle()
     val monitor by model.monitor.collectAsStateWithLifecycle()
+    val remote by model.remote.collectAsStateWithLifecycle()
     val current = session
     val watched = monitor
+    val controlled = remote
     when {
         current != null -> SessionScreen(model, current)
         watched != null -> CameraMonitorScreen(model, watched)
+        controlled != null -> RemoteControlScreen(model, controlled)
         else -> Home(model, compact)
     }
 }

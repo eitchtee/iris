@@ -67,6 +67,7 @@ import com.iris.android.session.Phase
 import com.iris.android.session.RemoteView
 import com.iris.android.session.SessionController
 import com.iris.android.session.saveScreenshot
+import com.iris.android.session.toggleKeyboard
 import com.iris.android.session.touchModeFor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -138,7 +139,10 @@ fun SessionScreen(model: IrisViewModel, session: SessionController) {
             Column(place.fillMaxWidth()) {
                 if (state.prefs.showStats) streamDetails(state)?.let { StatsHud(it) }
                 state.problem?.let { Notice(it, Modifier.align(Alignment.CenterHorizontally)) }
-                if (keyboard) ModifierBar(session, state.softModifiers, Modifier.align(Alignment.CenterHorizontally))
+                if (keyboard) {
+                    val centered = Modifier.align(Alignment.CenterHorizontally)
+                    ModifierBar(session.softKeyboard, session.isMac, state.softModifiers, centered)
+                }
             }
         } else {
             Status(model, state.phase, state.hostName)

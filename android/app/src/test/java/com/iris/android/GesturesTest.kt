@@ -65,6 +65,30 @@ class GesturesTest {
     }
 
     @Test
+    fun `without a picture two fingers scroll, however they move, and never slow the pointer`() {
+        val remote = RemotePointer(out).apply { game = true }
+        val pad = TrackpadGestures(remote, out, viewport = null, schedule)
+        fun swipe(time: Long): Float {
+            pad.touch(DOWN, time, 200 to 200)
+            pad.touch(MOVE, time + 10, 210 to 200)
+            pad.touch(MOVE, time + 20, 250 to 200)
+            pad.touch(UP, time + 1000)
+            return out.take().single().removePrefix("relative ").substringBefore(' ').toFloat()
+        }
+        val before = swipe(0)
+        pad.touch(DOWN, 2000, 200 to 200)
+        pad.touch(DOWN, 2001, 200 to 200, 300 to 200)
+        // Apart, which is a pinch elsewhere, and then down.
+        pad.touch(MOVE, 2010, 150 to 200, 350 to 200)
+        pad.touch(MOVE, 2020, 100 to 236, 400 to 236)
+        pad.touch(UP, 2900, 100 to 236)
+        pad.touch(UP, 2910)
+        assertEquals(listOf("scroll 0.00 2.00"), out.take().map { it.replace("-0.00", "0.00") })
+        // Fractions of a pixel are kept for the next movement.
+        assertEquals(before, swipe(5000), 1f)
+    }
+
+    @Test
     fun `the trackpad moves the pointer from where it is, and further when fast`() {
         fun swipe(time: Long, step: Long): Float {
             pointer.moveTo(0f, 0.5f)

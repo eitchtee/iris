@@ -18,7 +18,8 @@ const PERMISSIONS: [(&str, Permission); 4] = [
     ("File transfer", |allowed| &mut allowed.files),
 ];
 
-/// Its place in [`PERMISSIONS`].
+/// Their places in [`PERMISSIONS`].
+const INPUT: usize = 0;
 const AUDIO: usize = 2;
 
 pub struct HostSessionView {
@@ -52,12 +53,19 @@ impl Render for HostSessionView {
         // The window closes once the session is gone.
         let content = session.map(|session| {
             let mut allowed = session.permissions;
-            // The others have nothing to do with the cameras and the microphone.
+            // All that sessions of these kinds have anything to do with.
+            let (only, kind) = if session.camera_monitor {
+                (Some(AUDIO), Some("Camera & Mic"))
+            } else if session.remote_control {
+                (Some(INPUT), Some("Remote"))
+            } else {
+                (None, None)
+            };
             let switches = PERMISSIONS.into_iter().enumerate();
-            let switches = switches.filter(|(index, _)| !session.camera_monitor || *index == AUDIO);
+            let switches = switches.filter(|(index, _)| only.is_none_or(|only| *index == only));
             let switches = switches.map(|(index, (label, permission))| {
                 let on = *permission(&mut allowed);
-                let first = index == 0 || session.camera_monitor;
+                let first = index == 0 || only.is_some();
                 switch_row(("permission", index), first, label, None, on, true)
                     .debug_selector(|| format!("permission-{index}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -75,7 +83,7 @@ impl Render for HostSessionView {
                     row(true)
                         .child(dot(theme::ONLINE))
                         .child(name)
-                        .children(session.camera_monitor.then(|| ui::muted("Camera & Mic"))),
+                        .children(kind.map(ui::muted)),
                 ),
                 switches,
                 div().flex().justify_end().child(

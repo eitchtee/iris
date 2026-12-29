@@ -163,4 +163,16 @@ class KeyboardTest {
         soft.compose("😁")
         assertEquals(listOf("text 😀", "key ff08 down", "key ff08 up", "text 😁"), out.take())
     }
+
+    @Test
+    fun `modifiers stay held while a key repeats`() {
+        soft.toggle(Modifier.SHIFT)
+        soft.repeat(0xFF53)
+        soft.repeat(0xFF53)
+        val step = listOf("key ff53 down", "key ff53 up")
+        assertEquals(listOf("key ffe1 down") + step + step, out.take())
+        soft.endRepeat()
+        assertEquals(listOf("key ffe1 up"), out.take())
+        assertEquals(emptySet<Modifier>(), held)
+    }
 }

@@ -139,6 +139,9 @@ pub struct ActiveSessionInfo {
     /// It gets the cameras and the microphone instead of the screen.
     #[serde(default)]
     pub camera_monitor: bool,
+    /// It only sends input, and gets nothing of the screen.
+    #[serde(default)]
+    pub remote_control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

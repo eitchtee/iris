@@ -170,7 +170,7 @@ private fun MicrophoneButton(state: CameraMonitorState, onClick: () -> Unit, mod
 private fun Hint(text: String) = Text(text, color = Palette.Muted, textAlign = TextAlign.Center)
 
 @Composable
-private fun KeepScreenOn() {
+fun KeepScreenOn() {
     val view = LocalView.current
     DisposableEffect(view) {
         view.keepScreenOn = true

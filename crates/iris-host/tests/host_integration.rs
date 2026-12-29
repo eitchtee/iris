@@ -766,7 +766,7 @@ async fn unknown_client_pairs_and_stays_paired_across_restarts() {
     let promised = Capabilities::GAME_MODE | Capabilities::MULTI_MONITOR;
     let promised = promised | Capabilities::FILE_TRANSFER | Capabilities::QUIC_MEDIA;
     let promised = promised | Capabilities::KEEP_AWAKE | Capabilities::TARGET_FPS;
-    let promised = promised | Capabilities::BITRATE_LIMIT;
+    let promised = promised | Capabilities::BITRATE_LIMIT | Capabilities::REMOTE_CONTROL;
     assert_eq!(client.1, promised);
     assert_eq!(verdict["status"], "pairing_required");
     assert_eq!(f.host.status().connected_clients, 0);
@@ -914,6 +914,55 @@ async fn input_and_commands_reach_the_backend() {
             "muted: false".into(),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_remote_control_points_and_types_without_getting_the_screen() {
+    let mut f = start().await;
+    let identity = DeviceIdentity::generate();
+    let key = identity.public_key();
+    f.host.trust().add_trusted(&key, "test").unwrap();
+    let (mut client, verdict) =
+        Client::authenticate(&f.host, &identity, Capabilities::REMOTE_CONTROL).await;
+    assert!(client.1.contains(Capabilities::REMOTE_CONTROL));
+    assert_eq!(verdict["status"], "accepted");
+    assert!(verdict.get("session_token").is_none_or(Value::is_null));
+    let Some(HostSessionEvent::Connected(session)) = f.sessions.recv().await else {
+        panic!("the host's user was not told");
+    };
+    assert!(session.remote_control && !session.camera_monitor);
+    let state = DesktopState::UserDesktop;
+    let told = ControlMessage::DesktopStateChanged { state };
+    assert_eq!(client.control().await, told);
+
+    // Neither asking for a picture nor time brings one.
+    client.send(ControlMessage::RequestKeyframe).await;
+    let resolution = ControlMessage::SetPreferredResolution {
+        width: 640,
+        height: 480,
+    };
+    client.send(resolution).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    client
+        .send_frame(BinaryFrame::MouseRelative { dx: 3, dy: -4 })
+        .await;
+    let text = InputEvent::TextInput { text: "hi".into() };
+    let event = text.clone();
+    client.send(ControlMessage::InputEvent { event }).await;
+    let client_ts_us = 7;
+    client.send(ControlMessage::Ping { client_ts_us }).await;
+    // The very next message.
+    assert!(matches!(
+        client.control().await,
+        ControlMessage::Pong {
+            client_ts_us: 7,
+            ..
+        }
+    ));
+    let done = f.backend.done.lock().clone();
+    let moved = "-: MouseMoveRel { dx: 3, dy: -4 }".into();
+    assert_eq!(done, ["wake".into(), moved, format!("-: {text:?}")]);
+    assert!(f.backend.widths.lock().log.is_empty());
 }
 
 #[tokio::test]

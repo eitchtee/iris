@@ -39,6 +39,7 @@ icons! {
     OS_APPLE = "os-apple.svg";
     OS_GENERIC = "os-generic.svg";
     OS_WINDOWS = "os-windows.svg";
+    POWER = "power.svg";
     RECORD = "record.svg";
     RESTART = "restart.svg";
     SETTINGS = "settings.svg";
@@ -47,6 +48,7 @@ icons! {
     SLIDERS = "sliders.svg";
     UNPLUG = "unplug.svg";
     UPLOAD = "upload.svg";
+    VIDEO = "video.svg";
     VOLUME = "volume-2.svg";
     VOLUME_MUTED = "volume-x.svg";
 }

@@ -2,6 +2,7 @@ package com.iris.android.ui
 
 import android.content.ClipData
 import android.widget.Toast
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -108,14 +110,18 @@ fun DevicesScreen(model: IrisViewModel, onUpdate: () -> Unit) {
                     address = device.address,
                     online = device.deviceId in online,
                     onClick = { model.connect(device) },
-                    menu = listOfNotNull(
-                        "Connect" to { model.connect(device) },
+                    menu = listOf(
                         "Rename" to { renaming = device },
                         "Copy address" to { copy(device.address) },
-                        "Camera & Mic" to { model.monitor(device) },
-                        if (device.macAddresses.isEmpty()) null else "Wake (WoL)" to { wake(device) },
                         "Remove" to { model.remove(device) },
                     ),
+                    actions = {
+                        CardAction(R.drawable.ic_remote, "Remote", device.name) { model.control(device) }
+                        CardAction(R.drawable.ic_video, "Camera & Mic", device.name) { model.monitor(device) }
+                        if (device.macAddresses.isNotEmpty()) {
+                            CardAction(R.drawable.ic_power, "Wake (WoL)", device.name) { wake(device) }
+                        }
+                    },
                 )
             }
             if (others.isNotEmpty()) {
@@ -130,10 +136,7 @@ fun DevicesScreen(model: IrisViewModel, onUpdate: () -> Unit) {
                     address = host.address,
                     online = true,
                     onClick = { model.connect(host) },
-                    menu = listOf(
-                        "Connect" to { model.connect(host) },
-                        "Copy address" to { copy(host.address) },
-                    ),
+                    menu = listOf("Copy address" to { copy(host.address) }),
                 )
             }
         }
@@ -203,6 +206,7 @@ private fun DeviceCard(
     online: Boolean,
     onClick: () -> Unit,
     menu: List<Pair<String, () -> Unit>>,
+    actions: (@Composable RowScope.() -> Unit)? = null,
 ) = Card(
     onClick = onClick,
     shape = RoundedCornerShape(18.dp),
@@ -238,7 +242,8 @@ private fun DeviceCard(
         }
         Box(Modifier.align(Alignment.TopEnd)) { OverflowMenu(name, menu) }
     }
-    Column(Modifier.padding(start = 14.dp, top = 4.dp, end = 14.dp, bottom = 14.dp)) {
+    val bottom = if (actions == null) 14.dp else 0.dp
+    Column(Modifier.padding(start = 14.dp, top = 4.dp, end = 14.dp, bottom = bottom)) {
         Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
             address,
@@ -248,7 +253,12 @@ private fun DeviceCard(
             overflow = TextOverflow.Ellipsis,
         )
     }
+    actions?.let { Row(Modifier.padding(horizontal = 4.dp), content = it) }
 }
+
+@Composable
+private fun CardAction(@DrawableRes icon: Int, label: String, device: String, onClick: () -> Unit) =
+    IconButton(onClick) { Icon(painterResource(icon), "$label, $device", Modifier.size(20.dp), tint = Palette.Muted) }
 
 @Composable
 private fun OverflowMenu(name: String, items: List<Pair<String, () -> Unit>>) = Box {

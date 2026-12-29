@@ -60,7 +60,6 @@ import com.iris.android.core.DisplayInfo
 import com.iris.android.data.TouchMode
 import com.iris.android.input.FN_KEYS
 import com.iris.android.input.SoftKeyboard
-import com.iris.android.session.SessionController
 import com.iris.android.session.SessionState
 import kotlin.math.roundToInt
 
@@ -273,13 +272,18 @@ fun streamDetails(state: SessionState): String? {
 
 /** The keys that on-screen keyboards lack. */
 @Composable
-fun ModifierBar(session: SessionController, held: Set<SoftKeyboard.Modifier>, modifier: Modifier) = Surface(
+fun ModifierBar(
+    keyboard: SoftKeyboard,
+    isMac: Boolean,
+    held: Set<SoftKeyboard.Modifier>,
+    modifier: Modifier,
+    arrows: Boolean = true,
+) = Surface(
     modifier.padding(6.dp).widthIn(max = 640.dp),
     shape = RoundedCornerShape(14.dp),
     color = Palette.Glass,
 ) {
-    val keyboard = session.softKeyboard
-    val meta = if (session.isMac) "Cmd" else "Win"
+    val meta = if (isMac) "Cmd" else "Win"
     var fn by remember { mutableStateOf(false) }
     Row {
         // Each set of keys starts from its first one.
@@ -294,7 +298,8 @@ fun ModifierBar(session: SessionController, held: Set<SoftKeyboard.Modifier>, mo
                 )) {
                     BarToggle(label, key in held) { keyboard.toggle(key) }
                 }
-                Keys(if (fn) FN_KEYS else EDIT_KEYS, keyboard)
+                Keys(if (fn) FN_KEYS else DELETE_KEY, keyboard)
+                if (arrows && !fn) Keys(ARROW_KEYS, keyboard)
             }
         }
         // Outside of what scrolls, to stay in reach.
@@ -302,7 +307,8 @@ fun ModifierBar(session: SessionController, held: Set<SoftKeyboard.Modifier>, mo
     }
 }
 
-private val EDIT_KEYS = listOf("Del" to 0xFFFF, "←" to 0xFF51, "↑" to 0xFF52, "↓" to 0xFF54, "→" to 0xFF53)
+private val DELETE_KEY = listOf("Del" to 0xFFFF)
+private val ARROW_KEYS = listOf("←" to 0xFF51, "↑" to 0xFF52, "↓" to 0xFF54, "→" to 0xFF53)
 
 @Composable
 private fun BarToggle(label: String, on: Boolean, onClick: () -> Unit) = FilledTonalIconToggleButton(

@@ -11,6 +11,16 @@ val FN_KEYS = (1..12).map { "F$it" to 0xFFBD + it } + listOf(
     "Home" to 0xFF50, "End" to 0xFF57, "PgUp" to 0xFF55, "PgDn" to 0xFF56, "Ins" to 0xFF63, "PrtSc" to 0xFF61,
 )
 
+/** With the keysyms that X11 has for the keys of multimedia keyboards. */
+enum class MediaKey(val keySym: Int) {
+    PREVIOUS(0x1008FF16),
+    PLAY_PAUSE(0x1008FF14),
+    NEXT(0x1008FF17),
+    MUTE(0x1008FF12),
+    VOLUME_DOWN(0x1008FF11),
+    VOLUME_UP(0x1008FF13),
+}
+
 /** Types what the on-screen keyboard makes, together with the keys of the bar above it. */
 class SoftKeyboard(private val out: RemoteInput, private val onModifiers: (Set<Modifier>) -> Unit) {
     enum class Modifier(val keySym: Int) { CTRL(0xFFE3), ALT(0xFFE9), META(0xFFEB), SHIFT(0xFFE1) }
@@ -32,6 +42,14 @@ class SoftKeyboard(private val out: RemoteInput, private val onModifiers: (Set<M
         tap(keySym)
         releaseModifiers()
     }
+
+    /** One of many while a key is held. Modifiers stay until [endRepeat], as on a real keyboard. */
+    fun repeat(keySym: Int) {
+        composing = ""
+        tap(keySym)
+    }
+
+    fun endRepeat() = releaseModifiers()
 
     fun compose(text: String) {
         val kept = composing.commonPrefixWith(text).let {

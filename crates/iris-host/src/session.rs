@@ -175,6 +175,7 @@ async fn handshake(host: &Host, socket: &mut WebSocket) -> Result<ClientHello, E
             | Capabilities::KEEP_AWAKE
             | Capabilities::TARGET_FPS
             | Capabilities::BITRATE_LIMIT
+            | Capabilities::REMOTE_CONTROL
             | if host.quic {
                 Capabilities::QUIC_MEDIA
             } else {
@@ -528,6 +529,8 @@ struct Session {
     id: u64,
     host: Arc<Host>,
     client: ClientHello,
+    /// The client only sends input. `displays` stays empty then, so nothing is ever streamed.
+    remote_control: bool,
     allowed: watch::Receiver<SessionPermissions>,
     token: String,
     out: mpsc::Sender<Message>,
@@ -605,6 +608,7 @@ pub(crate) fn register(
         device_name: trusted.map_or_else(|| clean_name(&client.device_name), |c| c.label),
         permissions: *permissions.borrow(),
         camera_monitor,
+        remote_control: client.capabilities.contains(Capabilities::REMOTE_CONTROL),
     };
     let token = BASE64_URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
     host.live.lock().push(Live {
@@ -646,6 +650,7 @@ impl Session {
         Self {
             id,
             host,
+            remote_control: client.capabilities.contains(Capabilities::REMOTE_CONTROL),
             client,
             allowed,
             token,
@@ -696,12 +701,16 @@ impl Session {
         }
         self.send(&ControlMessage::AuthResult {
             status: AuthStatus::Accepted,
-            session_token: Some(self.token.clone()),
+            // It would open the host's files and QUIC, which a remote control has no use for.
+            session_token: (!self.remote_control).then(|| self.token.clone()),
             reason: None,
         })?;
         // A sleeping display shows no picture, and on macOS may be missing from the list.
         self.host.backend.wake_display();
         self.send_desktop_state(self.host.backend.desktop_state())?;
+        if self.remote_control {
+            return Ok(());
+        }
 
         self.displays = self.host.backend.displays().unwrap_or_else(|e| {
             log::warn!("cannot list the displays: {e}");
@@ -732,7 +741,9 @@ impl Session {
             self.send_desktop_state(state)?;
         }
 
-        self.follow_displays()?;
+        if !self.remote_control {
+            self.follow_displays()?;
+        }
         self.mic.take_if(|(_, last)| last.elapsed() > MIC_IDLE);
 
         let stopped = self
@@ -1067,7 +1078,7 @@ impl Session {
                     self.restart_stream()?;
                 }
             }
-            ControlMessage::SetPreferredResolution { width, height } => {
+            ControlMessage::SetPreferredResolution { width, height } if !self.remote_control => {
                 self.preferred_resolution = (width > 0 && height > 0).then_some((width, height));
                 self.follow_displays()?;
             }
@@ -1157,7 +1168,8 @@ impl Session {
             InputEvent::KeySym { .. } | InputEvent::TextInput { .. } => {
                 self.mode == InputMode::Desktop
             }
-            InputEvent::MouseMoveRel { .. } => self.mode == InputMode::Game,
+            // Without a picture there is no position to point at, but still text to type.
+            InputEvent::MouseMoveRel { .. } => self.mode == InputMode::Game || self.remote_control,
             // In desktop mode they come from clients that capture all hotkeys.
             InputEvent::RawKey { .. }
             | InputEvent::MouseButton { .. }

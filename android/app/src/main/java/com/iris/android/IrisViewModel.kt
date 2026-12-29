@@ -21,6 +21,7 @@ import com.iris.android.data.parseMac
 import com.iris.android.data.resolveTyped
 import com.iris.android.data.withConnected
 import com.iris.android.session.CameraMonitor
+import com.iris.android.session.RemoteControl
 import com.iris.android.session.SessionController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -45,6 +46,10 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
     /** Never at the same time as a [session], because the core has one connection. */
     private val mutableMonitor = MutableStateFlow<CameraMonitor?>(null)
     val monitor: StateFlow<CameraMonitor?> = mutableMonitor
+
+    /** Never at the same time as the others either. */
+    private val mutableRemote = MutableStateFlow<RemoteControl?>(null)
+    val remote: StateFlow<RemoteControl?> = mutableRemote
 
     init {
         if (settings.value.checkForUpdates) updater.check(quiet = true)
@@ -71,6 +76,19 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
         endSession()
         mutableMonitor.value =
             CameraMonitor(device.candidates(nearby.value), device.name, device.certSha256, deviceName())
+    }
+
+    /** Points and types on the host without showing its screen. */
+    fun control(device: SavedDevice) {
+        endSession()
+        mutableRemote.value = RemoteControl(
+            device.candidates(nearby.value),
+            device.name,
+            device.certSha256,
+            deviceName(),
+            isMac = device.os == HostOs.MACOS,
+            sensitivity = device.prefs.pointerSensitivity,
+        )
     }
 
     private fun start(addresses: List<String>, saved: SavedDevice?, name: String) {
@@ -114,6 +132,8 @@ class IrisViewModel(application: Application) : AndroidViewModel(application) {
         mutableSession.value = null
         mutableMonitor.value?.close()
         mutableMonitor.value = null
+        mutableRemote.value?.close()
+        mutableRemote.value = null
     }
 
     fun rename(device: SavedDevice, name: String) =

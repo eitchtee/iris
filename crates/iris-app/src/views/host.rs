@@ -590,6 +590,8 @@ impl HostView {
             let shows = HostWindow::Session(session.session_id);
             let what = if session.camera_monitor {
                 "Watches the cameras and microphone"
+            } else if session.remote_control {
+                "Controls this computer without seeing the screen"
             } else {
                 "Sees this screen"
             };
