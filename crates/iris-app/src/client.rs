@@ -881,6 +881,8 @@ where
         let message = tokio::select! {
             command = commands.recv() => match command {
                 None | Some(ClientCommand::Disconnect) => {
+                    // So that a link lost meanwhile, as when this computer sleeps, is not retried.
+                    commands.close();
                     // The session is over either way; a dead link must not hold it open.
                     let _ = timeout(PING_INTERVAL, sink.close()).await;
                     return Ok(());
