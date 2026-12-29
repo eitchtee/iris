@@ -283,6 +283,13 @@ impl SessionView {
                 this.save_fullscreen();
             }),
             cx.observe(&env.toolbar, |_, _, cx| cx.notify()),
+            // Or it would reconnect whenever the computer wakes for a moment with its lid closed.
+            cx.on_system_sleep({
+                let view = cx.weak_entity();
+                move |cx| {
+                    let _ = view.update(cx, |this, _| this.client.send(ClientCommand::Disconnect));
+                }
+            }),
             // Not left to the release of the view, which waits for the OS to let go of the window.
             cx.on_window_closed({
                 let (view, window) = (cx.weak_entity(), window.window_handle().window_id());

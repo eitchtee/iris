@@ -80,6 +80,7 @@ pub struct CameraMonitorView {
     toast: Option<(String, Task<()>)>,
     _updates: Task<()>,
     _closed: Subscription,
+    _sleep: Subscription,
 }
 
 impl CameraMonitorView {
@@ -123,6 +124,13 @@ impl CameraMonitorView {
                             this.set_phase(Phase::Ended("Closed".into()), None, cx);
                         });
                     }
+                }
+            }),
+            // As in a session.
+            _sleep: cx.on_system_sleep({
+                let view = cx.weak_entity();
+                move |cx| {
+                    let _ = view.update(cx, |this, _| this.client.send(ClientCommand::Disconnect));
                 }
             }),
         }
