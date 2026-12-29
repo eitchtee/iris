@@ -1,7 +1,7 @@
 [package]
 name = "iris-android-core"
 description = "Network client of the Iris Android app, for Kotlin"
-version = "0.2.7"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 publish = false
