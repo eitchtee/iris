@@ -143,6 +143,8 @@ pub enum ClientEvent {
     DesktopStateChanged(DesktopState),
     /// Whether a game on the host has taken the mouse for itself.
     MouseGrabChanged(bool),
+    /// Someone at the host has turned the privacy screen off.
+    PrivacyScreenEnded,
     /// What the host's cursor looks like now.
     CursorShape(CursorShape),
     /// What carries the media from now on. A connection starts with TCP. TCP again without the user
@@ -802,6 +804,9 @@ where
                 ControlMessage::MouseGrabChanged { grabbed } => {
                     ClientEvent::MouseGrabChanged(grabbed)
                 }
+                ControlMessage::SetPrivacyScreen { enabled: false } => {
+                    ClientEvent::PrivacyScreenEnded
+                }
                 ControlMessage::Cameras { cameras } => ClientEvent::Cameras(cameras),
                 ControlMessage::Error { message } => return Err(ClientError::Refused(message)),
                 ControlMessage::CursorShape { shape } => ClientEvent::CursorShape(shape),
@@ -1328,6 +1333,9 @@ mod tests {
             let event = ClientEvent::MouseGrabChanged(grabbed);
             assert_eq!(events.recv().await, Some(event));
         }
+        let enabled = false;
+        say(&mut socket, ControlMessage::SetPrivacyScreen { enabled }).await;
+        assert_eq!(events.recv().await, Some(ClientEvent::PrivacyScreenEnded));
 
         // The repeated sequence number is stale.
         for (sequence, content) in [(4, "new"), (4, "stale"), (5, "newer")] {

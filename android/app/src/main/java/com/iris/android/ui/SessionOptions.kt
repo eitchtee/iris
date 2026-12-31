@@ -152,7 +152,7 @@ private fun HostOptions(session: SessionController, state: SessionState, onDismi
         Option(
             "Privacy screen",
             state.privacyScreen,
-            detail = "Blacks out the host's own displays",
+            detail = "Blacks out the host and blocks its mouse and keyboard",
             onChange = session::changePrivacyScreen,
         )
     }

@@ -397,17 +397,27 @@ again once no session asks for them to stay on. It doesn't turn on a display tha
 ### Privacy screen
 
 `set_privacy_screen` has a boolean `enabled`: whether the host blacks out its own displays, so that
-nobody in the room sees what the client does. The video still shows the desktop. Older hosts don't
-know the message and hang up, so clients send it only to hosts that set `PRIVACY_SCREEN`.
+nobody in the room sees what the client does, and ignores its own mouse and keyboard. The video still
+shows the desktop. Older hosts don't know the message and hang up, so clients send it only to hosts
+that set `PRIVACY_SCREEN`.
 
-A session starts with it off, and it ends with the session. The displays come back once no session
-asks for them to be black. The host ignores a request to turn it on while its user doesn't let the
+A session starts with it off, and it ends with the session. The displays, mouse and keyboard come back
+once no session asks for it. The host ignores a request to turn it on while its user doesn't let the
 session control the computer, and turns it off when they take that permission away. It isn't turned on
 again by itself. The host doesn't say whether it worked.
 
-It is no lock: input at the host still works. The mouse pointer stays visible, and so do the few
-windows that the system puts in front of all others, such as Windows' Start menu. The lock screen and
-UAC prompts of Windows aren't covered.
+The black displays say how someone at the host can end it: with Ctrl+Alt+Shift+Esc, or
+Control+Option+Shift+Esc on macOS. Only the host's own keyboard counts. That ends it for all sessions,
+and the host sends `set_privacy_screen` with `enabled` false to each client that had it on. Such a
+client then no longer asks for it when it reconnects. Hosts never send it otherwise, and older clients
+ignore it.
+
+It is no lock. Ctrl+Alt+Del and the secure desktop still work on Windows, and so do touch screens,
+and the keyboard and mouse in programs that run as administrator unless the host does too. On macOS,
+trackpad gestures still work, and so may typing in password fields. Where the keyboard isn't
+blocked, the shortcut doesn't work either. Older hosts don't block input at all. The mouse pointer
+stays visible, and so do the few windows that the system puts in front of all others, such as
+Windows' Start menu. The lock screen and UAC prompts of Windows aren't covered.
 
 ### Host cursor
 

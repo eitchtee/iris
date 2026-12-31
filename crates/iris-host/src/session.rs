@@ -311,6 +311,7 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
     let (attach, mut attached) = mpsc::channel(1);
     let (quic_input, mut quic_inputs) = mpsc::channel(64);
     let mut clipboard = host.backend.clipboard();
+    let mut privacy_exit = host.privacy_exit.subscribe();
     let mut session = Session::new(
         host.clone(),
         client,
@@ -368,6 +369,7 @@ async fn serve(host: Arc<Host>, socket: WebSocket, client: ClientHello) -> Ended
                     changed.map_err(|_| "disconnected by the user")?;
                     session.permissions_changed()?;
                 }
+                Ok(()) = privacy_exit.changed() => session.privacy_exit()?,
                 _ = tick.tick() => {
                     if heard.elapsed() > SILENCE_TIMEOUT {
                         return Err("the connection was lost".into());
@@ -837,9 +839,20 @@ impl Session {
 
     /// Keeps what is covered already if that fails.
     fn cover_displays(&mut self) {
-        match self.host.backend.privacy_screen() {
+        let exit = self.host.privacy_exit.clone();
+        let on_exit = Box::new(move || exit.send_modify(|()| {}));
+        match self.host.backend.privacy_screen(on_exit) {
             Ok(guard) => self.privacy_screen = Some(guard),
             Err(e) => log::warn!("cannot black out the displays: {e}"),
+        }
+    }
+
+    /// Someone at this computer wants to see the displays. The client has to know that they do.
+    fn privacy_exit(&mut self) -> Result<(), Ended> {
+        match self.privacy_screen.take() {
+            // Clients that have asked for it know the message, and ignore it if they are older.
+            Some(_) => self.send(&ControlMessage::SetPrivacyScreen { enabled: false }),
+            None => Ok(()),
         }
     }
 

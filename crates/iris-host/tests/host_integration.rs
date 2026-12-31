@@ -88,6 +88,8 @@ struct TestBackend {
     /// One more reference for each session that has the displays blacked out. `None` for a host
     /// that can't.
     privacy_screen: Mutex<Option<Arc<()>>>,
+    /// What ends the last one from this computer.
+    privacy_exit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// The cameras by name, and the microphone as "mic", that run now.
     recording: Arc<Mutex<BTreeMap<String, Recording>>>,
 }
@@ -310,8 +312,12 @@ impl HostBackend for TestBackend {
         self.done.lock().push("wake".into());
     }
 
-    fn privacy_screen(&self) -> Result<Box<dyn Send + Sync>, String> {
+    fn privacy_screen(
+        &self,
+        on_exit: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn Send + Sync>, String> {
         let screen = self.privacy_screen.lock().clone();
+        *self.privacy_exit.lock() = Some(on_exit);
         Ok(Box::new(screen.ok_or("none")?))
     }
 
@@ -2040,6 +2046,41 @@ async fn displays_are_black_only_while_an_allowed_viewer_asks_for_it() {
     timeout(Duration::from_secs(5), allowed).await.unwrap();
     drop(client);
     becomes(0).await;
+}
+
+#[tokio::test]
+async fn the_shortcut_at_the_host_ends_all_privacy_screens_and_tells_who_asked() {
+    let f = start().await;
+    let screen = Arc::new(());
+    *f.backend.privacy_screen.lock() = Some(screen.clone());
+    // Without the two here.
+    let black = || Arc::strong_count(&screen) - 2;
+    let (mut a, _) = Client::paired(&f).await;
+    let (mut b, _) = Client::paired(&f).await;
+    let (mut other, _) = Client::paired(&f).await;
+    let ask = |enabled| ControlMessage::SetPrivacyScreen { enabled };
+    for client in [&mut a, &mut b] {
+        client.send(ask(true)).await;
+        client.sync().await;
+    }
+    assert_eq!(black(), 2);
+
+    f.backend.privacy_exit.lock().as_ref().unwrap()();
+    for client in [&mut a, &mut b] {
+        while client.control().await != ask(false) {}
+    }
+    assert_eq!(black(), 0);
+    other.send(ControlMessage::Ping { client_ts_us: 1 }).await;
+    loop {
+        match other.control().await {
+            ControlMessage::Pong { .. } => break,
+            message => assert_ne!(message, ask(false)),
+        }
+    }
+
+    a.send(ask(true)).await;
+    a.sync().await;
+    assert_eq!(black(), 1);
 }
 
 #[tokio::test]

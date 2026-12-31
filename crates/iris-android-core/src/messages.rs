@@ -234,6 +234,7 @@ pub enum Event {
     MouseGrabChanged {
         grabbed: bool,
     },
+    PrivacyScreenEnded,
     CursorShape {
         shape: CursorShape,
     },
@@ -348,6 +349,7 @@ impl SessionState {
             }
             ClientEvent::DesktopStateChanged(state) => Event::DesktopState { state },
             ClientEvent::MouseGrabChanged(grabbed) => Event::MouseGrabChanged { grabbed },
+            ClientEvent::PrivacyScreenEnded => Event::PrivacyScreenEnded,
             ClientEvent::Cameras(cameras) => Event::Cameras { cameras },
             ClientEvent::CursorShape(shape) => Event::CursorShape { shape },
             ClientEvent::GamepadRumble {

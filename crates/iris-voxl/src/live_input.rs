@@ -990,7 +990,11 @@ mod platform {
             );
             if let Some(event) = event.and_then(|event| event.CGEvent()) {
                 let event: *const _ = &*event;
-                unsafe { CGEventPost(kCGHIDEventTap, event.cast_mut().cast()) };
+                let event = event.cast_mut().cast();
+                unsafe {
+                    CGEventSetIntegerValueField(event, kCGEventSourceUserData, IRIS_EVENT);
+                    CGEventPost(kCGHIDEventTap, event);
+                }
             }
         });
     }
@@ -1000,6 +1004,7 @@ mod platform {
         // The lock screen doesn't take a typed password until the display is awake.
         crate::mac::wake_display();
         CGEventSetFlags(event, flags | NX_NONCOALSESCEDMASK);
+        CGEventSetIntegerValueField(event, kCGEventSourceUserData, IRIS_EVENT);
         CGEventPost(kCGHIDEventTap, event);
         CFRelease(event);
     }

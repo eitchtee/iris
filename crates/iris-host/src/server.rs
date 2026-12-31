@@ -187,6 +187,8 @@ pub(crate) struct Host {
     pub pairing: mpsc::Sender<PairingPrompt>,
     pub sessions: Option<mpsc::UnboundedSender<HostSessionEvent>>,
     pub live: Mutex<Vec<Live>>,
+    /// Changes when someone at this computer ends the privacy screens of all sessions.
+    pub privacy_exit: watch::Sender<()>,
     /// While `false`, everyone is refused.
     sharing: watch::Sender<bool>,
     /// Whether clients may use the cameras and the microphone.
@@ -292,6 +294,7 @@ impl HostServer {
             pairing: config.pairing,
             sessions: config.sessions,
             live: Mutex::default(),
+            privacy_exit: watch::Sender::default(),
             sharing: watch::Sender::new(!config.require_app_connected),
             camera_monitor: watch::Sender::new(config.allow_camera_monitor),
             require_app_connected: config.require_app_connected,

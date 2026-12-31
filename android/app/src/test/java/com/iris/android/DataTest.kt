@@ -166,6 +166,7 @@ class DataTest {
         // Hashes use all 64 bits.
         val cursor = """{"type":"cursorShape","shape":{"kind":"cached","hash":18446744073709551615}}"""
         assertEquals(SessionEvent.Cursor(CursorShape.Cached(ULong.MAX_VALUE)), json.decodeFromString<SessionEvent>(cursor))
+        assertEquals(SessionEvent.PrivacyScreenEnded, json.decodeFromString<SessionEvent>("""{"type":"privacyScreenEnded"}"""))
     }
 
     private fun bytes(vararg values: Int) = ByteArray(values.size) { values[it].toByte() }

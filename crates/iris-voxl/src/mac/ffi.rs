@@ -20,6 +20,8 @@ pub type CGColorSpaceRef = *mut c_void;
 pub type CVPixelBufferRef = *mut c_void;
 pub type CMSampleBufferRef = *const c_void;
 pub type OSStatus = i32;
+pub type CGEventTapCallBack =
+    extern "C" fn(*mut c_void, u32, CGEventRef, *mut c_void) -> CGEventRef;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -52,8 +54,20 @@ extern "C" {
     pub fn CFDataGetLength(d: CFDataRef) -> isize;
     pub fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, size: isize, enc: u32) -> bool;
     pub fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> bool;
+    pub static kCFRunLoopDefaultMode: CFStringRef;
+    pub fn CFMachPortCreateRunLoopSource(
+        allocator: CFTypeRef,
+        port: CFTypeRef,
+        order: isize,
+    ) -> CFTypeRef;
+    pub fn CFMachPortInvalidate(port: CFTypeRef);
+    pub fn CFRunLoopGetCurrent() -> CFTypeRef;
+    pub fn CFRunLoopAddSource(run_loop: CFTypeRef, source: CFTypeRef, mode: CFStringRef);
+    pub fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source: u8) -> i32;
 }
 pub const kCFNumberSInt64Type: isize = 4;
+/// The run loop has nothing left to wait for.
+pub const kCFRunLoopRunFinished: i32 = 1;
 pub const kCFNumberDoubleType: isize = 13;
 pub const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 
@@ -139,6 +153,18 @@ extern "C" {
     pub fn CGEventPost(tap: u32, e: CGEventRef);
     pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     pub fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
+    pub fn CGEventGetIntegerValueField(e: CGEventRef, field: u32) -> i64;
+    pub fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    pub fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    pub fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> CFTypeRef;
+    pub fn CGEventTapEnable(tap: CFTypeRef, enable: bool);
     pub fn CGGetDisplaysWithPoint(at: CGPoint, max: u32, ids: *mut u32, count: *mut u32) -> i32;
     pub fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> CFArrayRef;
     pub static kCGWindowLayer: CFStringRef;
@@ -162,6 +188,8 @@ extern "C" {
 
 pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 pub const kCGHIDEventTap: u32 = 0;
+pub const kCGHeadInsertEventTap: u32 = 0;
+pub const kCGEventTapOptionDefault: u32 = 0;
 pub const kCGWindowListOptionOnScreenOnly: u32 = 1;
 pub const kCGWindowListExcludeDesktopElements: u32 = 1 << 4;
 pub const kCGConfigureForAppOnly: u32 = 0;
@@ -173,16 +201,28 @@ pub const kCGEventRightMouseUp: u32 = 4;
 pub const kCGEventMouseMoved: u32 = 5;
 pub const kCGEventLeftMouseDragged: u32 = 6;
 pub const kCGEventRightMouseDragged: u32 = 7;
+pub const kCGEventKeyDown: u32 = 10;
+pub const kCGEventKeyUp: u32 = 11;
 pub const kCGEventFlagsChanged: u32 = 12;
+/// Media keys, among others.
+pub const NX_SYSDEFINED: u32 = 14;
+pub const kCGEventScrollWheel: u32 = 22;
 pub const kCGEventOtherMouseDown: u32 = 25;
 pub const kCGEventOtherMouseUp: u32 = 26;
 pub const kCGEventOtherMouseDragged: u32 = 27;
+pub const kCGEventTapDisabledByTimeout: u32 = 0xFFFF_FFFE;
+pub const kCGEventTapDisabledByUserInput: u32 = 0xFFFF_FFFF;
 
 pub const kCGMouseEventClickState: u32 = 1;
 pub const kCGMouseEventButtonNumber: u32 = 3;
 pub const kCGMouseEventDeltaX: u32 = 4;
 pub const kCGMouseEventDeltaY: u32 = 5;
 pub const kCGKeyboardEventAutorepeat: u32 = 8;
+pub const kCGKeyboardEventKeycode: u32 = 9;
+pub const kCGEventSourceUnixProcessID: u32 = 41;
+pub const kCGEventSourceUserData: u32 = 42;
+/// The user data of events that Iris injects ("Iris"), so that `local_input` lets them through.
+pub const IRIS_EVENT: i64 = 0x4972_6973;
 pub const kCGScrollWheelEventIsContinuous: u32 = 88;
 
 pub const kCGScrollEventUnitPixel: u32 = 0;

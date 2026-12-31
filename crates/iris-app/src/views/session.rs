@@ -415,6 +415,7 @@ impl SessionView {
                     }
                     ClientEvent::DisplayList(_) => self.restore_display(),
                     ClientEvent::MouseGrabChanged(_) => self.follow_mouse_grab(window, cx),
+                    ClientEvent::PrivacyScreenEnded => self.privacy_screen_ended(cx),
                     ClientEvent::CursorShape(shape) => self.remote_cursor.receive(shape),
                     ClientEvent::MediaTransport(_) => self.check_transport(),
                     ClientEvent::ClipboardUpdate(update) => {
@@ -1231,6 +1232,13 @@ impl SessionView {
         self.client.send(ClientCommand::SetKeepHostAwake(on));
         self.change_prefs(|prefs| prefs.keep_host_awake = on);
         cx.notify();
+    }
+
+    fn privacy_screen_ended(&mut self, cx: &mut Context<Self>) {
+        self.hud.privacy_screen = false;
+        // So that a reconnect doesn't turn it on again.
+        self.client.send(ClientCommand::SetPrivacyScreen(false));
+        self.show_toast("Privacy screen turned off at the host".into(), cx);
     }
 
     fn toggle_privacy_screen(&mut self, cx: &mut Context<Self>) {
@@ -2522,7 +2530,7 @@ impl SessionView {
                 switch_item(
                     "privacy-screen",
                     "Privacy screen",
-                    "Blacks out the host's own displays",
+                    "Blacks out the host and blocks its mouse and keyboard",
                     hud.privacy_screen,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_privacy_screen(cx)))
@@ -4637,6 +4645,13 @@ mod tests {
         // The client asks for it again after a lost link.
         connect_with(&view, Capabilities::PRIVACY_SCREEN, cx);
         assert!(on(cx));
+        // But not once someone at the host has ended it.
+        commands(&mut receiver);
+        client_event(&view, ClientEvent::PrivacyScreenEnded, cx);
+        assert!(!on(cx));
+        let off = ClientCommand::SetPrivacyScreen(false);
+        assert_eq!(commands(&mut receiver), [off]);
+        assert!(cx.debug_bounds("toast").is_some());
         connect_with(&view, Capabilities::default(), cx);
         assert!(cx.debug_bounds("privacy-screen").is_none());
     }

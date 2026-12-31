@@ -234,8 +234,9 @@ pub enum ControlMessage {
     SetKeepHostAwake {
         enabled: bool,
     },
-    /// Black out the host's own displays, but not the video, while this session lasts. Only for
-    /// hosts with [`Capabilities::PRIVACY_SCREEN`].
+    /// Black out the host's own displays, but not the video, and block its mouse and keyboard while
+    /// this session lasts. Only for hosts with [`Capabilities::PRIVACY_SCREEN`]. A host sends it back
+    /// with `false` when someone there has ended it.
     SetPrivacyScreen {
         enabled: bool,
     },

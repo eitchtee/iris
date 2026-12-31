@@ -36,6 +36,7 @@ Added:
 - `src/win_desktop.rs`: which Windows desktop has the input, following it, and Ctrl+Alt+Del.
 - `src/cursor_shape.rs`: what the cursor looks like, and what to tell a client about it.
 - `src/privacy_screen.rs`: blacks out the displays, but not what is captured from them.
+- `src/local_input.rs`: blocks the mouse and keyboard at this computer, but not remote input.
 - `src/clipboard.rs`, `tests/clipboard.rs`: the clipboard without voxl's `Hub`.
 
 Changed:

@@ -209,6 +209,10 @@ sealed interface SessionEvent {
     @Serializable @SerialName("mouseGrabChanged")
     data class MouseGrabChanged(val grabbed: Boolean) : SessionEvent
 
+    /** Someone at the host has turned it off. */
+    @Serializable @SerialName("privacyScreenEnded")
+    data object PrivacyScreenEnded : SessionEvent
+
     @Serializable @SerialName("cursorShape")
     data class Cursor(val shape: CursorShape) : SessionEvent
 

@@ -191,6 +191,11 @@ class SessionController(
             is SessionEvent.Clipboard -> event.text?.let(clipboard::receive)
             is SessionEvent.Desktop -> mutableState.update { it.copy(desktop = event.state) }
             is SessionEvent.MouseGrabChanged -> followGrab(event.grabbed)
+            is SessionEvent.PrivacyScreenEnded -> {
+                // Also tells the core, so that a reconnect doesn't turn it on again.
+                changePrivacyScreen(false)
+                toast("Privacy screen turned off at the host")
+            }
             is SessionEvent.Cursor -> {
                 val look = cursors.look(event.shape)
                 mutableState.update { it.copy(pointerLook = look) }

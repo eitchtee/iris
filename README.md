@@ -66,7 +66,7 @@ See [everything Iris can do](docs/FEATURES.md).
 - **You can see who's connected.** A window on the shared computer shows who is there and lets you
   limit what they can do. They can't control that window remotely.
 - **Your desk can stay private.** Turn on the privacy screen to black out the computer's own monitors
-  while you use it from afar.
+  and block its mouse and keyboard while you use it from afar.
 
 ## Download
 

@@ -57,7 +57,7 @@
 | **Start minimized to tray** | Does the same whenever you open Iris |
 | **Keep screen awake** | For each host, on your computer, the host or both |
 | **Disconnect on sleep** | Sessions end when your computer goes to sleep, as when you close a laptop's lid. **Reconnect** in the window brings them back |
-| **Privacy screen** | Blacks out the host's own displays during a session, while you still see its desktop |
+| **Privacy screen** | Blacks out the host's own displays and blocks its mouse and keyboard during a session, while you still see and control its desktop. Ctrl+Alt+Shift+Esc on the host's keyboard ends it |
 | **Updates** | Installs new versions from GitHub Releases, after checking their SHA-256 |
 
 ## Automatic updates

@@ -122,9 +122,13 @@ pub trait HostBackend: Send + Sync {
         log::warn!("display wake requested, which this host cannot do yet");
     }
 
-    /// Blacks out the displays there are now, but not what is captured from them, until the result
-    /// is dropped.
-    fn privacy_screen(&self) -> Result<Box<dyn Send + Sync>, String> {
+    /// Blacks out the displays there are now, but not what is captured from them, and blocks this
+    /// computer's own mouse and keyboard, until the result is dropped. `on_exit` is called when
+    /// someone at this computer wants it to end, and must not block.
+    fn privacy_screen(
+        &self,
+        _on_exit: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn Send + Sync>, String> {
         Err("this host has no privacy screen".into())
     }
 
@@ -382,8 +386,11 @@ impl HostBackend for LiveHostBackend {
         }
     }
 
-    fn privacy_screen(&self) -> Result<Box<dyn Send + Sync>, String> {
-        Ok(Box::new(PrivacyScreenGuard::acquire()?))
+    fn privacy_screen(
+        &self,
+        on_exit: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn Send + Sync>, String> {
+        Ok(Box::new(PrivacyScreenGuard::acquire(on_exit)?))
     }
 
     fn gamepads(
