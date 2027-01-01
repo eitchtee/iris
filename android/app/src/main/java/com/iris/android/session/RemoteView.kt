@@ -21,6 +21,7 @@ import androidx.compose.ui.geometry.Offset
 import com.iris.android.data.TouchMode
 import com.iris.android.input.DirectGestures
 import com.iris.android.input.Finger
+import com.iris.android.input.HoverPan
 import com.iris.android.input.KeyStroke
 import com.iris.android.input.MouseButtons
 import com.iris.android.input.PalmRejection
@@ -67,6 +68,10 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
     private val touchpad = TouchpadGestures(session.pointer, session.input, viewport, ::schedule, ::place)
     private val palm = PalmRejection()
     private val stylus = StylusInput(session.pointer, session.input)
+    private val hoverPan = HoverPan(viewport, ::schedule) { x, y ->
+        session.pointer.moveTo(viewport.remoteX(x), viewport.remoteY(y))
+        place()
+    }
     private val mouse = MouseButtons(session.input)
 
     private var stylusUp = true
@@ -107,6 +112,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         this.touchMode = touchMode
         val wasLive = live
         live = state.phase == Phase.Live
+        if (!live || state.gameMode) hoverPan.stop()
         keepScreenOn = live && state.prefs.keepClientAwake
         showsPointer = !state.prefs.showHostCursor && !state.gameMode
         pointerView.look = state.pointerLook
@@ -280,6 +286,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
         val leaves = action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_CANCEL ||
             action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP && own
         palm.onStylus(event.eventTime, !leaves)
+        if (leaves) hoverPan.stop()
         when (action) {
             MotionEvent.ACTION_CANCEL -> return stylus.cancel()
             MotionEvent.ACTION_HOVER_ENTER -> stylus.enter()
@@ -291,6 +298,8 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> stylusUp = true
         }
         if (leaves) stylusUp = true
+        // In game mode the pointer turns the view of the game.
+        if (!stylusUp) hoverPan.stop() else if (!leaves && !gameMode) hoverPan.hover(event.getX(index) / density, event.getY(index) / density)
         stylus.onStylus(
             x = viewport.remoteX(event.getX(index) / density),
             y = viewport.remoteY(event.getY(index) / density),
@@ -424,6 +433,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
 
     override fun onDetachedFromWindow() {
         stopMomentum()
+        hoverPan.stop()
         // The window would keep the pointer after the session.
         releasePointerCapture()
         super.onDetachedFromWindow()
@@ -437,6 +447,7 @@ class RemoteView(context: Context, private val session: SessionController) : Vie
             // The host has let go of the buttons with the keys.
             mouse.forget()
             stylus.cancel()
+            hoverPan.stop()
         }
         syncCapture()
     }

@@ -4,8 +4,10 @@ import kotlin.math.min
 
 /** Where the remote picture is in the view: as large as fits, and then as the user has zoomed it. */
 class Viewport {
-    private var viewWidth = 0f
-    private var viewHeight = 0f
+    var viewWidth = 0f
+        private set
+    var viewHeight = 0f
+        private set
     private var videoWidth = 0
     private var videoHeight = 0
     private var fittedWidth = 0f

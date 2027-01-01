@@ -1,10 +1,12 @@
 package com.iris.android
 
 import android.view.MotionEvent
+import com.iris.android.input.HoverPan
 import com.iris.android.input.MouseButtons
 import com.iris.android.input.PalmRejection
 import com.iris.android.input.RemotePointer
 import com.iris.android.input.StylusInput
+import com.iris.android.input.Viewport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -66,6 +68,52 @@ class StylusTest {
         assertFalse(palm.allowsFingers(6500, first = false))
         assertTrue(palm.allowsFingers(6600, first = true))
         assertTrue(palm.allowsFingers(6610, first = false))
+    }
+
+    @Test
+    fun `hovering at an edge pans a zoomed picture until the stylus leaves or touches`() {
+        val viewport = Viewport().apply { resize(1000f, 500f, 2000, 1000) }
+        val scheduled = mutableListOf<() -> Unit>()
+        var pans = 0
+        val pan = HoverPan(viewport, { _, action ->
+            scheduled += action
+            { scheduled -= action }
+        }) { _, _ -> pans++ }
+        fun tick() = scheduled.removeAt(0)()
+
+        // Not zoomed in.
+        pan.hover(500f, 250f)
+        pan.hover(1000f, 250f)
+        tick()
+        assertTrue(scheduled.isEmpty())
+        assertEquals(0, pans)
+
+        pan.stop()
+        viewport.pinch(2f, 500f, 250f, 0f, 0f)
+        // It came from outside, or was lifted there.
+        pan.hover(1000f, 250f)
+        assertTrue(scheduled.isEmpty())
+
+        pan.hover(500f, 250f)
+        pan.hover(1000f, 250f)
+        pan.hover(1000f, 250f)
+        assertEquals(1, scheduled.size)
+        tick()
+        assertEquals(-510f, viewport.left, 0.01f)
+        assertEquals(-250f, viewport.top, 0.01f)
+        pan.hover(500f, 250f)
+        assertTrue(scheduled.isEmpty())
+
+        pan.hover(0f, 250f)
+        tick()
+        assertEquals(-500f, viewport.left, 0.01f)
+        pan.stop()
+        assertTrue(scheduled.isEmpty())
+
+        pan.hover(500f, 250f)
+        pan.hover(0f, 250f)
+        while (scheduled.isNotEmpty()) tick()
+        assertEquals(0f, viewport.left, 0f)
     }
 
     @Test
